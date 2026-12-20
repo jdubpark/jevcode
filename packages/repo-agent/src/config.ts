@@ -5,7 +5,7 @@ import { z } from "zod";
 const writer = z.object({ model: z.string().min(1), variant: z.string().min(1).optional() }).strict();
 export const AutoConfigSchema = z.object({
   enabled: z.boolean().default(true),
-  writer: writer.default({ model: "meta/muse-spark-1.3-contributor", variant: "high" }),
+  writer: writer.default({ model: "meta/muse-spark-1.3", variant: "high" }),
   fallback: writer.nullable().default({ model: "deepseek/deepseek-flash", variant: "high" }),
   /** "merge-base" compares with the upstream default branch; "head" covers uncommitted work only; otherwise a revision. */
   base: z.string().default("merge-base"),

@@ -9,7 +9,7 @@ import { readActivity } from "./activity.js";
 import { renderBrief, validateBrief, type Brief } from "./report.js";
 import { readCheckpoint, saveCheckpoint, previousContext, resolveStateDirectory } from "./state.js";
 import { isSecretPath } from "@jevcode/evidence-engine/redactor";
-import { OPENCODE_CONFIG, READ_RULES, runCodex, runOpenCode } from "./runner.js";
+import { OPENCODE_CONFIG, READ_RULES, parseOpenCodeEvents, resolveOpenCodeCommand, runCodex, runOpenCode } from "./runner.js";
 
 const exec = promisify(execFile);
 const temporary: string[] = [];
@@ -259,16 +259,23 @@ process.stdin.on('end', () => {
 
 describe("OpenCode process boundary", () => {
   /** A stand-in opencode that records its invocation and answers per model. */
-  async function fakeOpenCode(answers: Record<string, string>): Promise<string> {
+  async function fakeOpenCode(answers: Record<string, string>, options: { version?: string } = {}): Promise<string> {
     // Outside the checkout: anything written inside it would correctly fail the freshness check.
     const outside = await mkdtemp(path.join(tmpdir(), "jevcode-fake-opencode-"));
     temporary.push(outside);
     const bin = path.join(outside, "bin");
     await mkdir(bin, { recursive: true });
     const record = path.join(outside, "invocations.jsonl");
+    const version = options.version ?? "opencode v2.5.1";
+    const isV2 = /v?2\./.test(version);
     await writeFile(path.join(bin, "opencode"), `#!/usr/bin/env node
 const fs = require('node:fs');
 const args = process.argv.slice(2);
+if (args.includes('--version')) { console.log(${JSON.stringify(version)}); process.exit(0); }
+if (${JSON.stringify(isV2)} && (args.includes('--pure') || args.includes('--dir') || args.includes('--variant'))) {
+  console.error('Unrecognized OpenCode 1 flag');
+  process.exit(1);
+}
 let input = '';
 process.stdin.on('data', (chunk) => { input += chunk; });
 process.stdin.on('end', () => {
@@ -277,7 +284,8 @@ process.stdin.on('end', () => {
     XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME, OPENCODE_DB: process.env.OPENCODE_DB, config: JSON.parse(process.env.OPENCODE_CONFIG_CONTENT || '{}'),
     project: process.env.OPENCODE_DISABLE_PROJECT_CONFIG, claude: process.env.OPENCODE_DISABLE_CLAUDE_CODE, skills: process.env.OPENCODE_DISABLE_EXTERNAL_SKILLS, nested: process.env.JEVCODE_BRIEFING,
   } }) + '\\n');
-  const answer = ${JSON.stringify(answers)}[model];
+  const answers = ${JSON.stringify(answers)};
+  const answer = answers[model] ?? answers[model.split('#')[0]];
   if (answer === undefined) { console.log(JSON.stringify({ type: 'error', error: { name: 'APIError', data: { message: 'echo of submitted secret' } } })); process.exit(1); }
   const step = (tokens) => console.log(JSON.stringify({ type: 'step_finish', part: { tokens } }));
   console.log(JSON.stringify({ type: 'text', part: { text: 'I will inspect the repository first.' } }));
@@ -290,13 +298,16 @@ process.stdin.on('end', () => {
     return record;
   }
 
-  it("runs read-only with only the supplied config and returns the last answer with summed usage", async () => {
+  it("runs read-only with OpenCode 2 flags and returns the last answer with summed usage", async () => {
     const root = await fixture();
-    const record = await fakeOpenCode({ "meta/muse-spark-1.3-contributor": "Here is the report:\n```json\n{\"finished\":true}\n```" });
-    const result = await runOpenCode({ repo: root, prompt: "inspect the authorization boundary", model: "meta/muse-spark-1.3-contributor", variant: "high" });
+    const record = await fakeOpenCode({ "meta/muse-spark-1.3#high": "Here is the report:\n```json\n{\"finished\":true}\n```" });
+    const result = await runOpenCode({ repo: root, prompt: "inspect the authorization boundary", model: "meta/muse-spark-1.3", variant: "high" });
     expect(result).toEqual({ value: { finished: true }, usage: { input: 1400, output: 150, reasoning: 200, cacheRead: 300, cacheWrite: 0 } });
     const call = JSON.parse((await readFile(record, "utf8")).trim());
-    expect(call.args).toEqual(expect.arrayContaining(["run", "--pure", "--format", "json", "--agent", "jevcode-brief", "--dir", root, "--variant", "high"]));
+    expect(call.args).toEqual(expect.arrayContaining(["run", "--standalone", "--format", "json", "--model", "meta/muse-spark-1.3#high", "--agent", "jevcode-brief"]));
+    expect(call.args).not.toContain("--pure");
+    expect(call.args).not.toContain("--dir");
+    expect(call.args).not.toContain("--variant");
     expect(call.input).toBe("inspect the authorization boundary");
     expect(call.env).toMatchObject({ project: "1", claude: "1", skills: "1", nested: "1" });
     expect(call.env.XDG_CONFIG_HOME).toContain("jevcode-opencode-");
@@ -310,10 +321,32 @@ process.stdin.on('end', () => {
     await expect(readdir(path.dirname(call.env.XDG_CONFIG_HOME))).rejects.toThrow();
   });
 
+  it("preserves OpenCode 1 flags when OpenCode 1 is installed", async () => {
+    const root = await fixture();
+    const record = await fakeOpenCode({ "meta/muse-spark-1.3": "{\"finished\":true}" }, { version: "opencode 1.4.0" });
+    const result = await runOpenCode({ repo: root, prompt: "inspect legacy", model: "meta/muse-spark-1.3", variant: "high" });
+    expect(result.value).toEqual({ finished: true });
+    const call = JSON.parse((await readFile(record, "utf8")).trim());
+    expect(call.args).toEqual(expect.arrayContaining(["run", "--pure", "--format", "json", "--model", "meta/muse-spark-1.3", "--agent", "jevcode-brief", "--dir", root, "--variant", "high"]));
+    expect(call.args).not.toContain("--standalone");
+  });
+
+  it("resolves ~/.opencode/bin/opencode when PATH omits it and parses OpenCode 2 error types", async () => {
+    const fakeHome = await mkdtemp(path.join(tmpdir(), "jevcode-opencode-home-"));
+    temporary.push(fakeHome);
+    const fallbackBin = path.join(fakeHome, ".opencode", "bin");
+    await mkdir(fallbackBin, { recursive: true });
+    const binary = path.join(fallbackBin, "opencode");
+    await writeFile(binary, "#!/bin/sh\necho opencode v2.5.1\n", { mode: 0o700 });
+    expect(resolveOpenCodeCommand({ PATH: path.join(fakeHome, "empty"), HOME: fakeHome })).toBe(binary);
+    const parsed = parseOpenCodeEvents(JSON.stringify({ type: "error", error: { type: "provider.no-route", message: "secret echo" } }));
+    expect(parsed.error).toBe("OpenCode reported provider.no-route");
+  });
+
   it("answers a host with one JSON envelope: the decision and the current brief", async () => {
     const root = await fixture();
     await writeFile(path.join(root, "src/auth/policy.ts"), "export const allowed = () => true;\n");
-    await fakeOpenCode({ "meta/muse-spark-1.3-contributor": JSON.stringify({ ...report(), review: [] }) });
+    await fakeOpenCode({ "meta/muse-spark-1.3": JSON.stringify({ ...report(), review: [] }) });
     const state = await mkdtemp(path.join(tmpdir(), "jevcode-host-cli-"));
     const config = await mkdtemp(path.join(tmpdir(), "jevcode-host-config-"));
     temporary.push(state, config);
@@ -339,7 +372,7 @@ process.stdin.on('end', () => {
   it("reports exact single-model writer tokens for a host run, including a flag before auto", async () => {
     const root = await fixture();
     await writeFile(path.join(root, "src/auth/policy.ts"), "export const allowed = () => true;\n");
-    await fakeOpenCode({ "meta/muse-spark-1.3-contributor": JSON.stringify({ ...report(), review: [] }) });
+    await fakeOpenCode({ "meta/muse-spark-1.3": JSON.stringify({ ...report(), review: [] }) });
     const state = await mkdtemp(path.join(tmpdir(), "jevcode-host-usage-"));
     const config = await mkdtemp(path.join(tmpdir(), "jevcode-host-config-"));
     temporary.push(state, config);
@@ -348,7 +381,7 @@ process.stdin.on('end', () => {
     const running = exec(process.execPath, [cli, "--report-usage", "auto", "--trigger", "host", "--format", "json", "--activity-stdin", "--session", "s1", "--repo", root, "--state-dir", state, "--no-verify"], { env });
     running.child.stdin!.end(JSON.stringify({ role: "user", text: "Review the policy change.", ts: "2026-01-01T00:00:00Z" }) + "\n");
     const envelope = JSON.parse((await running).stdout);
-    expect(envelope.usage).toEqual({ providerId: "meta", modelId: "muse-spark-1.3-contributor", tokens: { input: 1400, output: 150, reasoning: 200, cacheRead: 300, cacheWrite: 0 } });
+    expect(envelope.usage).toEqual({ providerId: "meta", modelId: "muse-spark-1.3", tokens: { input: 1400, output: 150, reasoning: 200, cacheRead: 300, cacheWrite: 0 } });
     const ledgerFile = (await readdir(state)).find((file) => file.endsWith(".ledger.jsonl"))!;
     const ledger = (await readFile(path.join(state, ledgerFile), "utf8")).trim().split("\n").map((line) => JSON.parse(line));
     expect(ledger.at(-1).writerUsage.input + ledger.at(-1).writerUsage.output).toBe(2050);
@@ -387,7 +420,7 @@ process.stdin.on('end', () => {
     const root = await fixture();
     const brief = JSON.stringify({ ...report(), review: [] });
     const record = await fakeOpenCode({ "deepseek/deepseek-flash": brief });
-    await expect(runOpenCode({ repo: root, prompt: "inspect", model: "meta/muse-spark-1.3-contributor" })).rejects.toThrow(/exited with code 1/);
+    await expect(runOpenCode({ repo: root, prompt: "inspect", model: "meta/muse-spark-1.3" })).rejects.toThrow(/exited with code 1/);
     const state = await mkdtemp(path.join(tmpdir(), "jevcode-fallback-state-"));
     temporary.push(state);
     const cli = new URL("../dist/cli.js", import.meta.url).pathname;
@@ -396,7 +429,7 @@ process.stdin.on('end', () => {
     expect(stderr).toContain("muse did not produce a valid brief; trying deepseek");
     expect(stderr + stdout).not.toContain("echo of submitted secret");
     const models = (await readFile(record, "utf8")).trim().split("\n").map((line) => JSON.parse(line).args).map((args: string[]) => args[args.indexOf("--model") + 1]);
-    expect(models.slice(-2)).toEqual(["meta/muse-spark-1.3-contributor", "deepseek/deepseek-flash"]);
+    expect(models.slice(-2)).toEqual(["meta/muse-spark-1.3#high", "deepseek/deepseek-flash#high"]);
     expect((await readCheckpoint(state, root))?.brief.summary).toBe(report().summary);
     const ledger = (await readFile(path.join(state, (await readdir(state)).find((file) => file.endsWith(".ledger.jsonl"))!), "utf8")).trim().split("\n").map((line) => JSON.parse(line));
     expect(ledger.at(-1)).toMatchObject({ kind: "run", trigger: "manual", ok: true, writer: "deepseek", writerUsage: { input: 1700, output: 350 } });

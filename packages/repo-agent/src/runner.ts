@@ -1,6 +1,7 @@
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { accessSync, constants, statSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import type { Writer, WriterUsage } from "./brief.js";
 import type { AutoConfig } from "./config.js";
@@ -174,7 +175,12 @@ export function parseOpenCodeEvents(stdout: string): { text: string; usage: Writ
       measured = true;
     }
     // Provider messages can echo submitted content; keep only the error class.
-    if (event.type === "error") error = `OpenCode reported ${typeof event.error === "object" && event.error !== null && typeof (event.error as { name?: unknown }).name === "string" ? (event.error as { name: string }).name.replace(/[^\w]/g, "") : "a provider error"}`;
+    if (event.type === "error") {
+      const record = typeof event.error === "object" && event.error !== null ? (event.error as { name?: unknown; type?: unknown }) : null;
+      const raw = typeof record?.name === "string" ? record.name : typeof record?.type === "string" ? record.type : null;
+      const safe = raw && /^[A-Za-z0-9_.-]{1,64}$/.test(raw) ? raw : null;
+      error = `OpenCode reported ${safe ?? "a provider error"}`;
+    }
   }
   return { text, usage: measured && validUsage && Object.values(totals).every((value) => Number.isFinite(value) && value >= 0) ? totals : null, error };
 }
@@ -196,19 +202,105 @@ export function extractJson(text: string): unknown {
 
 export interface OpenCodeOptions extends RunnerOptions { model: string; variant?: string }
 
+const VERSION_TIMEOUT_MS = 5_000;
+const VERSION_CACHE_MS = 10_000;
+const versionCache = new Map<string, { at: number; major: 1 | 2 }>();
+
+export function parseOpenCodeMajor(output: string): 1 | 2 | null {
+  const match = /(?:^|[^\w.])v?((\d{1,4})\.\d{1,5}\.\d{1,5}(?:[-+][0-9A-Za-z.-]{0,40})?)(?![\w.])/.exec(output.slice(0, 4_096));
+  if (!match) return null;
+  const major = Number(match[2]);
+  if (major >= 2) return 2;
+  if (major === 1) return 1;
+  return null;
+}
+
+function isExecutableFile(file: string): boolean {
+  try {
+    if (!statSync(file).isFile()) return false;
+    accessSync(file, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Prefer PATH (including test shims), then fall back to ~/.opencode/bin/opencode for non-login hooks. */
+export function resolveOpenCodeCommand(env: NodeJS.ProcessEnv = process.env): string {
+  const names = process.platform === "win32" ? ["opencode.exe", "opencode.cmd", "opencode"] : ["opencode"];
+  for (const dir of (env.PATH ?? "").split(path.delimiter)) {
+    if (!dir) continue;
+    for (const name of names) {
+      const candidate = path.join(dir, name);
+      if (isExecutableFile(candidate)) return candidate;
+    }
+  }
+  const home = env.HOME || homedir();
+  for (const name of names) {
+    const candidate = path.join(home, ".opencode", "bin", name);
+    if (isExecutableFile(candidate)) return candidate;
+  }
+  return "opencode";
+}
+
+function executableSignature(command: string): string | null {
+  if (!path.isAbsolute(command)) return null;
+  try {
+    const info = statSync(command);
+    return `${String(info.ino)}:${String(info.size)}:${String(info.mtimeMs)}`;
+  } catch {
+    return null;
+  }
+}
+
+async function detectOpenCodeMajor(command: string, env: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<1 | 2> {
+  const signature = executableSignature(command);
+  const cacheKey = signature ? `${command}\0${signature}` : null;
+  const now = Date.now();
+  if (cacheKey) {
+    const cached = versionCache.get(cacheKey);
+    if (cached && now - cached.at <= VERSION_CACHE_MS) return cached.major;
+  }
+  const major = await new Promise<1 | 2>((resolve) => {
+    try {
+      execFile(command, ["--version"], { env, timeout: VERSION_TIMEOUT_MS, maxBuffer: 4_096, encoding: "utf8", windowsHide: true, signal }, (error, stdout, stderr) => {
+        if (error) { resolve(1); return; }
+        resolve(parseOpenCodeMajor(String(stdout || stderr)) ?? 1);
+      });
+    } catch {
+      resolve(1);
+    }
+  });
+  if (cacheKey && !signal?.aborted) versionCache.set(cacheKey, { at: now, major });
+  return major;
+}
+
+export function openCodeRunArgs(options: { repo: string; model: string; variant?: string; major: 1 | 2 }): string[] {
+  const instruction = "Carry out the assignment below for this repository. Return only the final JSON report.";
+  if (options.major === 2) {
+    const model = options.variant && !options.model.includes("#") ? `${options.model}#${options.variant}` : options.model;
+    return ["run", "--standalone", "--format", "json", "--model", model, "--agent", OPENCODE_AGENT, "--", instruction];
+  }
+  const args = ["run", "--pure", "--format", "json", "--model", options.model, "--agent", OPENCODE_AGENT, "--dir", options.repo];
+  if (options.variant) args.push("--variant", options.variant);
+  args.push("--", instruction);
+  return args;
+}
+
 /** Muse Spark and DeepSeek run through OpenCode with only the supplied read-only agent config. */
 export async function runOpenCode(options: OpenCodeOptions): Promise<{ value: unknown; usage: WriterUsage | null }> {
   const temporary = await mkdtemp(path.join(tmpdir(), "jevcode-opencode-"));
   try {
-    const args = ["run", "--pure", "--format", "json", "--model", options.model, "--agent", OPENCODE_AGENT, "--dir", options.repo];
-    if (options.variant) args.push("--variant", options.variant);
+    const env = childEnvironment(openCodeEnvironment(temporary));
+    const command = resolveOpenCodeCommand(env);
+    const major = await detectOpenCodeMajor(command, env, options.signal);
     // run appends piped stdin to the message, so the full assignment never touches argv or disk.
-    args.push("--", "Carry out the assignment below for this repository. Return only the final JSON report.");
+    const args = openCodeRunArgs({ repo: options.repo, model: options.model, variant: options.variant, major });
     const chunks: Buffer[] = [];
     let bytes = 0;
     await runProcess({
-      command: "opencode", args, cwd: options.repo, input: options.prompt, timeoutMs: options.timeoutMs ?? 600_000, signal: options.signal,
-      env: childEnvironment(openCodeEnvironment(temporary)),
+      command, args, cwd: options.repo, input: options.prompt, timeoutMs: options.timeoutMs ?? 600_000, signal: options.signal,
+      env,
       onStdout: (chunk) => { bytes += chunk.length; if (bytes <= 32 * 1024 * 1024) chunks.push(chunk); },
       exitMessage: (code) => `OpenCode exited with code ${String(code)} for ${options.model}. Check opencode auth and the model name; no checkpoint was saved.`,
       missingMessage: "Could not start OpenCode. Install the OpenCode CLI and authenticate the provider, or use --runner codex.",

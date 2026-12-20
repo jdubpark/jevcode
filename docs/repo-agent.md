@@ -24,7 +24,7 @@ node /path/to/jevcode/scripts/jevcode.mjs brief --repo /path/to/project \
   --base main --focus src/auth --focus src/storage --log /path/to/session.jsonl
 ```
 
-`brief` writes with Muse Spark 1.3 Contributor (`meta/muse-spark-1.3-contributor`,
+`brief` writes with Muse Spark 1.3 (`meta/muse-spark-1.3`,
 variant `high`) through an installed, authenticated OpenCode CLI. If OpenCode
 fails, or Muse's answer still fails validation after one repair, DeepSeek V4.1
 Flash (`deepseek/deepseek-flash`) writes instead. `--runner deepseek` uses
@@ -174,7 +174,7 @@ exclude rules are used. Every field is optional:
 ```json
 {
   "enabled": true,
-  "writer": { "model": "meta/muse-spark-1.3-contributor", "variant": "high" },
+  "writer": { "model": "meta/muse-spark-1.3", "variant": "high" },
   "fallback": { "model": "deepseek/deepseek-flash", "variant": "high" },
   "base": "merge-base",
   "timeoutSeconds": 600
@@ -250,7 +250,7 @@ node /path/to/jevcode/scripts/jevcode.mjs feedback wrong --section review
 
 ## Data use
 
-Muse Spark 1.3 Contributor is the contributor data-use variant of the model.
+Muse Spark 1.3 (`meta/muse-spark-1.3`) and DeepSeek V4.1 Flash (`deepseek/deepseek-flash`) send repository context to external model providers.
 Check the provider's terms for how submitted content may be retained or used.
 The writer receives the prompt packet (source excerpts, diffs, component map,
 redacted agent activity and the previous brief) and can read any file in the
