@@ -211,6 +211,9 @@ importers:
       '@jevcode/contracts':
         specifier: workspace:*
         version: link:../contracts
+      '@jevcode/evidence-engine':
+        specifier: workspace:*
+        version: link:../evidence-engine
     devDependencies:
       '@types/node':
         specifier: ^22.13.0

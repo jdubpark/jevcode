@@ -1,6 +1,4 @@
-import { execFile } from "node:child_process";
 import { readdirSync } from "node:fs";
-import { promisify } from "node:util";
 
 import type { EvidenceFact } from "@jevcode/contracts";
 import {
@@ -9,12 +7,11 @@ import {
   createGitCollector,
   createRevertDetector,
   createTestCollector,
+  runGit,
   type FactSink,
 } from "@jevcode/evidence-engine";
 
 import { prepareDiffForStorage } from "./redactor.js";
-
-const execFileAsync = promisify(execFile);
 
 export interface EvidenceSessionOptions {
   repoId: string;
@@ -171,12 +168,7 @@ export async function gitDiffFiles(
   const chunks: string[] = [];
   for (const file of files) {
     try {
-      const { stdout } = await execFileAsync(
-        "git",
-        ["diff", rev, "--", file],
-        { cwd: repoPath, maxBuffer: 16 * 1024 * 1024 },
-      );
-      chunks.push(stdout);
+      chunks.push(await runGit(repoPath, ["diff", rev, "--", file], { maxBuffer: 16 * 1024 * 1024 }));
     } catch {
       chunks.push(`# diff unavailable for ${file}`);
     }

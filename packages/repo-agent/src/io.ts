@@ -1,12 +1,10 @@
-import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { lstat, readFile, realpath } from "node:fs/promises";
 import path from "node:path";
-import { promisify } from "node:util";
 import { isSkippedPath, normalizePath } from "@jevcode/codebase-map";
+import { runGit } from "@jevcode/evidence-engine/git-run";
 import { isSecretPath, redactText } from "@jevcode/evidence-engine/redactor";
 
-const exec = promisify(execFile);
 /** Set in every writer process so a hook fired inside a briefing run cannot start another one. */
 export const NESTED_ENV = "JEVCODE_BRIEFING";
 export const hash = (text: string | Buffer): string => createHash("sha1").update(text).digest("hex");
@@ -21,13 +19,10 @@ export function cleanData(value: unknown): unknown {
 }
 export const eligible = (file: string): boolean => normalizePath(file) === file && !isSkippedPath(file) && !isSecretPath(file);
 
-/** No shell, external diff driver, textconv, fsmonitor, or inherited Git redirection. */
+/** Read-only Git. No setting inside the repository can start a program (see `runGit`). */
 export async function git(root: string, args: string[]): Promise<string> {
-  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
   try {
-    return (await exec("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.pager=cat", "-C", root, ...args], {
-      encoding: "utf8", maxBuffer: 32 * 1024 * 1024, timeout: 30_000, env,
-    })).stdout;
+    return await runGit(root, args, { maxBuffer: 32 * 1024 * 1024, timeout: 30_000 });
   } catch {
     throw new Error(`Git could not complete ${args[0] ?? "the request"}. Check the repository and revision.`);
   }

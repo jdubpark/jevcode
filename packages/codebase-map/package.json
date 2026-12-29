@@ -22,7 +22,8 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@jevcode/contracts": "workspace:*"
+    "@jevcode/contracts": "workspace:*",
+    "@jevcode/evidence-engine": "workspace:*"
   },
   "devDependencies": {
     "@types/node": "^22.13.0",

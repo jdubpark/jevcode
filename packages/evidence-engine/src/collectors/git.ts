@@ -1,8 +1,7 @@
-import { execFile } from "node:child_process";
-
 import type { EvidenceFact } from "@jevcode/contracts";
 
 import { diffHash, notCapturedDiff, type PrepareDiff } from "../diff.js";
+import { runGit } from "../git-run.js";
 import {
   isConfigPath,
   isFormattingOnlyDiff,
@@ -26,19 +25,10 @@ export type GitExec = (args: string[], opts?: GitExecOptions) => Promise<string>
 
 export function defaultGitExec(): GitExec {
   return (args, opts) =>
-    new Promise<string>((resolve, reject) => {
-      execFile(
-        "git",
-        args,
-        { cwd: opts?.cwd, maxBuffer: 64 * 1024 * 1024 },
-        (error, stdout) => {
-          if (error && !opts?.allowFailure) {
-            reject(error);
-            return;
-          }
-          resolve(stdout);
-        },
-      );
+    runGit(opts?.cwd ?? process.cwd(), args, { maxBuffer: 64 * 1024 * 1024 }).catch((error: unknown) => {
+      if (!opts?.allowFailure) throw error;
+      // `diff --no-index` exits 1 when it has a difference to print.
+      return String((error as { stdout?: unknown }).stdout ?? "");
     });
 }
 

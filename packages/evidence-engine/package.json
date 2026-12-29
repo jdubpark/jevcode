@@ -11,6 +11,10 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
+    "./git-run": {
+      "types": "./dist/git-run.d.ts",
+      "import": "./dist/git-run.js"
+    },
     "./redactor": {
       "types": "./dist/redactor.d.ts",
       "import": "./dist/redactor.js"

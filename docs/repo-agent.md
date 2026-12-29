@@ -345,7 +345,10 @@ a machine crash must be removed after confirming no run is active.
 The collector reuses `codebase-map` and `evidence-engine` for layout, import
 resolution and redaction. JavaScript/TypeScript have static import edges;
 other languages still have components and source-based agent investigation.
-Generated, binary, secret and symlinked source are excluded from the packet.
+Generated, binary, secret and symlinked source are excluded from the packet. Git
+runs with every setting off that would let the repository start a program, as
+described under "Git settings inside a repository" in `docs/security.md`. One
+effect is that uncommitted edits inside a submodule are not reported.
 The scan caps candidates at 20,000; change and activity excerpts also have caps.
 These limits are reported rather than treated as complete coverage.
 

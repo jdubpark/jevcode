@@ -85,7 +85,7 @@ export async function collectRepository(options: CollectOptions): Promise<RepoCo
     }
   }
   const graph = aggregateComponentEdges(links, owner);
-  const tracked = base === null ? await git(repo, ["ls-files", "-z"]) : await git(repo, ["diff", "--no-ext-diff", "--no-textconv", "--name-only", "-z", base, "--"]);
+  const tracked = base === null ? await git(repo, ["ls-files", "-z"]) : await git(repo, ["diff", "--name-only", "-z", base, "--"]);
   const untracked = await git(repo, ["ls-files", "--others", "--exclude-standard", "-z"]);
   const allChanged = [...new Set((tracked + untracked).split("\0").filter(Boolean))].sort();
   const changed = allChanged.filter(eligible);
@@ -101,7 +101,7 @@ export async function collectRepository(options: CollectOptions): Promise<RepoCo
       if (text === null) continue;
       raw = `New file: ${file}\n${text}`;
     } else {
-      raw = await git(repo, ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--unified=3", base, "--", `:(literal)${file}`]);
+      raw = await git(repo, ["diff", "--no-renames", "--unified=3", base, "--", `:(literal)${file}`]);
     }
     const prepared = prepareDiffForStorage(file, raw);
     const text = clean(prepared.text ?? "").slice(0, Math.min(12_000, remaining));
