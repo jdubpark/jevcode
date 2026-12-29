@@ -259,7 +259,9 @@ checkout whose name Jevcode does not treat as secret (`.env*`, `*.pem`,
 `.pypirc`, `credentials`). Secrets inside other files are not filtered from
 what the writer reads. Jev receives the gate state (changed paths, component
 counts, recent activity excerpts and the previous brief's headlines) and the
-claim excerpts. Redaction is pattern-based. If no checkout content should leave
+claim excerpts. Redaction is pattern-based: it covers the shapes and key names listed under
+"Redaction details" in `docs/security.md`, in YAML, JSON, source, commands and environment lines that a
+tool printed with line numbers. If no checkout content should leave
 the machine under those terms, disable automatic briefs globally with
 `"enabled": false`; do not run a manual brief on content that must stay on-device.
 

@@ -41,13 +41,14 @@ function eventText(raw: string): string {
   if ([data.channel, item.channel].some(channel => ["analysis", "reasoning", "thinking"].includes(String(channel)))) return "";
   if (/reasoning|thinking|token_count|session_meta|turn_context/.test(type)) return "";
   if (type === "command_execution" || type === "command_completed") {
-    return `Command: ${String(item.command ?? "unknown")}; exit: ${String(item.exit_code ?? item.exitCode ?? "unknown")}; status: ${String(item.status ?? "unknown")}\n${String(item.aggregated_output ?? item.output ?? "")}`;
+    return `Command: ${clean(String(item.command ?? "unknown"))}; exit: ${String(item.exit_code ?? item.exitCode ?? "unknown")}; status: ${String(item.status ?? "unknown")}\n${String(item.aggregated_output ?? item.output ?? "")}`;
   }
   if (type === "function_call_output") return String(item.output ?? "");
   if (!["message", "user", "assistant", "tool", "agent_message", "user_message", "assistant_message"].includes(type)
     && !(type === "" && ["user", "assistant", "tool"].includes(String(item.role)))) return "";
   const message = content(item.content) || (typeof item.message === "string" ? item.message : "") || (typeof item.text === "string" ? item.text : "");
-  if (message) return `${String(item.role ?? type ?? "message")}: ${message}`;
+  // Redact before the role prefix: rules for environment lines expect the value's own line start.
+  if (message) return `${String(item.role ?? type ?? "message")}: ${clean(message)}`;
   // Unknown structured formats remain visibly unsupported, not passed through as alleged facts.
   return "";
 }

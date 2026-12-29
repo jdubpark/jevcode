@@ -7,7 +7,7 @@ Status: verified 2026-09-19, stabilization pass (T9-4).
 | 1 | Renderer sandbox: `contextIsolation`, `sandbox`, no `nodeIntegration`, `webSecurity`. Preload exposes only `window.jevcode` | PASS | `apps/desktop/src/main/index.ts` (webPreferences: `contextIsolation: true`, `sandbox: true`, `nodeIntegration: false`, `webSecurity: true`). `apps/desktop/src/preload/index.ts` exposes exactly one `contextBridge.exposeInMainWorld("jevcode", api)` with the allowlisted API surface | |
 | 2 | Every `ipcMain.handle` validates payloads and verifies the sender | PASS | `apps/desktop/src/main/ipc.ts`: all channels register through `handle()` which runs `assertTrustedSender` (`senderFrame` URL must be `file:`) then `parseToMain(channel, raw)` (zod). Unknown channels are rejected by the registry (`apps/desktop/src/shared/ipc-registry.ts`). Outbound messages pass `parseFromMain`. Covered by `src/shared/ipc-registry.test.ts` and `src/shared/api.test.ts` | |
 | 3 | Repo boundary: watcher/git reject paths outside the repo root | PASS | `packages/evidence-engine/src/collectors/file-watcher.ts`: `toRelativePath` returns null and increments `violations` for paths outside the root. Tests in `file-watcher.test.ts` cover traversal rejection. Git operations run with `-C <repoPath>` (`apps/desktop/src/main/git.ts`) | |
-| 4 | Model-context redaction before any Jev/System-2 call. Counts in telemetry | PASS | `apps/desktop/src/main/pipeline/redactor.ts` (`redactText`/`redactEvidenceFact`, pattern set: AWS keys, JWT, PEM private keys, `password=`/`token=`/api-key/secret assignments, `.env`-style `KEY=value` lines). Applied in `jev-stage.ts` to the task prompt, every evidence fact, and every change-unit title/intent before Jev input assembly. Redaction counts are emitted as `redaction` telemetry events via `pipeline-runtime.ts`. Unit tests in `redactor.test.ts` | Fixed in this pass: capture-group substitution was emitting literal `$1`. The `.env` rule over-matched unrelated lines. JWT minimum segment length missed degenerate tokens |
+| 4 | Model-context redaction before any Jev/System-2 call. Counts in telemetry | PASS | `apps/desktop/src/main/pipeline/redactor.ts` (`redactText`/`redactEvidenceFact`, see "Redaction details"). Applied in `jev-stage.ts` to the task prompt, every evidence fact, and every change-unit title/intent before Jev input assembly. Redaction counts are emitted as `redaction` telemetry events via `pipeline-runtime.ts`. Unit tests in `redactor.test.ts` | Fixed in this pass: capture-group substitution was emitting literal `$1`. The `.env` rule over-matched unrelated lines. JWT minimum segment length missed degenerate tokens |
 | 5 | Command logging: every PTY command line stored in `commands` with `isDestructive` | PASS | `packages/storage` `commands` table with `isDestructive` column. `packages/evidence-engine/src/collectors/commands.ts` classifies destructive commands (`destructive.test.ts`). `pipeline-runtime.ts` now calls `db.recordCommand` for every ingested `command_executed` fact (replay + live evidence paths). Asserted in `pipeline-runtime.test.ts` | Fixed in this pass: `recordCommand` existed but nothing called it |
 | 6 | `json-render` specs validated against a closed catalog before render | PASS | The catalog is closed: `packages/ui-catalog` registers exactly the 11 SPEC §9.2 components (no dynamic registration). The compiler refuses unknown components/actions (`assertKnownSecondaryViews`/`assertKnownActions`, tested in `packages/ui-compiler`). `ui:spec`/`ui:specPatch` IPC payloads are zod-validated against `JsonRenderSpecSchema` (`packages/contracts/src/ipc.ts`). On receive, the renderer re-validates every spec/patch with `validateIncomingSpec`/`validateIncomingPatch` (`packages/ui-catalog/src/catalog-validation.ts`): a zod structural check plus a component-name check against `CATALOG_COMPONENT_NAMES`. Invalid payloads are dropped and logged, never rendered (`WorkspaceHost.tsx`). Covered by `packages/ui-catalog/src/catalog-validation.test.ts` | |
 | 7 | Trace viewer reads are read-only and bounded (trace viewer design spec, R5 and D9) | PASS | `apps/desktop/src/main/trace-ipc.ts` registers `trace:listSessions`, `trace:rows` and `trace:payloads` through the same `handle()` wrapper (sender check, then zod bounds from `src/shared/local-channels.ts`: `limit <= 500`, `limit <= 5000`, 1 to 50 `seqs`). The handlers receive only a `TraceService` over `openTraceReader` (`packages/storage/src/trace-reader.ts`), a second SQLite connection with `PRAGMA query_only = ON`, so they cannot reach the runtime, the instruction router, Jev or the network. Main holds at most one prefetched `trace:rows` page per sender for at most 1 s (same session, `afterSeq` and limit as the sender's previous page, served behind the UNKNOWN_SESSION check), so it exposes nothing the sender could not read directly. A `trace:rows` page stops after 2 MiB of stored payload, and a string over 16 KiB of UTF-8 is clipped to a 4 KiB head and a 12 KiB tail; a `git_hunk`'s `diff.text`, already redacted and capped at 32 KiB when stored, passes whole. `trace.json` bundles (`replay`, `replay export`) pass every whole payload string through `redactText` before that clip, so a secret cannot straddle a cut, map the home directory to `~` and are written with mode 0600 (`apps/desktop/src/main/trace-bundle.ts`). Covered by `packages/storage/src/trace-reader.test.ts` (writes throw), `apps/desktop/src/main/trace-ipc.test.ts` (a pending instruction stays pending; event count, `lastEventSeq` and the database files are unchanged), `trace-bundle.test.ts` (a private key across the 4 KiB head cut leaves no key line) and `replay/cli-entry.test.ts` | The viewer lists sessions from every repository by design. Bundles stay on this machine; sharing them is out of scope for v1 |
@@ -15,14 +15,26 @@ Status: verified 2026-09-19, stabilization pass (T9-4).
 
 ## Redaction details
 
-- Rules (order matters, so later rules never see earlier redacted spans):
-  - AWS access key IDs (`AKIA|ASIA|ABIA|ACCA` + 16)
-  - JWT (`eyJ` three-part)
-  - PEM private keys
-  - `password|passwd|pwd=…`
-  - `token|access_token|refresh_token|api_key|apikey|secret[:=]…`
-  - `.env`-style uppercase `*KEY|TOKEN|SECRET|PASSWORD|PASSWD*=…` lines
-- Redacted spans are replaced with `[REDACTED:<kind>]`. The per-call count is aggregated into a `redaction` telemetry event.
+The rules live in `packages/evidence-engine/src/redactor.ts`. The desktop app and the repository
+briefing agent share them.
+
+- Shapes, matched first wherever they appear: AWS access key IDs, JWT, PEM private keys, GitHub,
+  GitLab, Slack, npm, PyPI, Docker and Hugging Face tokens, OpenAI, Anthropic, Stripe, Google and
+  SendGrid keys, Slack and Discord webhook URLs, `Bearer` and `Basic` values, `curl -u name:password`,
+  passwords in URLs, and `aws_secret_access_key`.
+- Named values, matched second: the value of a key that ends in password, passphrase, secret, token,
+  or an API, private, access, signing or encryption key. The key may be quoted, snake_case, kebab-case
+  or camelCase, and the value may follow `:`, `=`, `:=`, `=>` or a command-line flag. This covers YAML,
+  JSON (also inside an encoded string), source code and shell commands.
+- Environment lines: any uppercase name that contains KEY, TOKEN, SECRET or PASSWORD, also after a line
+  number, a `file:line:` prefix, a diff or list marker, or `export`.
+- Code stays readable. A type (`password: string`), a call (`token = getToken()`), a property
+  (`process.env.API_KEY`), an identifier (`{ token: accessToken }`) and a reference (`${DB_PASSWORD}`)
+  are not values. When the rules cannot tell code from a literal, they redact.
+- Known limits: a password that looks like a call (`password = pa(ss1)`), a secret under a key with
+  another name, and a secret in prose ("the password is …") are not recognized.
+- Redacted spans are replaced with `[REDACTED:<kind>]`, and a second pass changes nothing. Rows stored
+  before a rule existed keep the text they were stored with. The per-call count is aggregated into a `redaction` telemetry event.
 - Secrets are never logged: jev-router constructs the TypeSafe SDK with `logLevel: "off"` and never logs the API key (typesafe-spike, §1). The redaction pipeline runs upstream of jev-router (typesafe-spike, §6.3).
 
 ## Known v0 bounds (explicit SPEC §3.7 decisions, not gaps)

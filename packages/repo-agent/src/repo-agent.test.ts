@@ -144,6 +144,20 @@ describe("repository briefing boundary", () => {
     expect(malformed.omitted).toBe(4);
   });
 
+  it("redacts environment lines an agent read, whatever tool printed them", async () => {
+    const root = await fixture();
+    const log = path.join(root, "activity.jsonl");
+    const value = "Zx9mQ7planted";
+    const result = (text: string) => JSON.stringify({ type: "user", message: { role: "user", content: [{ type: "tool_result", content: text }] } });
+    await writeFile(log, [
+      result(`DB_PASSWORD=${value} first line`), result(`     1\tSTRIPE_KEY=${value}`), result(`1→STRIPE_KEY=${value}`), result(`.env:1:STRIPE_KEY=${value}`),
+      JSON.stringify({ type: "item.completed", item: { type: "command_execution", command: `STRIPE_KEY='${value} x' npm start`, exit_code: 0, aggregated_output: `password: ${value}` } }),
+    ].join("\n"));
+    const activity = await readActivity(log, "activity:1");
+    expect(activity.records).toHaveLength(5);
+    expect(JSON.stringify(activity)).not.toContain(value);
+  });
+
   it("validates real source lines, rejects stale and fabricated evidence, and isolates durable state by checkout", async () => {
     const root = await fixture();
     const context = await collectRepository({ repo: root });
