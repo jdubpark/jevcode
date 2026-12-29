@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type {
   ChoiceAnswer,
@@ -213,16 +213,18 @@ describe("TypeSafeClient.health", () => {
 });
 
 describe("defaultEnvReader", () => {
-  it("reads TYPESAFE_* variables from process.env", () => {
-    const saved = process.env.TYPESAFE_API_KEY;
-    try {
-      process.env.TYPESAFE_API_KEY = "abc";
-      expect(defaultEnvReader().TYPESAFE_API_KEY).toBe("abc");
-      delete process.env.TYPESAFE_API_KEY;
-      expect(defaultEnvReader().TYPESAFE_API_KEY).toBeUndefined();
-    } finally {
-      process.env.TYPESAFE_API_KEY = saved;
-    }
+  afterEach(() => vi.unstubAllEnvs());
+
+  // Both keys are stubbed, so a real key in the shell cannot reach a failure message.
+  it("reads TYPESAFE_* variables from process.env, and JEV_API_KEY before them", () => {
+    vi.stubEnv("JEV_API_KEY", undefined);
+    vi.stubEnv("TYPESAFE_API_KEY", "abc");
+    expect(defaultEnvReader().TYPESAFE_API_KEY).toBe("abc");
+    vi.stubEnv("JEV_API_KEY", "def");
+    expect(defaultEnvReader().TYPESAFE_API_KEY).toBe("def");
+    vi.stubEnv("JEV_API_KEY", undefined);
+    vi.stubEnv("TYPESAFE_API_KEY", undefined);
+    expect(defaultEnvReader().TYPESAFE_API_KEY).toBeUndefined();
   });
 });
 
