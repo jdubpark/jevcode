@@ -482,8 +482,30 @@ describe("clustering: validation and failure attachment", () => {
     expect(statuses([edit, red(0, 2), green(5, 3), red(10, 4)])).toMatchObject({ "tests/price.test.ts": "failed" });
     // Another command passing says nothing about the tests that failed.
     expect(statuses([edit, red(0, 2), green(0, 3, "pnpm test:other")])).toEqual({ "src/price.ts": "failed", "tests/price.test.ts": "failed" });
+    // Neither does an edit in between.
     const fix = seq({ fact: hunk("src/price.ts", tsOf(0, 20)), factId: "fix", seq: 3, batchId: 40 });
-    expect(statuses([edit, red(0, 2), fix, green(0, 4, "pnpm test:other")])).toMatchObject({ "src/price.ts": "validated" });
+    expect(statuses([edit, red(0, 2), fix, green(0, 4, "pnpm test:other")])).toEqual({ "src/price.ts": "failed", "tests/price.test.ts": "failed" });
+    expect(statuses([edit, red(0, 2), fix, green(0, 4)])).toEqual({ "src/price.ts": "validated", "tests/price.test.ts": "validated" });
+    // A later run that names the failing test file does count, with or without an edit.
+    expect(statuses([edit, red(0, 2), fix, green(0, 4, "pnpm vitest run tests/price.test.ts")])).toEqual({ "src/price.ts": "validated", "tests/price.test.ts": "validated" });
+    expect(statuses([edit, red(0, 2), green(5, 3, "pnpm vitest run tests/price.test.ts")])).toEqual({ "src/price.ts": "validated", "tests/price.test.ts": "validated" });
+  });
+
+  it("keeps a failure that a narrower passing run did not cover", () => {
+    const edit = seq({ fact: hunk("src/price.ts", tsOf(0, 0)), factId: "edit", seq: 1, batchId: 0 });
+    const failure = (file: string) => ({ file, testName: "breaks", message: "boom" });
+    const red = (failed: number, files: string[]) => seq({ fact: testResult(tsOf(0, 10), { failed, failures: files.map(failure) }), factId: "red", seq: 2, batchId: 20 });
+    const green = (second: number, seqNo: number, command: string) =>
+      seq({ fact: testResult(tsOf(0, second), { passed: 1, command }), factId: `green${seqNo}`, seq: seqNo, batchId: second * 2 });
+    const status = (...facts: SequencedFact[]) => run(facts).units.find((unit) => unit.files.includes("src/price.ts"))?.status;
+
+    const two = red(2, ["tests/a.test.ts", "tests/b.test.ts"]);
+    expect(status(edit, two, green(20, 3, "vitest run tests/a.test.ts"))).toBe("failed");
+    expect(status(edit, two, green(20, 3, "vitest run tests/a.test.ts"), green(30, 4, "vitest run tests/b.test.ts"))).toBe("validated");
+    expect(status(edit, two, green(20, 3, "vitest run tests/a.test.ts tests/b.test.ts"))).toBe("validated");
+    // The run counts more failures than it names, or names none.
+    expect(status(edit, red(2, ["tests/a.test.ts"]), green(20, 3, "vitest run tests/a.test.ts"))).toBe("failed");
+    expect(status(edit, red(1, []), green(20, 3, "vitest run tests/a.test.ts"))).toBe("failed");
   });
 
   it("does not let a run that ran no test clear a failure or validate a unit", () => {

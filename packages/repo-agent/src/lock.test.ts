@@ -28,16 +28,27 @@ describe("lock file", () => {
     }
   });
 
-  it("tells an owner whose lock was taken over to stop, and leaves the new owner's lock alone", async () => {
-    const first = (await acquireLock(file, 1))!;
-    await new Promise((resolve) => setTimeout(resolve, 5));
-    expect(await first.refresh()).toBe(false);
-    const second = (await acquireLock(file, 60_000))!;
+  it("keeps the lock for work that takes longer than its expiry", async () => {
+    const lock = (await acquireLock(file, 1500))!;
+    await new Promise((resolve) => setTimeout(resolve, 2000));
     expect(await acquireLock(file, 60_000)).toBeNull();
+    expect(await lock.held()).toBe(true);
+    expect(lock.lost.aborted).toBe(false);
+    await lock.release();
+    expect(await readdir(directory)).toEqual([]);
+  });
+
+  it("tells an owner that could not renew its lock to stop, and leaves the new owner's lock alone", async () => {
+    const first = (await acquireLock(file, 50))!;
+    // A suspended process renews nothing.
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 80);
     expect(await first.held()).toBe(false);
+    const second = (await acquireLock(file, 60_000))!;
+    await new Promise((resolve) => { if (first.lost.aborted) resolve(null); else first.lost.addEventListener("abort", resolve, { once: true }); });
+    expect(await acquireLock(file, 60_000)).toBeNull();
     await first.release();
-    expect(await second.refresh()).toBe(true);
     expect(await second.held()).toBe(true);
+    await second.release();
   });
 
   it("loses no update when many writers change one file", async () => {

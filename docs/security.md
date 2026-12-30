@@ -15,7 +15,7 @@ Status: verified 2026-09-19, stabilization pass (T9-4).
 
 ## Redaction details
 
-The rules live in `packages/evidence-engine/src/redactor.ts`. The desktop app and the repository
+The rules live in `packages/evidence-engine/src/redactor.ts` and `named-values.ts`. The desktop app and the repository
 briefing agent share them.
 
 - Shapes, matched first wherever they appear: AWS access key IDs, JWT, PEM private keys, GitHub,
@@ -26,14 +26,21 @@ briefing agent share them.
   or an API, private, access, signing or encryption key. The key may be quoted, snake_case, kebab-case
   or camelCase, and the value may follow `:`, `=`, `:=`, `=>` or a command-line flag. This covers YAML,
   JSON (also inside an encoded string), source code and shell commands.
+- A named value is hidden whole, over all the lines its format gives it: YAML block, folded, plain and
+  quoted text, TOML and Python long strings, lines that end in a backslash, here-documents, joined
+  strings and lists. The line count does not change. In a diff the old and the new file are followed
+  on their own, and the heading of a hunk counts as the line before it.
 - Environment lines: any uppercase name that contains KEY, TOKEN, SECRET or PASSWORD, also after a line
   number, a `file:line:` prefix, a diff or list marker, or `export`.
 - Code stays readable. A type (`password: string`), a call (`token = getToken()`), a property
   (`process.env.API_KEY`), an identifier (`{ token: accessToken }`) and a reference (`${DB_PASSWORD}`)
   are not values. When the rules cannot tell code from a literal, they redact.
 - Known limits: a password that looks like a call (`password = pa(ss1)`), a secret under a key with
-  another name, and a secret in prose ("the password is …") are not recognized.
-- Redacted spans are replaced with `[REDACTED:<kind>]`, and a second pass changes nothing. Rows stored
+  another name, and a secret in prose ("the password is …") are not recognized. A mapping under a secret
+  key is judged by its own keys, so `password:` with `value: …` below it stays visible. A name such as
+  `STRIPE_KEY` counts in an environment line, not inside `{…}` or after `const`. A hunk that starts
+  inside a value, with its key neither in the hunk nor in the heading, says nothing about that value.
+- Redacted spans are replaced with `[REDACTED:<kind>]`, and a second pass shows nothing new. Rows stored
   before a rule existed keep the text they were stored with. The per-call count is aggregated into a `redaction` telemetry event.
 - Secrets are never logged: jev-router constructs the TypeSafe SDK with `logLevel: "off"` and never logs the API key (typesafe-spike, §1). The redaction pipeline runs upstream of jev-router (typesafe-spike, §6.3).
 

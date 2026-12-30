@@ -1,10 +1,9 @@
 #!/usr/bin/env node
-import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { describeStoredBrief, runAuto } from "./auto.js";
 import { CANCELLED, generateBrief, nothingSpent } from "./brief.js";
-import { assertContextUnchanged, collectRepository, contextFingerprint, repositoryRoot } from "./collect.js";
+import { assertContextUnchanged, collectRepository, hashesOf, repositoryRoot } from "./collect.js";
 import { configPath, defaultStateDirectory, loadConfig } from "./config.js";
 import { healthWarning, recordFailure, recordSuccess } from "./health.js";
 import { launchFromHook } from "./hook.js";
@@ -12,9 +11,8 @@ import { clean } from "./io.js";
 import { jevFromEnv } from "./jev.js";
 import { appendLedger, calibrate, churn, foldWriterUsage, newId, readLedger, readTuning, recentRuns, saveTuning, type LedgerEntry, type Verdict } from "./learning.js";
 import { buildPrompt, SECTIONS } from "./prompt.js";
-import { referencedEvidence, renderBrief } from "./report.js";
 import { writersFor, type RunnerName } from "./runner.js";
-import { previousContext, readCheckpoint, renderedPath, resolveStateDirectory, saveCheckpoint, saveSnapshot } from "./state.js";
+import { changesSince, checkpointOf, previousContext, readCheckpoint, renderCheckpoint, renderedPath, resolveStateDirectory, saveCheckpoint, type Checkpoint } from "./state.js";
 
 const HELP = `Jevcode repository briefing agent
 
@@ -72,6 +70,11 @@ async function readStdin(limit: number, label: string): Promise<string> {
 
 const write = (output: string) => new Promise<void>((resolve, reject) => process.stdout.write(output, (error) => error ? reject(error) : resolve()));
 
+const envelope = (checkpoint: Checkpoint) => ({
+  repo: checkpoint.repo, head: checkpoint.head, base: checkpoint.base ?? null, generatedAt: checkpoint.generatedAt, fingerprint: checkpoint.fingerprint,
+  brief: checkpoint.brief, evidence: checkpoint.evidence, coverage: checkpoint.coverage ?? [],
+});
+
 async function main(): Promise<void> {
   const { values, positionals } = parseArgs({ allowPositionals: true, options: {
     repo: { type: "string" }, base: { type: "string" }, log: { type: "string", multiple: true }, focus: { type: "string", multiple: true },
@@ -125,11 +128,12 @@ async function main(): Promise<void> {
     });
     if (values.format === "json") {
       // The current brief, refreshed or carried; generatedAt says which snapshot it describes.
-      const checkpoint = outcome.repo && outcome.directory ? await readCheckpoint(outcome.directory, outcome.repo) : null;
+      const stored = outcome.repo && outcome.directory ? await readCheckpoint(outcome.directory, outcome.repo) : null;
+      // A brief over another base, or one that does not name its base, does not answer this request.
+      const checkpoint = stored && (outcome.base === undefined || stored.base === outcome.base) ? stored : null;
       const decision = { action: outcome.action, reason: clean(outcome.reason), judge: outcome.judgment?.judge ?? null, worthwhile: outcome.judgment?.worthwhile ?? null, scope: outcome.judgment?.scope ?? null };
       await write(JSON.stringify(checkpoint ? {
-        decision, repo: checkpoint.repo, head: checkpoint.head, base: checkpoint.base ?? null, generatedAt: checkpoint.generatedAt, fingerprint: checkpoint.fingerprint,
-        brief: checkpoint.brief, evidence: checkpoint.evidence, coverage: checkpoint.coverage ?? [],
+        decision, ...envelope(checkpoint),
         ...(values["report-usage"] && outcome.action === "run" && outcome.usage ? { usage: outcome.usage } : {}),
       } : { decision, repo: outcome.repo ?? null, brief: null }, null, 2) + "\n");
     } else await write(`${new Date().toISOString()} ${outcome.action}: ${clean(outcome.reason)}${outcome.briefPath ? `\nBrief: ${outcome.briefPath}` : ""}\n`);
@@ -143,9 +147,9 @@ async function main(): Promise<void> {
     const warning = await healthWarning(directory);
     if (command === "show") {
       if (warning) await write(`${warning}\n\n`);
-      const rendered = await readFile(renderedPath(directory, repo), "utf8").catch(() => null);
-      if (rendered === null) throw new Error("No generated brief exists for this checkout yet. Run jevcode brief or jevcode auto.");
-      await write(`${await describeStoredBrief(directory, repo)}\n\n${rendered}`);
+      const checkpoint = await readCheckpoint(directory, repo);
+      if (checkpoint === null) throw new Error("No generated brief exists for this checkout yet. Run jevcode brief or jevcode auto.");
+      await write(`${await describeStoredBrief(directory, checkpoint)}\n\n${renderCheckpoint(checkpoint)}`);
       return;
     }
     if (command === "feedback") {
@@ -192,7 +196,8 @@ async function main(): Promise<void> {
   if (command === "context") { process.stdout.write(JSON.stringify(context, null, 2) + "\n"); return; }
   const stateDir = values["no-state"] ? "" : await resolveStateDirectory(stateOption, context.repo);
   const previous = values["no-state"] ? null : await readCheckpoint(stateDir, context.repo);
-  const prompt = buildPrompt(context, values.question, previousContext(previous, context));
+  const since = previous ? await changesSince(previous, context.repo, hashesOf(context)) : { changed: [], removed: [] };
+  const prompt = buildPrompt(context, values.question, previousContext(previous, since));
   if (command === "prompt") { process.stdout.write(prompt + "\n"); return; }
   log(`Reviewing ${context.components.length} components and ${context.changed.length} changed source paths…`);
   listen();
@@ -204,11 +209,13 @@ async function main(): Promise<void> {
   };
   const spent = nothingSpent();
   let result: Awaited<ReturnType<typeof generateBrief>>;
+  let checkpoint: Checkpoint;
   try {
     result = await generateBrief({
       context, prompt, writers, deadline: started + timeout * 1000, signal: abort.signal,
       judge: values["no-verify"] ? null : jevFromEnv(), verifyThreshold: tuning?.verifyThreshold ?? 0.35, spent, log,
     });
+    checkpoint = await checkpointOf(context, result.brief);
     // The claim check ran after the last freshness check.
     await assertContextUnchanged(context);
     if (abort.signal.aborted) throw new Error(CANCELLED);
@@ -216,15 +223,11 @@ async function main(): Promise<void> {
     await record({ error: error instanceof Error && error.name !== "ZodError" ? clean(error.message).slice(0, 500) : "invalid report", writer: spent.writer, model: spent.model, attempts: spent.attempts, writerUsage: foldWriterUsage(spent.usage) }).catch(() => {});
     throw error;
   } finally { process.removeListener("SIGINT", cancel); process.removeListener("SIGTERM", cancel); }
-  const { brief } = result;
-  const rendered = renderBrief(brief, context);
-  const output = values.format === "json" ? JSON.stringify({ repo: context.repo, head: context.head, base: context.base, generatedAt: context.generatedAt, fingerprint: contextFingerprint(context), brief, evidence: referencedEvidence(brief, context), coverage: context.limitations }, null, 2) + "\n" : rendered;
-  await write(output);
+  await write(values.format === "json" ? JSON.stringify(envelope(checkpoint), null, 2) + "\n" : renderCheckpoint(checkpoint));
   if (!values["no-state"]) {
-    await saveCheckpoint(stateDir, context, brief, rendered);
-    await saveSnapshot(stateDir, context);
+    await saveCheckpoint(stateDir, checkpoint);
     await recordSuccess(stateDir, new Date());
-    await record({ ok: true, writer: result.writer, model: result.model, attempts: result.attempts, writerUsage: foldWriterUsage(result.writerUsage), jevUsage: result.jevUsage, churn: churn(previous?.brief ?? null, brief), weakClaims: result.weakClaims, removedClaims: result.removedClaims, unsupportedAtDefault: result.unsupportedAtDefault, removed: result.removed });
+    await record({ ok: true, writer: result.writer, model: result.model, attempts: result.attempts, writerUsage: foldWriterUsage(result.writerUsage), jevUsage: result.jevUsage, churn: churn(previous?.brief ?? null, result.brief), weakClaims: result.weakClaims, removedClaims: result.removedClaims, unsupportedAtDefault: result.unsupportedAtDefault, removed: result.removed });
   }
 }
 

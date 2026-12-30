@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -19,6 +19,12 @@ type GitHunkFact = Extract<EvidenceFact, { type: "git_hunk" }>;
 
 function fakeGit(responses: Record<string, string>): GitExec {
   return async (args) => {
+    if (args.includes("--numstat")) {
+      // One call for every tracked file: all counts, then all patches.
+      const files = args.slice(args.indexOf("--") + 1).map((file) => file.replace(":(literal)", ""));
+      const counts = files.map((file) => `${responses[`diff --numstat HEAD -- ${file}`]}\0`);
+      return `${counts.join("")}\0${files.map((file) => responses[`diff HEAD -- ${file}`]).join("")}`;
+    }
     const key = args.join(" ");
     return responses[key] ?? "";
   };
@@ -307,6 +313,47 @@ describe("createGitCollector in a repository", () => {
       "gone.ts": "+0 -1",
     });
     expect(await collect()).toEqual({});
+  });
+
+  it("reads the diffs of all tracked files with one call, each as git shows it alone", async () => {
+    const names = [...Array.from({ length: 30 }, (_, index) => `src/f${index}.ts`), "a[1].ts", "a1.ts", "tab\t\"é\".ts", "old.ts", "mode.sh", "link", "image.bin", "gone.ts"];
+    const { root, git, write } = repository(Object.fromEntries(names.map((name) => [name, `one\ntwo\n${name}\n`])));
+    const calls: string[][] = [];
+    const raw = new Map<string, string>();
+    const collector = createGitCollector(root, {
+      execGit: (args, opts) => {
+        calls.push(args);
+        return defaultGitExec()(args, opts);
+      },
+      prepareDiff: (file, rawDiff) => {
+        raw.set(file, rawDiff);
+        return { hash: "0123456789abcdef", bytes: 0, truncated: false, redactions: 0, withheld: "not_captured" };
+      },
+    });
+    await collector.baseline();
+    for (const name of names) write(name, `one\n2\n${name}\ndiff --git a/x b/x\n`);
+    git("mv", "old.ts", "new.ts");
+    write("mode.sh", "one\ntwo\nmode.sh\n");
+    chmodSync(join(root, "mode.sh"), 0o755);
+    rmSync(join(root, "link"));
+    symlinkSync("a1.ts", join(root, "link"));
+    write("image.bin", "a\0b");
+    rmSync(join(root, "gone.ts"));
+    calls.length = 0;
+    const facts = await collector.collect();
+    expect(facts).toHaveLength(names.length + 1);
+    expect(calls.filter((args) => args[0] === "diff")).toHaveLength(1);
+    for (const [file, text] of raw) expect(text, file).toBe(git("diff", "HEAD", "--", `:(literal)${file}`));
+  });
+
+  it("still reports the other files when git cannot read one of them", async () => {
+    const { root, write, collector, collect } = repository({ "a.ts": "1\n", "b.ts": "1\n", "c.ts": "1\n", "d.ts": "1\n" });
+    await collector.baseline();
+    for (const name of ["a.ts", "b.ts", "c.ts", "d.ts"]) write(name, "2\n");
+    chmodSync(join(root, "b.ts"), 0);
+    expect(await collect()).toEqual({ "a.ts": "+1 -1", "c.ts": "+1 -1", "d.ts": "+1 -1" });
+    chmodSync(join(root, "b.ts"), 0o644);
+    expect(await collect()).toEqual({ "b.ts": "+1 -1" });
   });
 
   it("reports files in a repository without a commit, before and after the first one", async () => {

@@ -44,7 +44,7 @@ export interface UpdateRequest {
 }
 
 export function buildPrompt(context: RepoContext, question?: string, previous?: unknown, update?: UpdateRequest): string {
-  const { files: _files, ...packet } = context;
+  const { files: _files, quoted: _quoted, ...packet } = context;
   const limited = update ? updatePacket(context, update) : {
     ...packet,
     components: context.components.slice(0, 60),

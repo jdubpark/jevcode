@@ -346,6 +346,45 @@ Tests:       3 passed, 3 total
 \u001b[2m Test Files \u001b[22m \u001b[1m\u001b[31m1 failed\u001b[39m\u001b[22m\u001b[90m (1)\u001b[39m
 \u001b[2m      Tests \u001b[22m \u001b[1m\u001b[31m1 failed\u001b[39m\u001b[22m\u001b[2m | \u001b[22m\u001b[1m\u001b[32m2 passed\u001b[39m\u001b[22m\u001b[90m (3)\u001b[39m
 `, { runner: "vitest", passed: 2, failed: 1, files: ["src/bad.test.ts"] }],
+  ["pytest -qq that fails, then pytest -q that passes", `
+F                                                                        [100%]
+=========================== short test summary info ============================
+FAILED tests/test_a.py::test_bad - assert 1 == 2
+${PYTEST_QUIET_PASSED}`, { runner: "pytest", passed: 1, failed: 1, files: ["tests/test_a.py"] }],
+  ["pytest -qq that fails, then pytest -q that fails too", `
+=========================== short test summary info ============================
+FAILED tests/test_a.py::test_bad - assert 1 == 2
+.F                                                                       [100%]
+=========================== short test summary info ============================
+FAILED tests/test_b.py::test_worse - assert 3 == 4
+1 failed, 1 passed in 0.05s
+`, { runner: "pytest", passed: 1, failed: 2, files: ["tests/test_a.py", "tests/test_b.py"] }],
+  ["jest that is killed before its totals, then jest that passes", `
+FAIL ./bad.test.js
+  ● sum › breaks
+
+    expect(received).toBe(expected) // Object.is equality
+
+PASS ./ok.test.js
+
+Test Suites: 1 passed, 1 total
+Tests:       1 passed, 1 total
+`, { runner: "jest", passed: 1, failed: 1, files: ["bad.test.js"] }],
+  ["vitest that is killed before its totals, then vitest that passes", `${VITEST_OUTPUT.slice(0, VITEST_OUTPUT.indexOf(" Test Files"))}
+ RUN  v3.0.5 /srv/repo/rate-limit
+${VITEST_ALL_GREEN}`, { runner: "vitest", passed: 4, failed: 1, files: ["src/bad.test.ts"] }],
+  ["vitest that passes and prints what looks like a failure", `
+stdout | ok.test.ts > prints
+FAIL  a.test.ts > printed by the test
+
+ Test Files  1 passed (1)
+      Tests  1 passed (1)
+`, { runner: "vitest", passed: 1, failed: 0, files: [] }],
+  ["a go test binary that fails, then go test that passes", "--- FAIL: TestBad (0.00s)\n    bad_test.go:6: want 2\nFAIL\nok  \texample.com/g/ok\t0.568s\n",
+    { runner: "go", passed: 1, failed: 1, files: [] }],
+  ["pnpm -r where one package prints no totals", [
+    inPackage("p", "=========================== short test summary info ============================\nFAILED test_a.py::test_bad - assert 1 == 2\n"), inPackage("v", VITEST_ALL_GREEN),
+  ].join(""), { runner: "pytest, vitest", passed: 4, failed: 1, files: ["packages/p/test_a.py"] }],
   ["two vitest runs in one command", `${VITEST_OUTPUT}${VITEST_ALL_GREEN}`, { runner: "vitest", passed: 6, failed: 1, files: ["src/bad.test.ts"] }],
 ];
 

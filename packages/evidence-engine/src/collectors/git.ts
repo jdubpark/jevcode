@@ -12,7 +12,6 @@ import {
   isFormattingOnlyDiff,
   isLockfilePath,
   parseDiffHunks,
-  parseNumstat,
 } from "../hunks.js";
 import {
   resolveCollectorConfig,
@@ -46,6 +45,9 @@ export interface PorcelainChange {
 /** The tree of a repository that has no commit yet. */
 const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
+/** Diffs of untracked files that run at the same time. */
+const UNTRACKED_READS = 8;
+
 /** Every changed file by name: new folders are opened up, and a rename is a deletion and an addition. */
 export const STATUS_ARGS = ["status", "--porcelain", "-z", "--no-renames", "--untracked-files=all"];
 
@@ -71,6 +73,40 @@ export function isUntracked(change: PorcelainChange | undefined): boolean {
 /** One file's diff against a commit. Git shows an untracked file only when it is compared with nothing. */
 export function diffArgs(file: string, untracked: boolean, base: string): string[] {
   return untracked ? ["diff", "--no-index", "--", "/dev/null", file] : ["diff", base, "--", file];
+}
+
+interface FileDiff {
+  added: number;
+  removed: number;
+  diffText: string;
+}
+
+/**
+ * Reads the output of `git diff -z --numstat -p`: the counts of every file, then every file's patch in the same
+ * order. Null when the two do not pair up.
+ */
+function parseDiffs(output: string): Map<string, FileDiff> | null {
+  const diffs = new Map<string, FileDiff>();
+  let at = 0;
+  while (at < output.length && output[at] !== "\0") {
+    const end = output.indexOf("\0", at);
+    const [added = "", removed = "", ...name] = output.slice(at, end).split("\t");
+    // A binary file has "-" for both counts.
+    diffs.set(name.join("\t"), { added: Number.parseInt(added, 10) || 0, removed: Number.parseInt(removed, 10) || 0, diffText: "" });
+    at = end + 1;
+  }
+  const patches: string[] = [];
+  let header = "";
+  for (const patch of output.slice(at + 1).split(/(?<=\n)(?=diff --git )/)) {
+    // A file that became a link has two patches under the same header. A lone file owns the whole text.
+    const own = patch.slice(0, patch.indexOf("\n"));
+    if (patches.length > 0 && (own === header || diffs.size === 1)) patches[patches.length - 1] += patch;
+    else patches.push(patch);
+    header = own;
+  }
+  if (diffs.size > 0 && patches.length !== diffs.size) return null;
+  [...diffs.values()].forEach((diff, index) => { diff.diffText = patches[index] ?? ""; });
+  return diffs;
 }
 
 export function isSafeRelativePath(filePath: string): boolean {
@@ -135,20 +171,32 @@ export function createGitCollector(
     return hash;
   }
 
-  async function diffFor(
-    file: string,
-    status: PorcelainChange,
-  ): Promise<{ added: number; removed: number; diffText: string } | null> {
-    const rev = base ?? "HEAD";
-    const diffText = await git(diffArgs(file, isUntracked(status), rev), true);
-    if (diffText.trim() === "") return null;
-    if (isUntracked(status)) {
-      const added = parseDiffHunks(diffText).reduce((total, hunk) => total + hunk.addedLines.length, 0);
-      return { added, removed: 0, diffText };
-    }
-    // One file, so one line. Its name can be quoted.
-    const [counts] = parseNumstat(await git(["diff", "--numstat", rev, "--", file], true)).values();
-    return { added: counts?.added ?? 0, removed: counts?.removed ?? 0, diffText };
+  /**
+   * The diffs of tracked files, read with one git call. When that call fails, because Git cannot read one of the
+   * files or they are too much for one call, each half is read on its own.
+   */
+  async function trackedDiffs(files: readonly string[]): Promise<Map<string, FileDiff>> {
+    if (files.length === 0) return new Map();
+    const args = ["diff", "-z", "--numstat", "-p", "--no-renames", base ?? "HEAD", "--", ...files.map((file) => `:(literal)${file}`)];
+    const alone = files.length === 1;
+    const diffs = await git(args, alone).then(parseDiffs, () => null);
+    if (diffs !== null || alone) return diffs ?? new Map();
+    const half = files.length >> 1;
+    return new Map([...(await trackedDiffs(files.slice(0, half))), ...(await trackedDiffs(files.slice(half)))]);
+  }
+
+  async function diffsOf(files: readonly string[], changes: ReadonlyMap<string, PorcelainChange>): Promise<Map<string, FileDiff>> {
+    const diffs = await trackedDiffs(files.filter((file) => !isUntracked(changes.get(file))));
+    // Git compares one untracked file per call.
+    const untracked = files.filter((file) => isUntracked(changes.get(file))).values();
+    await Promise.all(Array.from({ length: UNTRACKED_READS }, async () => {
+      for (const file of untracked) {
+        const diffText = await git(diffArgs(file, true, ""), true);
+        const added = parseDiffHunks(diffText).reduce((total, hunk) => total + hunk.addedLines.length, 0);
+        diffs.set(file, { added, removed: 0, diffText });
+      }
+    }));
+    return diffs;
   }
 
   async function changedFiles(): Promise<Map<string, PorcelainChange>> {
@@ -180,10 +228,14 @@ export function createGitCollector(
       return sinkFacts(cfg.sink);
     },
     async baseline(): Promise<void> {
-      for (const [file, status] of await changedFiles()) {
-        const content = (await contentOf(file)) ?? (await diffFor(file, status))?.diffText;
-        if (content !== undefined) before.set(file, content);
+      const changes = await changedFiles();
+      const submodules: string[] = [];
+      for (const file of changes.keys()) {
+        const content = await contentOf(file);
+        if (content === null) submodules.push(file);
+        else before.set(file, content);
       }
+      for (const [file, diff] of await diffsOf(submodules, changes)) before.set(file, diff.diffText);
     },
     async collect(): Promise<EvidenceFact[]> {
       const changes = await changedFiles();
@@ -191,13 +243,17 @@ export function createGitCollector(
       for (const file of [...reported.keys()]) {
         if (!changes.has(file)) reported.delete(file);
       }
-      const emitted: EvidenceFact[] = [];
-      for (const [file, status] of changes) {
-        const last = reported.get(file) ?? before.get(file);
+      const last = (file: string): string | undefined => reported.get(file) ?? before.get(file);
+      const pending = new Map<string, string | null>();
+      for (const file of changes.keys()) {
         const content = await contentOf(file);
-        if (content !== null && content === last) continue;
-        const diff = await diffFor(file, status);
-        if (!diff || (content === null && diff.diffText === last)) continue;
+        if (content === null || content !== last(file)) pending.set(file, content);
+      }
+      const diffs = await diffsOf([...pending.keys()], changes);
+      const emitted: EvidenceFact[] = [];
+      for (const [file, content] of pending) {
+        const diff = diffs.get(file);
+        if (diff === undefined || diff.diffText.trim() === "" || (content === null && diff.diffText === last(file))) continue;
         reported.set(file, content ?? diff.diffText);
         const fact: EvidenceFact = {
           type: "git_hunk",

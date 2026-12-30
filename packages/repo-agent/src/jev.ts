@@ -1,6 +1,6 @@
 import { TypeSafeClient } from "@typesafe-ai/sdk";
 import type { RepoContext } from "./collect.js";
-import { clean, readSource } from "./io.js";
+import { clean, cleanLines, readSource } from "./io.js";
 import { SECTIONS, type Section } from "./prompt.js";
 import { REMOVAL_NOTE, type Brief, type Citation } from "./report.js";
 
@@ -148,14 +148,14 @@ export function claimsOf(brief: Brief): ClaimRef[] {
 }
 
 /** Small windows around each citation; the same redaction as the prompt packet. */
-async function excerpt(ref: Citation, context: RepoContext, sources: Map<string, string[] | null>): Promise<string> {
+async function excerpt(ref: Citation, context: RepoContext, sources: Map<string, string[]>): Promise<string> {
   if (ref.source.startsWith("activity:")) {
     return clip(context.activity.find((log) => log.source === ref.source)?.records.find((entry) => entry.line === ref.line)?.text ?? "", 400);
   }
   const lines = ref.source.startsWith("patch:")
     ? context.patches.find((entry) => entry.source === ref.source)?.text.split("\n") ?? []
     : await (async () => {
-      if (!sources.has(ref.source)) sources.set(ref.source, (await readSource(context.repo, ref.source))?.split("\n") ?? null);
+      if (!sources.has(ref.source)) sources.set(ref.source, cleanLines(await readSource(context.repo, ref.source) ?? ""));
       return sources.get(ref.source) ?? [];
     })();
   return clip(lines.slice(Math.max(0, ref.line - 3), ref.line + 2).join("\n"), 500);
@@ -167,7 +167,7 @@ export interface ClaimSupport { section: Section; index: number; support: number
 export async function verifyClaims(transport: JevTransport, brief: Brief, context: RepoContext, signal?: AbortSignal): Promise<{ support: ClaimSupport[]; usage: JevUsage }> {
   const claims = claimsOf(brief).slice(0, 30);
   if (claims.length === 0) return { support: [], usage: { input: 0, output: 0 } };
-  const sources = new Map<string, string[] | null>();
+  const sources = new Map<string, string[]>();
   const state: Record<string, unknown> = {};
   const questions: Record<string, JevQuestion> = {};
   for (const [position, claim] of claims.entries()) {

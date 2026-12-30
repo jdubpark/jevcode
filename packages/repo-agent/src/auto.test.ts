@@ -15,7 +15,7 @@ import { heuristicGate, jevGate, type GateSignals, type JevQuestion, type JevTra
 import { calibrate, churn, DEFAULT_TUNING, readLedger, readTuning, type LedgerEntry } from "./learning.js";
 import { buildPrompt } from "./prompt.js";
 import { BriefSchema, renderBrief, validateBrief, type Brief } from "./report.js";
-import { readCheckpoint, saveCheckpoint } from "./state.js";
+import { checkpointOf, readCheckpoint, saveCheckpoint } from "./state.js";
 
 const exec = promisify(execFile);
 const temporary: string[] = [];
@@ -323,6 +323,8 @@ describe("automatic refresh", () => {
   async function auto(root: string, state: string, overrides: Partial<AutoOptions>) {
     return runAuto({ repo: root, logs: [], session: null, trigger: "hook", dryRun: false, stateDir: state, config, judge: null, writers: [writer("muse", [brief()])], log: () => {}, ...overrides });
   }
+
+  const described = async (state: string, root: string, now?: Date) => describeStoredBrief(state, (await readCheckpoint(state, root))!, now);
 
   it("skips cheaply when nothing changed, debounces, and runs an incremental update when Jev says so", async () => {
     const root = await fixture();
@@ -681,12 +683,12 @@ describe("automatic refresh", () => {
     await auto(root, state, { now: later(0) });
     const readme = await readFile(path.join(root, "README.md"), "utf8");
     await writeFile(path.join(root, "README.md"), "# Example\n\nTried another design.\n");
-    await saveCheckpoint(state, await collectRepository({ repo: root }), brief());
+    await saveCheckpoint(state, await checkpointOf(await collectRepository({ repo: root }), brief()));
     // README.md is clean again, so the cheap key equals the one of the automatic brief.
     await writeFile(path.join(root, "README.md"), readme);
-    expect(await describeStoredBrief(state, root)).toContain("; 1 source file changed since.");
+    expect(await described(state, root)).toContain("; 1 source file changed since.");
     expect(await auto(root, state, { judge: judge({ worthwhile: 0.9 }), now: later(30) })).toMatchObject({ action: "run" });
-    expect(await describeStoredBrief(state, root)).toContain("; up to date.");
+    expect(await described(state, root)).toContain("; up to date.");
   }, 30_000);
 
   it("says how old a stored brief is and how many source files changed since", async () => {
@@ -695,7 +697,7 @@ describe("automatic refresh", () => {
     await writeFile(path.join(root, "src/auth/policy.ts"), "export const allowed = () => true;\n");
     await auto(root, state, {});
     const written = Date.parse((await readCheckpoint(state, root))!.generatedAt);
-    const after = (minutes: number) => describeStoredBrief(state, root, new Date(written + minutes * 60_000));
+    const after = (minutes: number) => described(state, root, new Date(written + minutes * 60_000));
     expect(await after(5)).toBe("Written 5 min ago; up to date.");
     await exec("git", ["-C", root, "add", "-A"]);
     expect(await after(180)).toBe("Written 3 h ago; up to date.");
@@ -723,7 +725,7 @@ describe("automatic refresh", () => {
     // It does not say which brief its last check was about, so the source is compared once.
     expect(await auto(root, state, { now: later(1) })).toMatchObject({ action: "skip", reason: "source matches the last brief" });
     expect(await auto(root, state, { now: later(2) })).toMatchObject({ action: "skip", reason: "no source or activity change since the last check" });
-    expect(await describeStoredBrief(state, root)).toContain("; up to date.");
+    expect(await described(state, root)).toContain("; up to date.");
     expect(await healthWarning(state)).toBeNull();
     await writeFile(path.join(root, "README.md"), "# Example\n\nRewritten.\n");
     expect(await auto(root, state, { judge: judge({ worthwhile: 0.9, scope: "update" }), now: later(30) })).toMatchObject({ action: "run", reason: "update brief written by muse" });
@@ -800,6 +802,105 @@ describe("automatic refresh", () => {
     const unrelated = await fixture();
     await writeFile(path.join(unrelated, "README.md"), "# Example\n\nAnother repository.\n");
     expect(await auto(unrelated, state, { judge: judge({ worthwhile: 0.1, scope: "skip" }), now: later(30) })).toMatchObject({ reason: "full brief written by muse" });
+  }, 30_000);
+
+  it("stores no inherited brief when the run is cancelled, its source changes or its lock is taken over during the gate", async () => {
+    const root = await fixture();
+    const state = await scratch("jevcode-auto-state-");
+    // Enough files that one edit leaves a worktree nearly identical.
+    for (let index = 0; index < 8; index += 1) await writeFile(path.join(root, `src/api/route${index}.ts`), `export const route = ${index};\n`);
+    await exec("git", ["-C", root, "add", "."]);
+    await commit(root, "routes");
+    await writeFile(path.join(root, "src/auth/policy.ts"), "export const allowed = () => true;\n");
+    await auto(root, state, { now: later(0) });
+    const events: [string | null, (at: { target: string; lock: string; stop: AbortController }) => unknown][] = [
+      ["cancelled", ({ stop }) => stop.abort()],
+      ["Source changed during review", ({ target }) => writeFile(path.join(target, "src/auth/policy.ts"), "export const allowed = () => null;\n")],
+      ["another run took over", ({ lock }) => writeFile(lock, JSON.stringify({ pid: process.pid, token: "new owner", expiresAt: Date.now() + 60_000 }))],
+      [null, () => {}],
+    ];
+    for (const [reason, happen] of events) {
+      const target = path.join(await scratch("jevcode-worktree-"), "copy");
+      await exec("git", ["-C", root, "worktree", "add", "-q", "--detach", target]);
+      const stop = new AbortController();
+      const quiet = judge({ worthwhile: 0.1, scope: "skip" });
+      const gate: JevTransport = { async systemOne(request) { await happen({ target, lock: path.join(state, hash(target) + ".auto.lock"), stop }); return quiet.systemOne(request); } };
+      expect(await auto(target, state, { judge: gate, signal: stop.signal, now: later(30) })).toMatchObject({ action: reason === null ? "skip" : "failed", reason: expect.stringContaining(reason ?? "jev judged") });
+      const stored = (await readdir(state)).filter((file) => file.startsWith(hash(target)) && /\.(json|md)$/.test(file) && !file.includes("auto"));
+      expect(stored).toEqual(reason === null ? [`${hash(target)}.json`, `${hash(target)}.md`] : []);
+    }
+  }, 30_000);
+
+  it("notices a change to a quoted file that the source scan leaves out", async () => {
+    const root = await fixture();
+    const state = await scratch("jevcode-auto-state-");
+    const large = path.join(root, "src/table.ts");
+    const table = (first: string) => `export const first = "${first}";\n${"// padding line\n".repeat(80_000)}`;
+    await writeFile(large, table("a"));
+    await exec("git", ["-C", root, "add", "."]);
+    await commit(root, "table");
+    await writeFile(large, table("b"));
+    const author = writer("muse", [brief()]);
+    const supported = judge({ worthwhile: 0.9 });
+    const editing: JevTransport = { async systemOne(request) { await writeFile(large, table("c")); return supported.systemOne(request); } };
+    expect(await auto(root, state, { writers: [author], judge: editing, now: later(0) })).toMatchObject({ action: "failed", reason: expect.stringContaining("Source changed during review") });
+    expect(author.prompts[0]).toContain('+export const first = \\"b\\";');
+    expect(await readCheckpoint(state, root)).toBeNull();
+
+    expect(await auto(root, state, { now: later(30) })).toMatchObject({ action: "run" });
+    expect(await described(state, root)).toContain("; up to date.");
+    await writeFile(large, table("d"));
+    expect(await described(state, root)).toContain("; 1 source file changed since.");
+    expect(await auto(root, state, { judge: judge({ worthwhile: 0.9 }), now: later(60) })).toMatchObject({ action: "run" });
+  }, 30_000);
+
+  it("never answers a request for a base with a brief over another or an unknown one", async () => {
+    const root = await fixture();
+    const state = await scratch("jevcode-auto-state-");
+    const cli = new URL("../dist/cli.js", import.meta.url).pathname;
+    const env = { ...process.env, JEVCODE_BRIEFING: "", XDG_CONFIG_HOME: await scratch("jevcode-config-"), JEV_API_KEY: "", TYPESAFE_API_KEY: "" };
+    const ask = async (base: string) => JSON.parse((await exec(process.execPath, [cli, "auto", "--format", "json", "--base", base, "--repo", root, "--state-dir", state], { env })).stdout) as { decision: { action: string }; brief: unknown };
+    const parent = (await exec("git", ["-C", root, "rev-parse", "HEAD"])).stdout.trim();
+    await writeFile(path.join(root, "src/auth/policy.ts"), "export const allowed = () => true;\n");
+    await commit(root, "open policy");
+    await auto(root, state, { base: parent, now: later(0) });
+    // Another run holds the lock, so each request gets what is stored.
+    const lock = path.join(state, hash(root) + ".auto.lock");
+    await writeFile(lock, JSON.stringify({ pid: process.pid, token: "live", expiresAt: Date.now() + 60_000 }));
+    expect(await ask("HEAD~1")).toMatchObject({ decision: { action: "coalesced" }, brief: { summary: brief().summary } });
+    expect(await ask("HEAD")).toMatchObject({ decision: { action: "coalesced" }, brief: null });
+    await expect(ask("missing")).rejects.toMatchObject({ stderr: expect.stringContaining("Check the repository and revision") });
+
+    const file = path.join(state, hash(root) + ".json");
+    const { base: _base, ...unknown } = JSON.parse(await readFile(file, "utf8"));
+    await writeFile(file, JSON.stringify(unknown));
+    expect(await ask("HEAD~1")).toMatchObject({ brief: null });
+    await rm(lock);
+    expect(await auto(root, state, { base: parent, now: later(1) })).toMatchObject({ action: "run" });
+    expect((await readCheckpoint(state, root))?.base).toBe(parent);
+  }, 30_000);
+
+  it("shows the stored brief with its own age, whatever an older version left beside it", async () => {
+    const root = await fixture();
+    const state = await scratch("jevcode-auto-state-");
+    const at = (suffix: string) => path.join(state, hash(root) + suffix);
+    await writeFile(path.join(root, "src/auth/policy.ts"), "export const allowed = () => true;\n");
+    await auto(root, state, { now: later(0) });
+    // The store of the version before: the snapshot and the rendered brief in files of their own.
+    const { snapshot, quoted: _quoted, base: _base, ...old } = JSON.parse(await readFile(at(".json"), "utf8"));
+    await writeFile(at(".json"), JSON.stringify(old));
+    await writeFile(at(".snapshot.json"), JSON.stringify({ head: null, files: snapshot }));
+    await writeFile(at(".md"), "A brief from another run.\n");
+    const show = async () => (await exec(process.execPath, [new URL("../dist/cli.js", import.meta.url).pathname, "show", "--repo", root, "--state-dir", state])).stdout;
+    expect(await show()).toMatch(/^Written just now; up to date\.\n\nThe API delegates[^\n]*\n\nRepository: [^\n]* · Base: unknown · /);
+
+    await writeFile(path.join(root, "src/auth/policy.ts"), "export const allowed = () => null;\n");
+    const gate = judge({ worthwhile: 0.9, scope: "full" });
+    expect(await auto(root, state, { judge: gate, writers: [writer("muse", [brief({ summary: "The policy denies by default." })])], now: later(30) })).toMatchObject({ action: "run" });
+    // Compared with the snapshot, not with the committed file.
+    expect(gate.states[0]).toMatchObject({ changes: [{ path: "src/auth/policy.ts", lines: ["+ export const allowed = () => null;", "- export const allowed = () => true;"] }] });
+    expect(await show()).toContain("; up to date.\n\nThe policy denies by default.");
+    expect(await readFile(at(".md"), "utf8")).toContain("The policy denies by default.");
   }, 30_000);
 
   it("reads hook payloads", async () => {

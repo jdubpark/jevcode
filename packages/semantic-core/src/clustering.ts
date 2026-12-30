@@ -17,7 +17,7 @@ import { symbolId } from "@jevcode/contracts/node";
 import { deterministicCategory, isTestPath } from "./categories.js";
 import { hashId } from "./ids.js";
 import type { FailureRecord } from "./persistence.js";
-import { extractTestResult } from "./validation.js";
+import { extractTestResult, runsFailedTest } from "./validation.js";
 
 export interface SequencedFact {
   fact: EvidenceFact;
@@ -42,6 +42,13 @@ interface TestRun {
   command: string;
   failed: boolean;
   hosts: string[];
+}
+
+/** What is left of a failed run. */
+interface StandingRun {
+  failures: FailureRecord[];
+  /** The run failed in a way it did not name, so only its own command can clear it. */
+  unnamed: boolean;
 }
 
 export interface SessionInput {
@@ -908,8 +915,8 @@ export function clusterSession(input: SessionInput): SemanticProjection {
   // - on its command's first run in the bucket, the windows after the last run that
   //   came before the most recent change. With edits since the previous run that is
   //   the same range; with none, it is the batch the previous run covered.
-  // A passing run also reaches every unit that a failure of the same command still
-  // marks failed, whatever the bucket (red to green, flaky rerun). Every run of a window
+  // A passing run also reaches every unit with a failure that it clears, whatever the
+  // bucket (red to green, flaky rerun). Every run of a window
   // is decided from earlier windows only, and a failure wins over a pass in the same
   // window. Attaching runs bucket-wide grew each unit by every run (PL-1).
   const bucketWindowFiles = new Map<number, Map<number, Set<string>>>();
@@ -930,11 +937,11 @@ export function clusterSession(input: SessionInput): SemanticProjection {
     bucketWindowFiles.set(index, windows);
   }
 
-  const failureHostsByRun = new Map<string, string[]>();
-  for (const failure of failures) {
-    const hosts = failureHostsByRun.get(failure.validationId) ?? [];
-    hosts.push(...(failureHosts.get(failure.id) ?? []));
-    failureHostsByRun.set(failure.validationId, hosts);
+  const failuresByRun = new Map<string, FailureRecord[]>();
+  for (const failure of new Map(failures.map((failure) => [failure.id, failure])).values()) {
+    const failed = failuresByRun.get(failure.validationId) ?? [];
+    failed.push(failure);
+    failuresByRun.set(failure.validationId, failed);
   }
 
   const unitsTouching = (files: ReadonlySet<string>, alsoHost: (id: string) => boolean = () => false): string[] => {
@@ -965,9 +972,19 @@ export function clusterSession(input: SessionInput): SemanticProjection {
     bucketRuns.push(testRun);
     runsByBucket.set(testRun.bucketIndex, bucketRuns);
   }
-  // Per unit with a run: the commands whose failure still stands. This decides the unit's
-  // status below. A failure stands until its command passes or a run follows an edit.
-  const standingFailures = new Map<string, Set<string>>();
+  // Per unit with a run: what still stands of each failed command. This decides the unit's
+  // status below. A failure stands until its command passes, or until a later run passes the
+  // failing test file by name. An edit changes nothing.
+  const standingFailures = new Map<string, Map<string, StandingRun>>();
+  /** What still stands of a failed command after a passing run. Null when nothing does. */
+  const standingAfter = (passing: TestRun, command: string, standing: StandingRun): StandingRun | null => {
+    if (passing.command === command) return null;
+    const left = standing.failures.filter((failure) => !runsFailedTest(passing.command, failure, command));
+    return left.length === 0 && !standing.unnamed ? null : { ...standing, failures: left };
+  };
+  const clears = (passing: TestRun, id: string): boolean =>
+    [...(standingFailures.get(id) ?? [])].some(([command, standing]) =>
+      (standingAfter(passing, command, standing)?.failures.length ?? -1) < standing.failures.length);
   for (const [bucketIndex, bucketRuns] of runsByBucket) {
     const windowFiles = bucketWindowFiles.get(bucketIndex) ?? new Map<number, Set<string>>();
     const runsByWindow = new Map<number, TestRun[]>();
@@ -1010,20 +1027,31 @@ export function clusterSession(input: SessionInput): SemanticProjection {
         // A failing rerun with no edit since the previous run still reaches the latest batch, so a red run is never orphaned.
         return unitsTouching(changed.size > 0 ? changed : filesBetween(latestBatchStart(testRun), testRun.window));
       }
-      return unitsTouching(changed, (id) => standingFailures.get(id)?.has(testRun.command) === true);
+      return unitsTouching(changed, (id) => clears(testRun, id));
     };
     for (const window of [...runsByWindow.keys()].sort((a, b) => a - b)) {
       const inWindow = runsByWindow.get(window) ?? [];
       for (const testRun of inWindow) testRun.hosts = hostsFor(testRun);
-      const edited = new Set(unitsTouching(filesBetween(latestRunBefore(window), window)));
-      for (const id of edited) standingFailures.delete(id);
       // Passes first: a failure in the same window wins.
       for (const testRun of [...inWindow].sort((a, b) => Number(a.failed) - Number(b.failed))) {
-        for (const id of [...testRun.hosts, ...(failureHostsByRun.get(testRun.validation.id) ?? [])]) {
-          const standing = standingFailures.get(id) ?? new Set();
-          if (testRun.failed) standing.add(testRun.command);
-          else standing.delete(testRun.command);
+        const failed = failuresByRun.get(testRun.validation.id) ?? [];
+        for (const id of new Set([...testRun.hosts, ...failed.flatMap((failure) => failureHosts.get(failure.id) ?? [])])) {
+          const standing = standingFailures.get(id) ?? new Map<string, StandingRun>();
           standingFailures.set(id, standing);
+          if (testRun.failed) {
+            // A unit that the run reached through its changes answers for the whole run, another one for its own tests.
+            const reached = testRun.hosts.includes(id);
+            standing.set(testRun.command, {
+              failures: reached ? failed : failed.filter((failure) => failureHosts.get(failure.id)?.includes(id)),
+              unnamed: reached && (failed.length === 0 || testRun.validation.failed !== failed.length),
+            });
+            continue;
+          }
+          for (const [command, run] of [...standing]) {
+            const left = standingAfter(testRun, command, run);
+            if (left === null) standing.delete(command);
+            else standing.set(command, left);
+          }
         }
       }
     }

@@ -26,14 +26,19 @@ const VITEST_SUMMARY = new RegExp(String.raw`^\s*Tests\s+(?=.*${COUNT})(.+)$`, "
 const VITEST_FILES = new RegExp(String.raw`^\s*Test Files\s+(?=.*${COUNT})(.+)$`, "gm");
 // Errors outside a test, such as an unhandled rejection. They fail a run whose tests all pass.
 const VITEST_ERRORS = /^\s*Errors\s+(\d+ errors?)\s*$/gm;
+const VITEST_LIST = /^.*⎯ Failed (?:Tests|Suites) \d+ ⎯/m;
 const JEST_SUMMARY = /^\s*Tests:\s+(?=.*\d+ total\b)(.+)$/gm;
 const JEST_SUITES = /^\s*Test Suites:\s+(?=.*\d+ total\b)(.+)$/gm;
 // "=== 1 failed, 2 passed in 0.94s ===", and the same without the rules under -q.
+const PYTEST_LIST = /^=+ short test summary info =+/m;
 const PYTEST_SUMMARY = new RegExp(String.raw`^=*\s*(?=.*${COUNT})(\d+ [a-z]+(?:, \d+ [a-z]+)*) in \d[\d.]*s\b`, "gm");
 // "ok  \texample.com/a\t0.2s", "FAIL\texample.com/b [build failed]".
 const GO_PACKAGE = /^(ok|FAIL) *\t(\S.*)$/;
 const GO_TEST = /^--- (PASS|FAIL|SKIP): /;
-const SUMMARIES = [VITEST_SUMMARY, VITEST_FILES, JEST_SUMMARY, JEST_SUITES, PYTEST_SUMMARY, GO_PACKAGE];
+// A line that only a runner prints: its totals, or the start of its list of failures.
+const RUNNER_LINES = [
+  VITEST_SUMMARY, VITEST_FILES, VITEST_LIST, JEST_SUMMARY, JEST_SUITES, /^FAIL +\S/, PYTEST_SUMMARY, PYTEST_LIST, GO_PACKAGE, GO_TEST,
+];
 
 const SUITE_FAILED = "Test suite failed to run";
 
@@ -57,17 +62,25 @@ function countOf(text: string, summary: RegExp, word: string): number {
   return total;
 }
 
-/** The runner's summary decides whether tests failed. A heading that looks like a failure adds nothing to it. */
-function result(counts: Omit<RunnerResult, "failures">, failures: TestFailure[]): RunnerResult {
-  return {
-    ...counts,
-    // Output cut at the start can lack the line that names the file.
-    failures: counts.failed === 0 ? [] : failures.filter((failure) => failure.file !== "" && failure.testName !== ""),
-  };
+/**
+ * A run's totals say how many tests failed. When they count none, `listed` still holds failures: those of a run
+ * before it that stopped, or ran quietly, without printing totals.
+ */
+function result(counts: Omit<RunnerResult, "failures">, failures: TestFailure[], listed: TestFailure[]): RunnerResult {
+  // Output cut at the start can lack the line that names the file.
+  const named = (counts.failed > 0 ? failures : listed).filter((failure) => failure.file !== "" && failure.testName !== "");
+  return { ...counts, failed: counts.failed || named.length, failures: named };
+}
+
+/** The text from the heading of a runner's list of failures on. Empty without one. */
+function listIn(text: string, heading: RegExp): string {
+  const at = text.search(heading);
+  return at < 0 ? "" : text.slice(at);
 }
 
 function parseVitestOutput(text: string): RunnerResult | null {
-  if (!has(VITEST_SUMMARY, text) && !has(VITEST_FILES, text)) return null;
+  const list = listIn(text, VITEST_LIST);
+  if (list === "" && !has(VITEST_SUMMARY, text) && !has(VITEST_FILES, text)) return null;
   const failedTests = countOf(text, VITEST_SUMMARY, "failed");
   const passed = countOf(text, VITEST_SUMMARY, "passed");
   let skipped = countOf(text, VITEST_SUMMARY, "skipped");
@@ -78,7 +91,7 @@ function parseVitestOutput(text: string): RunnerResult | null {
   }
   // A file that cannot load fails no test.
   const failed = failedTests || countOf(text, VITEST_FILES, "failed") || countOf(text, VITEST_ERRORS, "errors?");
-  return result({ passed, failed, skipped }, parseVitestFailures(text));
+  return result({ passed, failed, skipped }, parseVitestFailures(text), parseVitestFailures(list));
 }
 
 function parseVitestFailures(text: string): TestFailure[] {
@@ -123,11 +136,13 @@ function collectMessageLines(
 }
 
 function parseJestOutput(text: string): RunnerResult | null {
-  if (!has(JEST_SUMMARY, text)) return null;
+  // Every failure stands under the FAIL line of its file.
+  const failures = parseJestFailures(text);
+  if (failures.length === 0 && !has(JEST_SUMMARY, text)) return null;
   const count = (word: string) => countOf(text, JEST_SUMMARY, word);
   // A suite that cannot run fails no test.
   const failed = count("failed") || countOf(text, JEST_SUITES, "failed");
-  return result({ passed: count("passed"), failed, skipped: count("skipped") }, parseJestFailures(text));
+  return result({ passed: count("passed"), failed, skipped: count("skipped") }, failures, failures);
 }
 
 function parseJestFailures(text: string): TestFailure[] {
@@ -174,14 +189,14 @@ function collectJestMessage(lines: string[], start: number): string {
 }
 
 function parsePytestOutput(text: string): RunnerResult | null {
-  const failures = parsePytestFailures(text);
-  // -qq prints the failures without a summary line.
-  if (!has(PYTEST_SUMMARY, text)) {
-    if (!text.includes("short test summary info")) return null;
-    return result({ passed: 0, failed: failures.length, skipped: 0 }, failures);
-  }
+  const list = listIn(text, PYTEST_LIST);
+  if (list === "" && !has(PYTEST_SUMMARY, text)) return null;
   const count = (word: string) => countOf(text, PYTEST_SUMMARY, word);
-  return result({ passed: count("passed"), failed: count("failed") + count("errors?"), skipped: count("skipped") }, failures);
+  return result(
+    { passed: count("passed"), failed: count("failed") + count("errors?"), skipped: count("skipped") },
+    parsePytestFailures(text),
+    parsePytestFailures(list),
+  );
 }
 
 function parsePytestFailures(text: string): TestFailure[] {
@@ -219,19 +234,23 @@ function parseGoOutput(text: string): RunnerResult | null {
     packages += 1;
     const silent = listed.PASS + listed.SKIP === 0 && !(pack[2] ?? "").includes("[no tests to run]");
     counts.passed += pack[1] === "ok" && silent ? 1 : listed.PASS;
-    // A package that does not build, or panics, lists no failing test.
-    counts.failed += pack[1] === "FAIL" ? Math.max(1, listed.FAIL) : 0;
+    // A package that does not build, or panics, lists no failing test. A failure listed before an "ok" is from a
+    // test binary that ran on its own and printed no package line.
+    counts.failed += Math.max(pack[1] === "FAIL" ? 1 : 0, listed.FAIL);
     counts.skipped += listed.SKIP;
     listed = { PASS: 0, FAIL: 0, SKIP: 0 };
   }
-  return packages === 0 ? null : result(counts, []);
+  counts.failed += listed.FAIL;
+  return packages === 0 ? null : { ...counts, failures: [] };
 }
 
-const PARSERS: Record<TestRunnerName, (text: string) => RunnerResult | null> = {
-  vitest: parseVitestOutput,
-  jest: parseJestOutput,
-  pytest: parsePytestOutput,
-  go: parseGoOutput,
+/** `between` splits the output where one run of the runner ends and the next one starts. */
+const PARSERS: Record<TestRunnerName, { between: RegExp; parse: (run: string) => RunnerResult | null }> = {
+  vitest: { between: /^(?=[ \t]*RUN[ \t]+v\d)/m, parse: parseVitestOutput },
+  jest: { between: /(?<=^[ \t]*Tests:.*\d+ total\b.*\n)/m, parse: parseJestOutput },
+  // -qq prints no totals, so a new list of failures starts a run too.
+  pytest: { between: /^(?==+ short test summary info =)|(?<=^=*[ \t]*\d+ [a-z]+(?:, \d+ [a-z]+)* in \d[\d.]*s\b.*\n)/m, parse: parsePytestOutput },
+  go: { between: /(?!)/, parse: parseGoOutput },
 };
 
 /** Splits interleaved pnpm -r output into one text per package. Text without such prefixes stays whole. */
@@ -242,7 +261,7 @@ function packageSections(text: string): Map<string, string> {
     const prefix = PACKAGE_PREFIX.exec(line);
     if (prefix === null) continue;
     const rest = line.slice(prefix[0].length);
-    if (SUMMARIES.some((summary) => has(summary, rest))) prefixes.add(prefix[0].trimEnd());
+    if (RUNNER_LINES.some((pattern) => has(pattern, rest))) prefixes.add(prefix[0].trimEnd());
   }
   const sections = new Map<string, string>();
   for (const line of lines) {
@@ -255,7 +274,7 @@ function packageSections(text: string): Map<string, string> {
   return sections;
 }
 
-/** Adds up the result of every runner in the output: one failure anywhere is a failure of the command. */
+/** Adds up the result of every run in the output: one failure anywhere is a failure of the command. */
 export function parseTestOutput(
   text: string,
   forcedRunner?: TestRunnerName,
@@ -265,15 +284,17 @@ export function parseTestOutput(
   const parts: RunnerResult[] = [];
   for (const [directory, section] of packageSections(text)) {
     for (const runner of runners) {
-      const parsed = PARSERS[runner](section);
-      if (parsed === null) continue;
-      if (directory !== "" && directory !== ".") {
-        for (const failure of parsed.failures) {
-          if (!failure.file.startsWith("/")) failure.file = `${directory}/${failure.file}`;
+      for (const run of section.split(PARSERS[runner].between)) {
+        const parsed = PARSERS[runner].parse(run);
+        if (parsed === null) continue;
+        if (directory !== "" && directory !== ".") {
+          for (const failure of parsed.failures) {
+            if (!failure.file.startsWith("/")) failure.file = `${directory}/${failure.file}`;
+          }
         }
+        found.add(runner);
+        parts.push(parsed);
       }
-      found.add(runner);
-      parts.push(parsed);
     }
   }
   if (parts.length === 0) return null;
