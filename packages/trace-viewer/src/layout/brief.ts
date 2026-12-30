@@ -2,6 +2,7 @@ import type { NarrativeSentence } from "@jevcode/contracts";
 
 import type { Chapter, Entity, Finding, Step, StepId, TraceSession } from "../model/index.js";
 import { ranNoTest } from "../model/classify.js";
+import { editTotals, testsSpec } from "../model/format.js";
 import type { TraceIndex } from "./trace-index.js";
 import { briefArchitecture } from "./brief-architecture.js";
 import { buildBriefDecisions, decisionSteps, type BriefDecisionCard } from "./brief-decisions.js";
@@ -18,7 +19,7 @@ export interface BriefModel {
   now:
     | { kind: "rule"; runningStepId: string | null; latestUnitId: string | null; pendingDecisionId: string | null }
     | { kind: "story"; sentences: NarrativeSentence[]; basisSeq: number; provenance?: "rule" | "model" };
-  changes: { unitId: string; title: string; added: number; removed: number; tests: { passed: number; failed: number } | null; attention: boolean }[];
+  changes: { unitId: string; title: string; added: number; removed: number; tests: { passed: number; failed: number; runFailed?: true } | null; attention: boolean }[];
   architecture: { overviewSentences: NarrativeSentence[] | null; componentCount: number; touched: string[]; scanning: { done: number; total: number } | null } | null;
   decisions: readonly BriefDecisionCard[];
 }
@@ -77,8 +78,7 @@ function changeOf(chapter: Chapter, session: TraceSession, index: TraceIndex): C
     const entry = index.entry(id);
     return entry?.kind === "step" ? session.steps[entry.position] : undefined;
   };
-  let added = 0;
-  let removed = 0;
+  const edits: Step[] = [];
   let tests: BriefChange["tests"] = null;
   let testsSeq = -1;
   const ids = new Set<string>([...chapter.stepIds, ...chapter.validationStepIds]);
@@ -86,19 +86,17 @@ function changeOf(chapter: Chapter, session: TraceSession, index: TraceIndex): C
     if (validationOnly.has(id)) continue;
     const step = stepOf(id);
     if (step === undefined) continue;
-    if (step.edit !== undefined && own.has(id)) {
-      added += step.edit.added;
-      removed += step.edit.removed;
-    }
-    if (step.tests !== undefined && !ranNoTest(step) && step.firstSeq > testsSeq) {
+    if (step.edit !== undefined && own.has(id)) edits.push(step);
+    const run = testsSpec(step);
+    if (run !== null && !ranNoTest(step) && step.firstSeq > testsSeq) {
       testsSeq = step.firstSeq;
-      tests = { passed: step.tests.passed, failed: step.tests.failed };
+      tests = { passed: run.passed, failed: run.failed, ...(run.runFailed ? { runFailed: true } : {}) };
     }
   }
   // The anchor rule: a warning or critical finding the chapter lists, pinned to one of the chapter's own steps.
   const findings = chapter.findingIds.map((id) => index.findingsById.get(id));
   const attention = findings.some((finding) => finding !== undefined && finding.severity !== "info" && own.has(finding.anchorStepId));
-  return { change: { unitId: chapter.id, title: chapter.shortTitle ?? chapter.title, added, removed, tests, attention }, ids, findings };
+  return { change: { unitId: chapter.id, title: chapter.shortTitle ?? chapter.title, ...editTotals(edits), tests, attention }, ids, findings };
 }
 
 /** The inputs of the last changes built, and each shown chapter's entry (entries[i] is shown[i]'s). */
@@ -120,7 +118,7 @@ sessionSlot({
 function sameChange(a: BriefChange, b: BriefChange): boolean {
   return (
     a.unitId === b.unitId && a.title === b.title && a.added === b.added && a.removed === b.removed && a.attention === b.attention &&
-    (a.tests === null || b.tests === null ? a.tests === b.tests : a.tests.passed === b.tests.passed && a.tests.failed === b.tests.failed)
+    (a.tests === null || b.tests === null ? a.tests === b.tests : a.tests.passed === b.tests.passed && a.tests.failed === b.tests.failed && a.tests.runFailed === b.tests.runFailed)
   );
 }
 

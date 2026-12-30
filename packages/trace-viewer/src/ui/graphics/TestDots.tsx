@@ -3,7 +3,13 @@ import { memo, type JSX } from "react";
 import styles from "./graphics.module.css";
 import { graphicA11y, testDotsMode, type GraphicBaseProps, type GraphicSize } from "./scales.js";
 
-export interface TestDotsProps extends GraphicBaseProps { passed: number; failed: number; skipped: number }
+export interface TestDotsProps extends GraphicBaseProps {
+  passed: number;
+  failed: number;
+  skipped: number;
+  /** The run failed and no failing test says so: a cross follows the counts. */
+  runFailed?: true;
+}
 
 const R: Record<GraphicSize, { pass: number; fail: number }> = {
   xs: { pass: 2, fail: 3 },
@@ -12,10 +18,11 @@ const R: Record<GraphicSize, { pass: number; fail: number }> = {
 };
 const BAR_W = 60;
 
-function TestDotsImpl({ size, label, passed, failed, skipped }: TestDotsProps): JSX.Element {
+function TestDotsImpl({ size, label, passed, failed, skipped, runFailed }: TestDotsProps): JSX.Element {
   const total = passed + failed + skipped;
   const r = R[size];
   const h = r.fail * 2;
+  const cross = runFailed ? <span className={styles.observedFail} data-state="run_failed">✕</span> : null;
   if (testDotsMode(total) === "dots") {
     const states: ("failed" | "passed" | "skipped")[] = [
       ...Array<"failed">(failed).fill("failed"),
@@ -35,6 +42,7 @@ function TestDotsImpl({ size, label, passed, failed, skipped }: TestDotsProps): 
     return (
       <span className={`${styles.graphic} ${styles[size]}`} {...graphicA11y(label)}>
         <svg width={width} height={h} viewBox={`0 0 ${width} ${h}`} aria-hidden="true" focusable="false">{dots}</svg>
+        {cross}
       </span>
     );
   }
@@ -54,6 +62,7 @@ function TestDotsImpl({ size, label, passed, failed, skipped }: TestDotsProps): 
     <span className={`${styles.graphic} ${styles[size]}`} {...graphicA11y(label)}>
       <svg width={x} height={h} viewBox={`0 0 ${x} ${h}`} aria-hidden="true" focusable="false">{rects}</svg>
       <span className={styles.count}>{`${passed}/${total}`}</span>
+      {cross}
     </span>
   );
 }

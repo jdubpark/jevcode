@@ -148,3 +148,65 @@ describe("a secret value over several lines", () => {
       .toBe('  [true, { API_KEY: "[REDACTED:token]" }, "on"],\n  [false, {}, "off"],');
   });
 });
+
+describe("a .properties file", () => {
+  // The rules of java.util.Properties. Every line with the planted text belongs to a secret value, and "visible" does not.
+  const texts: Record<string, string> = {
+    "white space as the separator": `spring.datasource.password ${PLANTED}\nuser visible`,
+    "a tab and a form feed": `db.password\t${PLANTED}\napi.token\f${PLANTED} two\nuser\tvisible`,
+    "a separator between white space": `db.password   =   ${PLANTED}\napi.token : ${PLANTED}\n  jwt.secret\t:${PLANTED}\nuser = visible`,
+    "a value that starts with a second separator": `db.password = = ${PLANTED}\ndb.password :=${PLANTED}\nuser=visible`,
+    "a value over several lines": `db.password ${PLANTED} one \\\n    ${PLANTED}\\\n\t# ${PLANTED}\\\n  user=${PLANTED}\nuser visible`,
+    "a value on the line after its key": `db.password \\\n    ${PLANTED}\ndb.password=\\\n  ${PLANTED}\nuser visible`,
+    "a separator on the line after its key": `db.password \\\n  = ${PLANTED}\ndb.password\\\n  : ${PLANTED}\nuser visible`,
+    "a key over two lines": `spring.datasource.pass\\\n    word ${PLANTED}\nuser visible`,
+    "a key with escapes": `my\\ password ${PLANTED}\nmy\\:password=${PLANTED}\ndb.p\\u0061ssword ${PLANTED}\nuser visible`,
+    "a value that looks finished": `db.password="a" ${PLANTED}\ndb.password=a, b; ${PLANTED}\ndb.password='a\\\n  b' c\\\n  ${PLANTED}\nuser visible`,
+    "a list": `app.secret[0] ${PLANTED}\nuser visible`,
+    "a constant that goes on": `db.password true\\\n  ${PLANTED}\ndb.password ${PLANTED}\\\n  true\nuser visible`,
+    "an even number of backslashes": `db.password ${PLANTED}\\\\\nuser visible`,
+    "a setting that is commented out": `#spring.datasource.password ${PLANTED}\n! db.password ${PLANTED}\n!db.password=a ${PLANTED}\n# db.password=${PLANTED}\\\n#   ${PLANTED}\nuser visible`,
+    "line ends of Windows": `db.password ${PLANTED}\\\r\n  ${PLANTED}\r\nuser visible\r`,
+    "line ends of the first Macs": `user visible\rdb.password ${PLANTED}\ruser visible`,
+    "a secret inside another value": `sasl.jaas.config=LoginModule required \\\n  username="visible" \\\n  password="${PLANTED}";\nuser visible`,
+  };
+
+  it.each(Object.keys(texts))("hides %s, in the whole file and in a diff", (name) => {
+    const text = texts[name] ?? "";
+    const lines = text.split("\n");
+    const n = lines.length;
+    for (const file of ["src/main/resources/application.properties", "app.properties.example"]) {
+      const diff = (body: string[], header: string) =>
+        prepareDiffForStorage(file, [`diff --git a/${file} b/${file}`, `--- a/${file}`, `+++ b/${file}`, header, ...body, ""].join("\n")).text ?? "";
+      const results = [
+        redactText(text, file).text,
+        diff(lines.map((line) => `+${line}`), `@@ -0,0 +1,${n} @@`),
+        diff(lines.map((line) => `-${line}`), `@@ -1,${n} +0,0 @@`),
+        diff(lines.flatMap((line, index) => (index % 2 === 1 ? [`-${line}`, `+${line}`] : [` ${line}`])), `@@ -1,${n} +1,${n} @@`),
+      ];
+      for (const result of results) {
+        expect(result).not.toContain(PLANTED);
+        expect(result).toContain("visible");
+        expect(redactText(result, file)).toEqual({ text: result, count: 0 });
+      }
+      expect(results[0]?.split("\n")).toHaveLength(n);
+    }
+  });
+
+  it("hides only the values of secret keys, and counts each once", () => {
+    const text = [
+      "# Password for the database", "! Secret key", "db.password", "db.password =", "db.password ${DB_PASSWORD}", "db.password=\"\"", "api.token true",
+      "db.password.encoder bcrypt", "db.password-file /run/a", "  user.name = bob", "hosts = a, \\", "    b, \\", "    token", "message Your password is \\", "  too short",
+      "db.password=", "  user bob",
+    ].join("\n");
+    expect(redactText(text, "app.properties")).toEqual({ text, count: 0 });
+    expect(redactText(`db.password ${PLANTED} \\\n  ${PLANTED}\nuser bob`, "app.properties"))
+      .toEqual({ text: "db.password [REDACTED:password]\n  [REDACTED:password]\nuser bob", count: 1 });
+  });
+
+  it("follows a value from the heading of a hunk, and in the old and the new file on their own", () => {
+    const diff = ["diff --git a/a.properties b/a.properties", "--- a/a.properties", "+++ b/a.properties", "@@ -3,2 +3,3 @@ db.password first\\", `-  ${PLANTED}`, `+  ${PLANTED}\\`, `+  ${PLANTED}`, " user visible", ""].join("\n");
+    expect(prepareDiffForStorage("a.properties", diff).text?.split("\n").slice(3))
+      .toEqual(["@@ -3,2 +3,3 @@ db.password [REDACTED:password]", "-  [REDACTED:password]", "+  [REDACTED:password]", "+  [REDACTED:password]", " user visible", ""]);
+  });
+});

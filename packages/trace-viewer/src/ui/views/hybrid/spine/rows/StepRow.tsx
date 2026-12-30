@@ -1,5 +1,7 @@
 import type { ComponentType } from "react";
 
+import { commandEndedInFailure } from "@jevcode/contracts";
+
 import type { TraceIndex } from "../../../../../layout/trace-index.js";
 import { stepTone } from "../../../../../layout/tone.js";
 import {
@@ -112,7 +114,7 @@ export function StepRow(props: StepRowProps) {
   const graphic = picked !== null && picked.kind === graphicKind ? picked : null;
   // A running duration bar grows to now (lane hand-off M-1); Step.startMs is epoch ms.
   const elapsedMs = graphic !== null && graphic.kind === "duration" && graphic.running ? Math.max(0, nowMs - step.startMs) : undefined;
-  const exitX = step.command !== undefined && step.command.exitCode !== null && step.command.exitCode > 0 && step.kind === "command";
+  const exitX = step.kind === "command" && step.command !== undefined && commandEndedInFailure(step.command);
   const line = lineOf(step);
   const lineId = props.lineId;
   const open = expanded && finding !== null && FindingBody !== null;

@@ -415,7 +415,7 @@ export function frameGraphic(frame: CanvasFrame, ctx: FrameContext): GraphicSpec
 }
 
 export function graphicPhrase(spec: GraphicSpec): string {
-  if (spec.kind !== "tests") return describeGraphic(spec);
+  if (spec.kind !== "tests" || spec.runFailed) return describeGraphic(spec);
   const parts = spec.failed > 0 ? [`${spec.failed} failed`, `${spec.passed} passed`] : [`${spec.passed} passed`];
   if (spec.skipped > 0) parts.push(`${spec.skipped} skipped`);
   return parts.join(", ");

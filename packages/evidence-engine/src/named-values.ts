@@ -1,3 +1,4 @@
+import { endsInBackslash, PROPERTIES_FILE, readPropertyLine, type OpenProperty } from "./properties.js";
 import type { RedactionResult } from "./redactor.js";
 
 // ---------------------------------------------------------------------------
@@ -12,7 +13,8 @@ import type { RedactionResult } from "./redactor.js";
 //
 // A value is hidden whole, over all the lines its format gives it. Text is read
 // line by line: a value that goes on after its line is an `OpenValue`, and the
-// next line is first asked how much of it belongs to that value.
+// next line is first asked how much of it belongs to that value. A .properties
+// file has rules of its own for that (`scanProperty`).
 // ---------------------------------------------------------------------------
 
 /** Files in which an unquoted value is a literal, never code. */
@@ -174,13 +176,6 @@ const QUOTE = /(\\*)("""|'''|```|["'`])/y;
 const TYPE_ARGUMENTS = /(?<=\w)<[\w\s,.|&[\]<>{}:?]{0,200}>/y;
 const REDACTION = /\[REDACTED:\w+\]/y;
 
-/** Whether a text goes on after its line: it ends in a backslash that is not escaped itself. */
-function endsInBackslash(text: string): boolean {
-  let from = text.length;
-  while (text[from - 1] === "\\") from -= 1;
-  return (text.length - from) % 2 === 1;
-}
-
 /** The quote that is open at `to`, when `open` was open at `from`. An apostrophe inside a word is not a quote. */
 function openQuote(text: string, from: number, to: number, before: string | null): string | null {
   let open = before;
@@ -200,6 +195,14 @@ function textStart(line: string, { gutter, indent }: Margin): { from: number; in
   return { from: skipped + width, indent: width };
 }
 
+/** What secret a key names, or null when it names none. */
+function secretOf(key: string): Pick<SecretKey, "password" | "named" | "env" | "kind"> | null {
+  const password = PASSWORD_KEY.test(key) || PASS_KEY.test(key);
+  const named = password || TOKEN_KEY.test(key);
+  const env = ENV_KEY.test(key);
+  return named || env ? { password, named, env, kind: password ? "password" : named ? "token" : "env_value" } : null;
+}
+
 /** Reads the key that ends at `keyEnd`, or null when it names no secret. `at` is where its value starts. */
 function secretKey(line: string, keyStart: number, keyEnd: number, within: string | null, config: boolean): { key: SecretKey; at: number } | null {
   let start = keyStart;
@@ -209,10 +212,9 @@ function secretKey(line: string, keyStart: number, keyEnd: number, within: strin
   // `.env-3-DB_PASSWORD=x`: a search result's context line, not a dashed key.
   start += /^.*-\d+-(?=\w)/.exec(line.slice(start, keyEnd))?.[0].length ?? 0;
   const key = line.slice(start, keyEnd).replace(/^-+/, "");
-  const password = PASSWORD_KEY.test(key) || PASS_KEY.test(key);
-  const named = password || TOKEN_KEY.test(key);
-  const env = ENV_KEY.test(key);
-  if (!named && !env) return null;
+  const secret = secretOf(key);
+  if (secret === null) return null;
+  const { env } = secret;
 
   const before = line.slice(Math.max(0, start - 400), start);
   // `docker run -v $PWD:/app`: the folder, not a password.
@@ -241,9 +243,8 @@ function secretKey(line: string, keyStart: number, keyEnd: number, within: strin
   return {
     at,
     key: {
-      key, password, named, env, sign, operator: operator[0], keyEnd, leads, flag, before,
+      ...secret, key, sign, operator: operator[0], keyEnd, leads, flag, before,
       config: config && open === null, within: open,
-      kind: password ? "password" : named ? "token" : "env_value",
       declared: sign === ":=" || DECLARED.test(before),
       tight: operator[0] === "=",
       column: marks.length,
@@ -623,6 +624,40 @@ function scanLine(line: string, before: OpenValue | null, config: boolean): Judg
   return { spans, open };
 }
 
+/** What a line of a .properties file leaves open. */
+interface OpenPropertyValue {
+  property: OpenProperty;
+  counts: { done: boolean };
+  /** An earlier line holds a part of the value. */
+  started: boolean;
+  /** A secret inside the value of a key that names none: `jaas.config=… password="x"`. */
+  inner: OpenValue | null;
+}
+
+/** The last name of a property's key: `users[0].password`, `app.secret[1]`. */
+const PROPERTY_NAME = /([\w-]+)["']?(?:\[\d+\])*$/;
+/** `# Secret key`: a word of a comment, not a setting that is commented out. */
+const COMMENT_WORDS = /^[a-z]+\W?$|\s\S/;
+
+/** A line of a .properties file. The value of a secret key is hidden to its end, whatever it looks like. */
+function scanProperty(line: string, before: OpenPropertyValue | null): { spans: Span[]; open: OpenPropertyValue | null } {
+  const property = readPropertyLine(line, before?.property ?? null);
+  if (property === null) return { spans: [], open: null };
+  const { key, part, comment, goesOn, at } = property;
+  const { counts, started, inner } = (property.continued ? before : null) ?? { counts: { done: false }, started: false, inner: null };
+  const value = property.value.trimEnd();
+  const goOn = (next: OpenValue | null): OpenPropertyValue | null =>
+    goesOn ? { property, counts, started: started || value !== "", inner: next } : null;
+  const secret = part === "key" ? null : secretOf(PROPERTY_NAME.exec(key.slice(-200))?.[1] ?? "");
+  if (secret === null || (comment && property.spaced && COMMENT_WORDS.test(value))) {
+    const { spans, open } = scanLine(line, inner, true);
+    return { spans, open: goOn(open) };
+  }
+  const said = !started && !goesOn && isBlank(value.replace(/^(["'])(.*)\1$/, "$2"), true);
+  if (value === "" || said || WHOLE_REDACTION.test(value)) return { spans: [], open: goOn(null) };
+  return { spans: [{ start: at, end: goesOn ? line.length : at + value.length, text: `[REDACTED:${secret.kind}]`, counts }], open: goOn(null) };
+}
+
 /** The parts of a line between quotes that hold an escaped line break or quote. */
 function encodedStrings(line: string): { from: number; to: number; string: string }[] {
   return [...line.matchAll(/(?:\\.|[^"\\])+/g)].map(({ 0: string, index }) => ({ from: index, to: index + string.length, string }))
@@ -675,36 +710,55 @@ function applySpans(line: string, spans: Span[]): RedactionResult {
   return { text: text + line.slice(copied), count };
 }
 
+export interface NamedValueRedactor {
+  redact(line: string, side?: "+" | "-" | " "): RedactionResult;
+  /** The next line is not the one after the last line. */
+  reset(): void;
+}
+
 /**
  * Hides named values line by line. A diff holds two texts, the old and the new file, that share their context lines,
  * so a value that is open in one of them says nothing about a line that belongs to the other one.
  */
-export class NamedValueRedactor {
-  private readonly open: { old: OpenValue | null; new: OpenValue | null } = { old: null, new: null };
-  private readonly config: boolean;
+function byLine<Open>(scan: (line: string, open: Open | null) => { spans: Span[]; open: Open | null }): NamedValueRedactor {
+  let old: Open | null = null;
+  let fresh: Open | null = null;
+  return {
+    redact(line, side = " ") {
+      if (side !== " " || old === fresh) {
+        const { spans, open } = scan(line, side === "-" ? old : fresh);
+        if (side !== "+") old = open;
+        if (side !== "-") fresh = open;
+        return applySpans(line, spans);
+      }
+      const [before, after] = [scan(line, old), scan(line, fresh)];
+      old = before.open;
+      fresh = after.open;
+      return applySpans(line, [...before.spans, ...after.spans]);
+    },
+    reset() {
+      old = null;
+      fresh = null;
+    },
+  };
+}
 
-  /** `file` names the file that the lines are from. Without it they are read as text that can hold code. */
-  constructor(file?: string) {
-    this.config = file !== undefined && CONFIG_FILE.test(file);
-  }
-
-  /** The next line is not the one after the last line. */
-  reset(): void {
-    this.open.old = null;
-    this.open.new = null;
-  }
-
-  redact(line: string, side: "+" | "-" | " " = " "): RedactionResult {
-    const { open } = this;
-    if (side !== " " || open.old === open.new) {
-      const { spans, open: next } = scanLine(line, side === "-" ? open.old : open.new, this.config);
-      if (side !== "+") open.old = next;
-      if (side !== "-") open.new = next;
-      return applySpans(line, spans);
-    }
-    const [old, fresh] = [scanLine(line, open.old, this.config), scanLine(line, open.new, this.config)];
-    open.old = old.open;
-    open.new = fresh.open;
-    return applySpans(line, [...old.spans, ...fresh.spans]);
-  }
+/** `file` names the file that the lines are from. Without it they are read as text that can hold code. */
+export function namedValueRedactor(file = ""): NamedValueRedactor {
+  if (!PROPERTIES_FILE.test(file)) return byLine<OpenValue>((line, open) => scanLine(line, open, CONFIG_FILE.test(file)));
+  const values = byLine(scanProperty);
+  return {
+    reset: values.reset,
+    redact(text, side) {
+      let count = 0;
+      // A carriage return ends a line as well.
+      const lines = text.split(/(?<=\r)/).map((line) => {
+        const end = line.endsWith("\r") ? "\r" : "";
+        const redacted = values.redact(line.slice(0, line.length - end.length), side);
+        count += redacted.count;
+        return redacted.text + end;
+      });
+      return { text: lines.join(""), count };
+    },
+  };
 }

@@ -18,7 +18,7 @@ import {
   type SessionStoryInput,
 } from "@jevcode/jev-router";
 import type { JevcodeDb } from "@jevcode/storage";
-import { accumulate, createTraceState, finalize, type TraceSession, type TraceState } from "@jevcode/trace-viewer/model";
+import { accumulate, createTraceState, finalize, testsSpec, type TraceSession, type TraceState } from "@jevcode/trace-viewer/model";
 
 import type { NarratorCallRecord } from "../../shared/narrator-log.js";
 import { SCHEMA_BRAKE_STREAK } from "./explainer-narration.js";
@@ -169,7 +169,7 @@ function componentIdsOf(snapshot: OverviewSnapshot): ReadonlySet<string> | null 
 /** Settled test or check runs whose rows all came at or before `throughSeq`. */
 function countRuns(session: TraceSession, throughSeq = Number.POSITIVE_INFINITY): number {
   let runs = 0;
-  for (const step of session.steps) if (step.tests !== undefined && step.status !== "running" && step.lastSeq <= throughSeq) runs += 1;
+  for (const step of session.steps) if (testsSpec(step) !== null && step.status !== "running" && step.lastSeq <= throughSeq) runs += 1;
   return runs;
 }
 

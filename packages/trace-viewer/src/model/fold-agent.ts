@@ -45,6 +45,10 @@ function commandDetail({ command, commandId }: { command: string; commandId?: st
   };
 }
 
+function commandEnd(event: { exitCode: number; commandFailed?: true | undefined }): Pick<NonNullable<StepDraft["command"]>, "exitCode" | "commandFailed"> {
+  return { exitCode: event.exitCode, ...(event.commandFailed ? { commandFailed: true } : {}) };
+}
+
 const OUTPUT_TAIL_LINES = 20;
 const OUTPUT_TAIL_MAX = 2_048;
 
@@ -175,7 +179,7 @@ function closeCall(
     });
     orphan.family = family;
     if (event.type !== "tool_completed") {
-      orphan.command = { ...commandDetail(event), exitCode: event.exitCode };
+      orphan.command = { ...commandDetail(event), ...commandEnd(event) };
       if (event.type === "command_completed") setOutputTail(orphan.command, event.stdout, event.stderr);
       turn.commands.set(target, orphan);
     }
@@ -194,7 +198,7 @@ function closeCall(
   if (event.type === "tool_completed") {
     step.status = "ok";
   } else if (step.command !== undefined) {
-    step.command.exitCode = event.exitCode;
+    Object.assign(step.command, commandEnd(event));
     if (event.type === "command_completed") setOutputTail(step.command, event.stdout, event.stderr);
   }
 }

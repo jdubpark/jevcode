@@ -3,9 +3,10 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, 
 import os from "node:os";
 import path from "node:path";
 
-import type { EvidenceFact } from "@jevcode/contracts";
+import { isTraceRowType, type EvidenceFact, type TraceRow } from "@jevcode/contracts";
 import { DegradeClient } from "@jevcode/jev-router";
 import { openDb } from "@jevcode/storage";
+import { foldRows } from "@jevcode/trace-viewer/model";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { buildSessionState } from "../session-service.js";
@@ -216,6 +217,46 @@ describe("PipelineRuntime collects evidence for the agent's turns only", () => {
       write("src/agent-2.ts", "1\n");
       await session.completeTurn();
       expect(session.changed()).toEqual(["src/agent-1.ts", "src/agent-2.ts"]);
+    } finally {
+      await session.close();
+    }
+  }, 40_000);
+
+  it("counts a file's lines from the start of the session, as Show exact diff does, also after the agent commits", async () => {
+    const lines = (count: number) => Array.from({ length: count }, (_, index) => `line ${index}\n`).join("");
+    const { root, git, write } = repository({ "src/a.ts": lines(1), "src/b.ts": lines(1) });
+    const session = await mockSession(root, git("rev-parse", "HEAD"));
+    const shown = async () => {
+      await session.runtime.showExactDiff("sess-1", ["src/a.ts"]);
+      const spec = session.db.listUiSnapshots("sess-1").find((snapshot) => snapshot.surfaceId.startsWith("diff"))?.spec;
+      const diff = Object.values(spec?.elements ?? {}).map((element) => String(element.props?.["diff"] ?? "")).join("");
+      const count = (side: "+" | "-") => diff.split("\n").filter((line) => line.startsWith(side) && !line.startsWith(side.repeat(3))).length;
+      const rows = session.db.listEvents("sess-1", { limit: 1_000 }).filter((row) => isTraceRowType(row.type))
+        .map(({ seq, type, ts, payloadJson }) => ({ seq, type, ts, payload: JSON.parse(payloadJson) as unknown }) as TraceRow);
+      const meta = { sessionId: "sess-1", repoId: "repo-1", repoName: "", prompt: "demo", state: "completed" as const, startedAt: "", endedAt: null };
+      const trace = foldRows({ ...meta, lastEventSeq: rows.at(-1)?.seq ?? 0 }, rows, { live: false });
+      const file = trace.entities.find((entity) => entity.path === "src/a.ts");
+      return {
+        exact: `+${count("+")} -${count("-")}`,
+        trace: `+${file?.added} -${file?.removed}`,
+        steps: trace.steps.filter((step) => step.edit?.path === "src/a.ts" && step.edit.diffSeq !== undefined && step.noise === null).map((step) => `+${step.edit?.added} -${step.edit?.removed}`),
+      };
+    };
+    const turn = async (count: number) => {
+      write("src/a.ts", lines(count));
+      await session.completeTurn();
+      git("commit", "-q", "-a", "-m", `agent ${count}`);
+    };
+    try {
+      await turn(41);
+      expect(await shown()).toMatchObject({ exact: "+40 -0", trace: "+40 -0", steps: ["+40 -0"] });
+      await session.runtime.resume("sess-1");
+      await turn(42);
+      // The step of each turn shows what that turn changed.
+      expect(await shown()).toEqual({ exact: "+41 -0", trace: "+41 -0", steps: ["+40 -0", "+1 -0"] });
+      await session.runtime.resume("sess-1");
+      await turn(1);
+      expect(await shown()).toMatchObject({ exact: "+0 -0", trace: "+0 -0", steps: ["+40 -0", "+1 -0", "+0 -41"] });
     } finally {
       await session.close();
     }

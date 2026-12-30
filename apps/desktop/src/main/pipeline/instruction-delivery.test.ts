@@ -31,7 +31,9 @@ function setup() {
   db.upsertRepository({ id: "repo_1", path: dir, gitRoot: dir });
   db.createSession({ id: "sess_1", repoId: "repo_1", prompt: "build it" });
   const waiting: { id: string; mayHaveRun?: boolean }[][] = [];
+  const resumable: boolean[] = [];
   const emit: EmitFn = (channel, payload) => {
+    if (channel === "session:state") resumable.push((payload as { resumable: boolean }).resumable);
     if (channel === "agent:instructionState") waiting.push((payload as { pending: { id: string; mayHaveRun?: boolean }[] }).pending);
   };
   const runtime = new PipelineRuntime({ db, emit, evidence: false, jevClient: new DegradeClient(), log: () => {} });
@@ -41,6 +43,7 @@ function setup() {
     runtime,
     router,
     waiting: () => waiting.at(-1)?.map((item) => (item.mayHaveRun === true ? `${item.id}?` : item.id)),
+    resumable: () => resumable.at(-1),
     prompts: () => db.listAgentEvents("sess_1").flatMap((event) => (event.type === "agent_started" ? [event.prompt] : [])),
     start: () =>
       runtime.startSession({
@@ -163,6 +166,28 @@ describe("a queued follow-up, from the inbox to the agent", () => {
     }
   }, 30_000);
 });
+
+it("is not offered for Continue, and uses no attempt, when Codex ended before it named a thread", async () => {
+  const { db, runtime, router, waiting, prompts, resumable, start, state } = setup();
+  try {
+    vi.stubEnv("FAKE_CODEX_START", "fail");
+    await start();
+    expect(runtime.isResumable("sess_1")).toBe(true);
+    // Sent before anyone could know. It is not lost: the window shows it as not sent.
+    await router.admit("sess_1", { id: "i1", sessionId: "sess_1", mode: "queue", text: "add a changelog" });
+    await state("failed");
+    expect(runtime.isResumable("sess_1")).toBe(false);
+    expect(resumable()).toBe(false);
+    await expect(runtime.resume("sess_1")).rejects.toMatchObject({ code: "SESSION_NOT_RUNNING" });
+    expect(db.getResumeAttempts("sess_1")).toBe(0);
+    expect(db.getSession("sess_1")?.state).toBe("failed");
+    expect(waiting()).toEqual(["i1"]);
+    expect(prompts()).toEqual(["build it"]);
+  } finally {
+    await runtime.stopSession("sess_1");
+    db.close();
+  }
+}, 30_000);
 
 it("Pause waits for Codex to stop, and Resume then runs what waits", async () => {
   const { db, runtime, router, prompts, start, state } = setup();

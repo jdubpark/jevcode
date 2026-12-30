@@ -1,6 +1,6 @@
 import type { EvidenceFact, GitHunkDiff } from "@jevcode/contracts";
 import { diffBytes, diffHash } from "./diff.js";
-import { NamedValueRedactor } from "./named-values.js";
+import { namedValueRedactor } from "./named-values.js";
 
 export interface RedactionResult {
   text: string;
@@ -127,7 +127,7 @@ function redactShapes(input: string): RedactionResult {
 /** `file` names the file that the text is from. In a configuration file an unquoted value is never taken for code. */
 export function redactText(input: string, file?: string): RedactionResult {
   const shaped = redactShapes(input);
-  const values = new NamedValueRedactor(file);
+  const values = namedValueRedactor(file);
   let count = shaped.count;
   let inHunk = false;
   const redact = (line: string, side?: Side): string => {
@@ -271,7 +271,7 @@ function redactDiffLines(file: string, diff: string, stopAfterBytes: number): Re
   // header: before the first "@@" of a file; hunk: inside a hunk body while
   // its line counts last; after: past a hunk body.
   let state: "header" | "hunk" | "after" = "header";
-  const values = new NamedValueRedactor(file);
+  const values = namedValueRedactor(file);
   const redactLine = (line: string, side?: Side): RedactionResult => {
     const shaped = redactShapes(line);
     const named = values.redact(shaped.text, side);

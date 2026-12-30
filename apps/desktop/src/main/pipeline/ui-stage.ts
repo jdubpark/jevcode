@@ -18,7 +18,7 @@ import type {
   TimelineEvent,
   UIIntent,
 } from "@jevcode/contracts";
-import { testRunOutcome } from "@jevcode/contracts";
+import { commandEndedInFailure, replacesTestRun, testRunOutcome, testRunStopped } from "@jevcode/contracts";
 import { normalizeCommand } from "@jevcode/trace-viewer/model";
 import { compileUI } from "@jevcode/ui-compiler";
 import type { CompilePayload, FailureData, TimelineData } from "@jevcode/ui-compiler";
@@ -65,7 +65,7 @@ export function uiStageContext(
   const runs = lastTestRuns(
     snapshot.facts.filter((fact) => fact.type === "test_result"),
     (run) => run.commandId ?? normalizeCommand(run.command),
-    testRunOutcome,
+    replacesTestRun,
   );
   for (const run of runs.reverse()) {
     const status = testRunOutcome(run);
@@ -168,7 +168,9 @@ function failureData(
   const named = run.failures.length;
   const notes = [
     ...(named < count ? [named === 0 ? "The output does not name the failing tests." : `The output names ${named} of the ${count} failing tests.`] : []),
+    ...(testRunStopped(run) ? ["How many tests fail is not known."] : count === 0 ? ["No test it reported failed, but the command did."] : []),
     ...(run.exitCode === undefined ? ["The exit code was not reported."] : []),
+    ...(run.commandFailed && !commandEndedInFailure({ exitCode: run.exitCode }) ? ["The agent reported the command as failed."] : []),
     ...(otherPassedLater ? ["A different test command passed after this run. This one has not passed since."] : []),
   ];
   return {
@@ -289,7 +291,7 @@ export function compileCompletionSurface(ctx: UiStageContext): JsonRenderSpec {
     const [firstFailure] = run.failures;
     const title =
       count === 0
-        ? "Test run failed"
+        ? `Test run failed${testRunStopped(run) ? " before it reported any test" : ""}`
         : count === 1 && firstFailure !== undefined
           ? `Failing test: ${firstFailure.testName}`
           : `${count} failing test${count === 1 ? "" : "s"}`;
@@ -324,9 +326,12 @@ export function compileCompletionSurface(ctx: UiStageContext): JsonRenderSpec {
   const openDecisions = ctx.decisions.filter(
     (decision) => decision.status === "open",
   ).length;
+  // Runs that failed and name no number of failing tests.
+  const uncounted = ctx.failedRuns.filter(({ run }) => failedTests(run) === 0).length;
   const summary =
     `${ctx.units.length} change unit(s)${ctx.acceptedUnits > 0 ? ` (${ctx.acceptedUnits} accepted)` : ""}, ` +
     `${ctx.failedRuns.reduce((total, { run }) => total + failedTests(run), 0)} failing test(s), ` +
+    `${uncounted > 0 ? `${uncounted} test run(s) failed without a failing test, ` : ""}` +
     `${openDecisions} open decision(s)`;
 
   const actions: ActionRef[] = [
@@ -598,7 +603,7 @@ function buildTimelineData(ctx: UiStageContext): TimelineData {
         add(event.ts, event.command, "command");
         break;
       case "command_completed":
-        add(event.ts, `${event.command} (exit ${event.exitCode})`, "command");
+        add(event.ts, `${event.command} (${event.commandFailed ? "failed, " : ""}exit ${event.exitCode})`, "command");
         break;
       case "test_completed":
         add(event.ts, `${event.command} (exit ${event.exitCode})`, "validation");

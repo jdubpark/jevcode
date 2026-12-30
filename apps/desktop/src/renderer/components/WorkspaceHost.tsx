@@ -113,7 +113,7 @@ export function WorkspaceHost(props: WorkspaceHostProps) {
         resumable={resumable}
         finishing={props.sessionState?.finishing === true}
         baselineMissing={props.sessionState?.baselineMissing === true}
-        // The new task starts from this one; a review note written for it goes along.
+        // The new task starts from this one; the text in the box goes along.
         onNewTask={() => {
           const note = composer.draft.trim();
           props.onNewTask(note.length === 0 ? activePrompt : appendPrefill(activePrompt, note));

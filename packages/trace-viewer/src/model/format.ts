@@ -1,4 +1,4 @@
-import type { AgentState, NormalizedAgentEvent } from "@jevcode/contracts";
+import { commandEndedInFailure, type AgentState, type NormalizedAgentEvent } from "@jevcode/contracts";
 
 import type {
   Chapter,
@@ -238,10 +238,10 @@ export function agentEventLabel(event: NormalizedAgentEvent): string {
       return `Finished ${toolLabel(event.tool)}`;
     case "command_started":
       return `Running ${event.command}`;
-    case "command_completed":
-      return event.exitCode < 0
-        ? `${event.command} finished (exit code unknown)`
-        : `${event.command} finished with exit ${event.exitCode}`;
+    case "command_completed": {
+      const ended = event.commandFailed ? "failed" : "finished";
+      return `${event.command} ${ended} ${event.exitCode < 0 ? "(exit code unknown)" : `with exit ${event.exitCode}`}`;
+    }
     case "file_read":
       return `Reading ${truncateMiddle(event.path, 48)}`;
     case "file_changed":
@@ -273,6 +273,7 @@ export interface StepHeadlineInput {
   text?: string;
   tests?: TestCounts;
   exitCode?: number | null;
+  testsStopped?: true;
   decisionTitle?: string;
   clampIds?: string[];
 }
@@ -283,6 +284,39 @@ const PATH_MAX = 48;
 
 /** The instruction line of a structured decision answer ("decision: … instruction:\n  text"). */
 const INSTRUCTION_SECTION = /(?:^|\n)instruction:[ \t]*\n[ \t]*(\S[^\n]*)/;
+
+/**
+ * The lines that changed in the files these steps edited, from the start of the session. A file's hunks each hold its
+ * count so far, so only its last one counts.
+ */
+export function editTotals(steps: Iterable<Pick<Step, "edit">>): { added: number; removed: number } {
+  const last = new Map<string, NonNullable<Step["edit"]>>();
+  for (const { edit } of steps) {
+    if (edit?.diffSeq !== undefined && edit.diffSeq >= (last.get(edit.path)?.diffSeq ?? 0)) last.set(edit.path, edit);
+  }
+  const total = { added: 0, removed: 0 };
+  for (const edit of last.values()) {
+    const { added, removed } = edit.sessionTotal ?? edit;
+    total.added += added;
+    total.removed += removed;
+  }
+  return total;
+}
+
+const TESTS_STOPPED = "failed before it reported any test";
+
+/** The test counts of a step's run, or null when it has none to show. A run that failed before it reported any test counts none. */
+export function testsSpec(step: Step): Extract<GraphicSpec, { kind: "tests" }> | null {
+  if (step.tests === undefined && !step.command?.testsStopped) return null;
+  const { passed, failed, skipped } = step.tests ?? { passed: 0, failed: 0, skipped: 0 };
+  return { kind: "tests", passed, failed, skipped, ...(step.status === "failed" && failed === 0 ? { runFailed: true } : {}) };
+}
+
+/** Test counts in words. A failed run says so when its counts do not. */
+export function testsPhrase({ passed, failed, skipped = 0, runFailed }: { passed: number; failed: number; skipped?: number; runFailed?: true }): string {
+  if (runFailed && passed + failed + skipped === 0) return TESTS_STOPPED;
+  return `${passed} passed, ${failed} failed${skipped > 0 ? `, ${skipped} skipped` : ""}${runFailed ? ", but the run failed" : ""}`;
+}
 
 function testsHeadline(command: string, tests: TestCounts): string {
   const total = tests.passed + tests.failed + tests.skipped;
@@ -315,6 +349,7 @@ export function stepHeadline(input: StepHeadlineInput): string {
       const command = target === "" ? "" : truncateMiddle(normalizeCommand(target), COMMAND_MAX);
       if (input.kind === "test" && input.tests !== undefined) return testsHeadline(command, input.tests);
       if (command === "") return input.kind === "test" ? "Tests" : input.kind === "check" ? "Check" : "Command";
+      if (input.testsStopped) return `${command} · ${TESTS_STOPPED}`;
       return runHeadline(command, input.exitCode);
     }
     case "edit":
@@ -593,12 +628,11 @@ function chapterTestsSpec(chapter: Chapter, session: TraceSession): GraphicSpec 
   let latest = -1;
   for (const id of [...chapter.validationStepIds, ...chapter.stepIds]) {
     const position = stepPosition.get(id) ?? -1;
-    if (position > latest && session.steps[position]?.tests !== undefined) latest = position;
+    const step = session.steps[position];
+    if (position > latest && step !== undefined && testsSpec(step) !== null) latest = position;
   }
-  const tests = session.steps[latest]?.tests;
-  return tests === undefined
-    ? null
-    : { kind: "tests", passed: tests.passed, failed: tests.failed, skipped: tests.skipped };
+  const run = session.steps[latest];
+  return run === undefined ? null : testsSpec(run);
 }
 
 function forkSpec(decision: DecisionDetail): GraphicSpec {
@@ -680,11 +714,10 @@ function chapterGraphic(chapter: Chapter, session: TraceSession, options: PickGr
 
 function durationSpec(step: Step): GraphicSpec {
   const running = step.status === "running";
-  const exitCode = step.command?.exitCode ?? null;
   const end: DurationEnd =
     (step.kind === "test" || step.kind === "check") && step.status === "failed"
       ? "bad_dot"
-      : step.kind === "command" && exitCode !== null && exitCode > 0
+      : step.kind === "command" && commandEndedInFailure(step.command ?? {})
         ? "exit_x"
         : "none";
   return { kind: "duration", durationMs: running ? null : step.durationMs, running, status: step.status, end };
@@ -715,9 +748,8 @@ export function pickGraphic(target: Step | Chapter, session: TraceSession, optio
     };
   }
   if (step.edit !== undefined) return { kind: "diff", added: step.edit.added, removed: step.edit.removed };
-  if (step.tests !== undefined) {
-    return { kind: "tests", passed: step.tests.passed, failed: step.tests.failed, skipped: step.tests.skipped };
-  }
+  const tests = testsSpec(step);
+  if (tests !== null) return tests;
   if (step.decision !== undefined) return forkSpec(step.decision);
   if (step.command !== undefined) return durationSpec(step);
   return null;
@@ -736,7 +768,7 @@ export function describeGraphic(spec: GraphicSpec): string {
       return files > 0 ? `${counts} in ${plural(files, "file")}` : counts;
     }
     case "tests":
-      return `${spec.passed} passed, ${spec.failed} failed${spec.skipped > 0 ? `, ${spec.skipped} skipped` : ""}`;
+      return testsPhrase(spec);
     case "duration":
       if (spec.running) return "running";
       return spec.durationMs === null ? spec.status : `${formatDuration(spec.durationMs)}, ${spec.status}`;
@@ -752,6 +784,6 @@ export function describeGraphic(spec: GraphicSpec): string {
         .map((table) => `${displayUntrusted(table.name)} (${table.role}${table.columns > 0 ? `, ${plural(table.columns, "column")}` : ""})`)
         .join("; ");
     case "claim":
-      return `Claimed "${displayUntrusted(spec.claim.text)}"; ${displayUntrusted(spec.observed.command)} had ${spec.observed.passed} passed, ${spec.observed.failed} failed`;
+      return `Claimed "${displayUntrusted(spec.claim.text)}"; ${displayUntrusted(spec.observed.command)} ${spec.observed.failed > 0 ? `had ${testsPhrase(spec.observed)}` : "failed"}`;
   }
 }

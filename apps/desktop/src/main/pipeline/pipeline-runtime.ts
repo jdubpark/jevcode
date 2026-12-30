@@ -229,15 +229,21 @@ export class PipelineRuntime {
   /**
    * Whether Continue, Resume or a decision answer can still reach this session's agent. False for a session the
    * runtime does not hold (it ended in an earlier app run or its repository was closed; the thread id lives only in
-   * memory, SPEC §3.1) and for a failed session whose next resume would exhaust the resume budget.
+   * memory, SPEC §3.1), for one whose agent ended before it had a thread, and for a failed session whose next resume
+   * would exhaust the resume budget.
    */
   isResumable(sessionId: string): boolean {
     const session = this.sessions.get(sessionId);
-    if (session === undefined) return false;
+    if (session === undefined || (session.launched && !this.hasAgent(session))) return false;
     return !(
       session.agentState === "failed" &&
       this.opts.db.getResumeAttempts(sessionId) + 1 >= RESUME_BUDGET
     );
+  }
+
+  /** The agent runs, or can run again. Codex runs again only in the thread that it named when it started. */
+  private hasAgent(session: ActiveSession): boolean {
+    return session.adapterKind !== "codex" || session.turnLive || (session.adapter?.getThreadId() ?? null) !== null;
   }
 
   /** What only the running app knows about a session, for buildSessionState. */
@@ -739,6 +745,7 @@ export class PipelineRuntime {
 
   async resume(sessionId: string): Promise<void> {
     const session = this.requireSession(sessionId);
+    if (!this.hasAgent(session)) throw new IpcError("SESSION_NOT_RUNNING", SESSION_ENDED_MESSAGE);
     // The budget stops crash loops (SPEC §3.1b), so it counts resumes after a failure or an unexpected stop. A
     // follow-up on a completed session and a Resume after the user's own pause are normal use and cost nothing.
     const counted = session.agentState !== "completed" && session.agentState !== "paused";
@@ -764,7 +771,7 @@ export class PipelineRuntime {
     }
     await this.relaunch(session, async () => {
       await session.adapter?.resume();
-      // The Codex adapter reports each start of its agent. Without one there is no thread to continue.
+      // The Codex adapter reports each start of its agent. The first process can have ended since the check above.
       if (session.adapterKind === "codex" && !session.turnLive) {
         throw new IpcError("SESSION_NOT_RUNNING", SESSION_ENDED_MESSAGE);
       }
@@ -1033,10 +1040,8 @@ export class PipelineRuntime {
   ): void {
     if (session.evidence === null) return;
     if (event.type === "command_completed") {
-      session.evidence.observeCommand(event.command, event.exitCode, event.callId);
-      if (event.stdout.trim().length > 0) {
-        session.evidence.observeTestOutput(event.command, event.stdout, event.callId, event.exitCode);
-      }
+      session.evidence.observeCommand(event.command, event.exitCode, event.callId, event.commandFailed);
+      session.evidence.observeTestOutput(event.command, event.stdout, event.callId, event.exitCode, event.commandFailed);
     }
   }
 

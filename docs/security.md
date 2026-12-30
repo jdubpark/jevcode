@@ -35,6 +35,9 @@ briefing agent share them.
 - A configuration file (YAML, JSON, TOML, `.env`, `.properties`, INI, also as `.example` and the like) holds
   no code. Only an empty value, a whole `true`, `false` or `null`, and a whole reference such as
   `${DB_PASSWORD}` stay visible under a secret key. A number is hidden too.
+- A `.properties` file is read by the rules of `java.util.Properties`: the key ends at `=`, `:` or white space, it can hold
+  escapes, and the key, the separator and the value can each go on after a backslash at the end of the line. Quotes and
+  comment signs mean nothing in a value. A setting that is commented out counts too.
 - In any other file, and in text without a file name such as command output, code stays readable. A type
   (`password: string`), a call (`token = getToken()`), a property (`process.env.API_KEY`) and an identifier
   that punctuation ends (`{ token: accessToken }`) are not values. A value is code only when all of it is:

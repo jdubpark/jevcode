@@ -1,4 +1,4 @@
-import { testRunOutcome } from "@jevcode/contracts";
+import { commandEndedInFailure, testRunOutcome } from "@jevcode/contracts";
 
 import { normalizeCommand } from "./format.js";
 import { clampMeta, READ_TOOL, severityRank } from "./registry.js";
@@ -20,7 +20,7 @@ function isRun(step: Step): boolean {
 
 /** The run ran no test, so it says nothing about an earlier result. */
 export function ranNoTest(step: Step): boolean {
-  return step.tests !== undefined && testRunOutcome({ ...step.tests, exitCode: step.command?.exitCode ?? undefined }) === "skipped";
+  return step.tests !== undefined && testRunOutcome({ ...step.tests, ...step.command }) === "skipped";
 }
 
 /** normalizeCommand memo: runs are compared on every finalize. Bounded. */
@@ -80,8 +80,7 @@ export function hasBlockingClamp(step: Step): boolean {
 /** Rule-derived problems of one step. claim_contradicted comes from the claim_contradicted signal. */
 export function problemsOf(step: Step): ProblemKind[] {
   const found = new Set<ProblemKind>();
-  const exitCode = step.command?.exitCode;
-  if (isRun(step) && exitCode !== null && exitCode !== undefined && exitCode > 0) found.add("exit_nonzero");
+  if (isRun(step) && step.command !== undefined && commandEndedInFailure(step.command)) found.add("exit_nonzero");
   if (step.tests !== undefined && step.tests.failed > 0) found.add("tests_failed");
   if (step.kind === "lifecycle" && step.status === "failed") found.add("agent_failed");
   if (step.command?.destructivePattern !== undefined) found.add("destructive");
@@ -99,7 +98,7 @@ export function isTurnClosed(turn: Turn, lastTurnIndex: number, live: boolean): 
  *  test_result, or an agent edit claim with no repo fact by the end of its turn. The claim's step
  *  status becomes unknown (unknownStatus). */
 export function missingEvidence(step: Step): { gap: Gap; unknownStatus: boolean } | null {
-  if (step.kind === "test" && step.endTs !== null && step.tests === undefined) {
+  if (step.kind === "test" && step.endTs !== null && step.tests === undefined && !step.command?.testsStopped) {
     return {
       gap: {
         kind: "missing_evidence",

@@ -1,6 +1,7 @@
-import { lstat, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
+import { assertLogCount, MAX_ACTIVITY_LOGS } from "./activity.js";
 import { CANCELLED, generateBrief, nothingSpent, unstableSections, type Writer } from "./brief.js";
 import { assertContextUnchanged, collectRepository, hashesOf, quotedChanges, repositoryRoot, type RepoContext } from "./collect.js";
 import type { AutoConfig } from "./config.js";
@@ -12,6 +13,7 @@ import { acquireLock, type Lock } from "./lock.js";
 import { appendLedger, calibrate, churn, foldWriterUsage, newId, readLedger, readTuning, saveTuning, type Decision, type Run } from "./learning.js";
 import { buildPrompt, SECTIONS } from "./prompt.js";
 import { changesSince, checkpointOf, inheritCheckpoint, previousContext, readCheckpoint, renderedPath, resolveStateDirectory, saveCheckpoint, type Checkpoint } from "./state.js";
+import { leaveTrigger, logCount, takeTriggers, triggerOf, waitingTriggers, type Trigger } from "./trigger.js";
 
 const MIN_ACTIVITY_BYTES = 2048;
 
@@ -66,19 +68,18 @@ async function saveAutoState(directory: string, repo: string, state: AutoState):
 const LEASE_MS = 5 * 60_000;
 
 interface CheckoutLock extends Lock {
-  /** Ends a pass. True when a trigger arrived meanwhile: the lock is kept (or taken again) for one more pass. */
-  again(): Promise<boolean>;
+  /** Ends a pass. Returns the triggers that arrived meanwhile: with any, the lock is kept (or taken again) for one more pass. */
+  again(): Promise<Trigger[]>;
 }
 
-/** One automatic run per checkout. A trigger that finds another run leaves a marker for one re-check. */
-async function acquire(directory: string, repo: string): Promise<CheckoutLock | null> {
+/** One automatic run per checkout. A trigger that finds another run waits for the re-check of that one. */
+async function acquire(directory: string, repo: string, trigger: Trigger): Promise<CheckoutLock | null> {
   await mkdir(directory, { recursive: true, mode: 0o700 });
-  const file = `${autoBase(directory, repo)}.auto.lock`;
-  const pending = `${autoBase(directory, repo)}.pending`;
-  const takeMarker = () => rm(pending).then(() => true, () => false);
+  const base = autoBase(directory, repo);
+  const file = `${base}.auto.lock`;
   const first = await acquireLock(file, LEASE_MS);
   if (first === null) {
-    await writeFile(pending, "", { mode: 0o600 });
+    await leaveTrigger(base, trigger);
     return null;
   }
   let lock = first;
@@ -86,15 +87,15 @@ async function acquire(directory: string, repo: string): Promise<CheckoutLock | 
     held: () => lock.held(), get lost() { return lock.lost; }, release: () => lock.release(),
     async again() {
       // A lock that was lost is given up first, because another run has it.
-      if (await lock.held() && await takeMarker()) return true;
+      const waiting = await lock.held() ? await takeTriggers(base) : [];
+      if (waiting.length > 0) return waiting;
       await lock.release();
-      // A marker left between the check and the release would otherwise be lost.
-      if (await stat(pending).then(() => false, () => true)) return false;
+      // A trigger left between the check and the release would otherwise be lost.
+      if ((await waitingTriggers(base)).length === 0) return [];
       const next = await acquireLock(file, LEASE_MS);
-      if (next === null) return false;
+      if (next === null) return [];
       lock = next;
-      await takeMarker();
-      return true;
+      return takeTriggers(base);
     },
   };
 }
@@ -175,6 +176,7 @@ function gateSignals(context: RepoContext, checkpoint: Checkpoint | null, { chan
 
 export async function runAuto(input: AutoOptions): Promise<AutoOutcome> {
   if (process.env[NESTED_ENV]) return { action: "skip", reason: "inside a briefing run" };
+  assertLogCount(input.logs.length + Number(input.activityText !== undefined));
   // A session may stop before its transcript exists; a missing log is no activity, not a failure.
   const logs = (await Promise.all(input.logs.map(async (file) => (await stat(file).catch(() => null))?.isFile() ? [file] : []))).flat();
   const now = input.now ?? (() => new Date());
@@ -184,13 +186,16 @@ export async function runAuto(input: AutoOptions): Promise<AutoOutcome> {
   if (!input.config.enabled) return { action: "disabled", reason: "automatic briefs are disabled globally", repo };
   const directory = await resolveStateDirectory(input.stateDir, repo);
   const base = input.base === undefined ? undefined : (await git(repo, ["rev-parse", "--verify", "--end-of-options", `${input.base}^{commit}`])).trim();
-  const options = { ...input, logs, base };
+  const options = { ...input, base };
+  const own = triggerOf({ ...input, logs });
+  /** What the current pass is for. */
+  let triggers = [own];
   const record = async (entry: Decision | Run) => { if (!options.dryRun) await appendLedger(directory, repo, entry); };
   const decision = (action: Decision["action"], reason: string, judge: Decision["judge"], fields: Partial<Decision> = {}): Decision => ({
     kind: "decision", id: newId(), at: now().toISOString(), action, reason, judge, worthwhile: null, scope: null, stale: [],
-    signals: { changedFiles: 0, newActivityBytes: 0, minutesSinceBrief: null }, jevUsage: null, quickKey: null, session: options.session, ...fields,
+    signals: { changedFiles: 0, newActivityBytes: 0, minutesSinceBrief: null }, jevUsage: null, quickKey: null, session: triggers[0]?.session ?? null, ...fields,
   });
-  const lock = options.dryRun ? null : await acquire(directory, repo);
+  const lock = options.dryRun ? null : await acquire(directory, repo, own);
   if (!options.dryRun && lock === null) {
     await record(decision("coalesced", "another automatic brief is running for this checkout; it will re-check", "deterministic"));
     return { action: "coalesced", reason: "another automatic brief is running for this checkout", repo, directory, base };
@@ -198,11 +203,15 @@ export async function runAuto(input: AutoOptions): Promise<AutoOutcome> {
   let outcome: AutoOutcome = { action: "skip", reason: "not evaluated" };
   try {
     for (let pass = 0; pass < 2; pass += 1) {
-      const result = await evaluate(options, repo, directory, now, record, decision, pass > 0, lock);
+      const result = await evaluate(options, triggers, repo, directory, now, record, decision, pass > 0, lock);
       // Report the pass that did something: a re-check that finds nothing new does not hide a written brief.
       if (pass === 0 || result.action !== "skip") outcome = result;
-      // After the last pass, a marker from a later trigger stays for the next run to honor.
-      if (lock === null || pass === 1 || options.signal?.aborted || !(await lock.again())) break;
+      // After the last pass, a later trigger waits for the next run.
+      const waiting = lock === null || pass === 1 || options.signal?.aborted ? [] : await lock.again();
+      if (waiting.length === 0) break;
+      // This session's own activity is weighed again, in case the first pass did not get to it.
+      const both = waiting.some(({ session }) => session !== null && session === own.session) ? waiting : [...waiting, own];
+      triggers = logCount(both) > MAX_ACTIVITY_LOGS ? waiting : both;
       options.log("Changes arrived during the run; re-checking once…");
     }
     if (!options.dryRun && outcome.action === "run") await recordSuccess(directory, now());
@@ -232,12 +241,14 @@ function age(since: string, now: Date): string {
 /** One line on how far a stored brief can be trusted now. Source is hashed only when the cheap key moved. */
 export async function describeStoredBrief(directory: string, checkpoint: Checkpoint, now = new Date()): Promise<string> {
   const { repo } = checkpoint;
-  const changed = await (async () => {
-    if (checkpoint.checkoutKey !== undefined && checkpoint.checkoutKey === await quickKey(repo)) return (await quotedChanges(repo, checkpoint.quoted ?? {})).length;
-    const since = await changesSince(checkpoint, repo);
-    return since.changed.length + since.removed.length;
+  const since = await (async () => {
+    if (checkpoint.checkoutKey !== undefined && checkpoint.checkoutKey === await quickKey(repo)) return { changed: (await quotedChanges(repo, checkpoint.quoted ?? {})).length, unknown: 0 };
+    const { changed, removed, unknown } = await changesSince(checkpoint, repo);
+    return { changed: changed.length + removed.length - unknown.length, unknown: unknown.length };
   })().catch(() => null);
-  const state = changed === null ? "changes since then are unknown, because the checkout could not be read" : changed === 0 ? "up to date" : `${plural(changed, "source file")} changed since`;
+  const state = since === null ? "changes since then are unknown, because the checkout could not be read"
+    : since.changed > 0 ? `${plural(since.changed, "source file")} changed since${since.unknown > 0 ? `, and ${since.unknown} more may have` : ""}`
+    : since.unknown > 0 ? `${plural(since.unknown, "source file")} may have changed since` : "up to date";
   const last = (await readLedger(directory, repo)).filter((entry) => entry.kind === "run").at(-1);
   return `Written ${age(checkpoint.generatedAt, now)}${checkpoint.inheritedFrom ? ` for another worktree, ${checkpoint.inheritedFrom}` : ""}; ${state}.${last?.ok === false ? " The last refresh failed; jevcode status shows why." : ""}`;
 }
@@ -246,23 +257,19 @@ export async function describeStoredBrief(directory: string, checkpoint: Checkpo
  * recheck: a trigger arrived during the previous pass, so its change must not wait out the debounce.
  * lock: null for a dry run. A run that lost it stops and stores no brief.
  */
-async function evaluate(options: AutoOptions, repo: string, directory: string, now: () => Date, record: (entry: Decision | Run) => Promise<void>, decision: (action: Decision["action"], reason: string, judge: Decision["judge"], fields?: Partial<Decision>) => Decision, recheck: boolean, lock: Lock | null): Promise<AutoOutcome> {
+async function evaluate(options: AutoOptions, triggers: Trigger[], repo: string, directory: string, now: () => Date, record: (entry: Decision | Run) => Promise<void>, decision: (action: Decision["action"], reason: string, judge: Decision["judge"], fields?: Partial<Decision>) => Decision, recheck: boolean, lock: Lock | null): Promise<AutoOutcome> {
   /** Why this pass has to stop, or null while it may go on. */
   const ended = (): string | null => lock?.lost.aborted ? SUPERSEDED : options.signal?.aborted ? CANCELLED : null;
   const state = await readAutoState(directory, repo);
   const key = await quickKey(repo);
-  const sizes = Object.fromEntries(await Promise.all(options.logs.map(async (file) => [path.resolve(file), (await stat(file).catch(() => null))?.size ?? 0] as const)));
+  const logs = [...new Set(triggers.flatMap((trigger) => trigger.logs))];
+  const sizes = Object.fromEntries(await Promise.all(logs.map(async (file) => [file, (await stat(file).catch(() => null))?.size ?? 0] as const)));
   // A host sends a sliding window, so stdin growth is measured after the last record already seen, per session.
-  const streamKey = `stdin:${options.session ?? "default"}`;
-  const records = options.activityText === undefined ? [] : options.activityText.split("\n").filter((line) => line.trim() !== "");
-  const lastMark = records.length ? hash(records[records.length - 1]!) : undefined;
-  const after = (mark: string | undefined) => {
-    if (!records.length) return 0;
-    const index = mark === undefined ? -1 : records.map((line) => hash(line)).lastIndexOf(mark);
-    return records.slice(index + 1).reduce((total, line) => total + Buffer.byteLength(line) + 1, 0);
-  };
+  const streams = triggers.flatMap(({ session, stdin }) => stdin === null ? [] : [{ ...stdin, key: `stdin:${session ?? "default"}` }]);
+  const lastMarks = Object.fromEntries(streams.flatMap(({ key, lines }) => lines.slice(-1).map(([mark]) => [key, mark])));
   const grown = (since: Record<string, number>, marks: Record<string, string>) =>
-    Object.entries(sizes).reduce((total, [file, size]) => total + Math.max(0, size - (since[file] ?? 0)), 0) + after(marks[streamKey]);
+    Object.entries(sizes).reduce((total, [file, size]) => total + Math.max(0, size - (since[file] ?? 0)), 0)
+    + streams.flatMap(({ key, lines }) => lines.slice(lines.map(([mark]) => mark).lastIndexOf(marks[key] ?? "") + 1)).reduce((total, [, bytes]) => total + bytes, 0);
   // The cheap skip asks "anything new since the last check?"; the gate weighs everything since the last brief,
   // so activity from skipped turns accumulates the way file changes do.
   const newActivityBytes = grown(state.activity, state.marks);
@@ -273,10 +280,9 @@ async function evaluate(options: AutoOptions, repo: string, directory: string, n
   const remember = async (briefedKey?: string) => {
     if (options.dryRun) return;
     const briefed = briefedKey !== undefined;
-    const mark = lastMark ? { [streamKey]: lastMark } : {};
     await saveAutoState(directory, repo, {
       quickKey: briefedKey ?? key, brief, activity: { ...state.activity, ...sizes }, briefActivity: briefed ? { ...state.briefActivity, ...sizes } : state.briefActivity,
-      marks: { ...state.marks, ...mark }, briefMarks: briefed ? { ...state.briefMarks, ...mark } : state.briefMarks,
+      marks: { ...state.marks, ...lastMarks }, briefMarks: briefed ? { ...state.briefMarks, ...lastMarks } : state.briefMarks,
     });
   };
   const tuning = await readTuning(directory, repo);
@@ -303,7 +309,7 @@ async function evaluate(options: AutoOptions, repo: string, directory: string, n
   }
 
   const base = options.base ?? await resolveBase(repo, options.config.base);
-  const context = await collectRepository({ repo, base, logs: options.logs, activityText: options.activityText, activityTail: true });
+  const context = await collectRepository({ repo, base, logs, activity: await Promise.all(streams.map(({ read }) => read())), activityTail: true });
   // A new worktree starts from its repository's newest brief.
   const checkpoint = own ?? await inheritCheckpoint(directory, context, { sameBase: options.base !== undefined });
   brief = checkpoint?.generatedAt ?? null;

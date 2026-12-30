@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { readActivityText } from "./activity.js";
 import { describeStoredBrief, runAuto } from "./auto.js";
 import { CANCELLED, generateBrief, nothingSpent } from "./brief.js";
 import { assertContextUnchanged, collectRepository, hashesOf, repositoryRoot } from "./collect.js";
@@ -192,7 +193,7 @@ async function main(): Promise<void> {
   }
 
   const activityText = values["activity-stdin"] ? await readStdin(8 * 1024 * 1024, "Activity input") : undefined;
-  const context = await collectRepository({ repo: values.repo ?? process.cwd(), base: values.base, logs: values.log, focus: values.focus, activityText });
+  const context = await collectRepository({ repo: values.repo ?? process.cwd(), base: values.base, logs: values.log, focus: values.focus, activity: activityText === undefined ? [] : [await readActivityText(activityText, "stdin")] });
   if (command === "context") { process.stdout.write(JSON.stringify(context, null, 2) + "\n"); return; }
   const stateDir = values["no-state"] ? "" : await resolveStateDirectory(stateOption, context.repo);
   const previous = values["no-state"] ? null : await readCheckpoint(stateDir, context.repo);

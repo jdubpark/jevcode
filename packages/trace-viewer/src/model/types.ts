@@ -201,6 +201,10 @@ export interface CommandDetail {
   commandId?: string;
   /** null = not completed yet; -1 = unknown (Codex gave no exit code). */
   exitCode: number | null;
+  /** The agent program reported the command as failed, whatever its exit code. */
+  commandFailed?: true;
+  /** The run failed before it reported any test (testRunStopped in contracts). Its step has no `tests`. */
+  testsStopped?: true;
   /** DestructivePattern.name from matchDestructive, when it matched. */
   destructivePattern?: string;
   /** Last 20 lines of stdout then stderr, at most 2,048 UTF-16 code units; command, test and check steps (spec §6.2). */
@@ -220,8 +224,11 @@ export type DiffState = "text" | "truncated" | "withheld_secret" | "not_captured
 export interface EditDetail {
   path: string;
   change?: "added" | "modified" | "deleted";
+  /** The file's lines that changed since the agent's turn started. */
   added: number;
   removed: number;
+  /** The same since the session started, when that differs. Totals are read with editTotals. */
+  sessionTotal?: { added: number; removed: number };
   /** An agent file_changed event names this path. */
   claimed: boolean;
   /** A repo fact (file_changed, git_hunk, symbol_delta) confirms it. */
@@ -576,14 +583,15 @@ export type GraphicSpec =
       files?: { path: string; added: number; removed: number }[];
       moreFiles?: number;
     }
-  | { kind: "tests"; passed: number; failed: number; skipped: number }
+  /** runFailed: the run failed, and no failing test it counted says so. */
+  | { kind: "tests"; passed: number; failed: number; skipped: number; runFailed?: true }
   | {
       kind: "duration";
       /** null while running. */
       durationMs: number | null;
       running: boolean;
       status: StepStatus;
-      /** bad_dot: a failed test or check; exit_x: a command with exit > 0 (spec §7.12 DurationBar). */
+      /** bad_dot: a failed test or check; exit_x: a command that failed (spec §7.12 DurationBar). */
       end: "none" | "bad_dot" | "exit_x";
     }
   | {

@@ -35,7 +35,7 @@ function ClaimVsObservedImpl({ size, label, claim, observed, onObservedClick, ob
         <TestDots size="xs" passed={observed.passed} failed={observed.failed} skipped={0} />
       </span>
       <span className={styles.observedBottom}>
-        <span className={observed.failed > 0 ? styles.observedFail : undefined}>{`${observed.failed} failed`}</span>
+        <span className={styles.observedFail}>{observed.failed > 0 ? `${observed.failed} failed` : "run failed"}</span>
         <span className={styles.mono}>{displayUntrusted(observed.command)}</span>
       </span>
     </>

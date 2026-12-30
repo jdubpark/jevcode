@@ -10,6 +10,7 @@ import {
   searchSteps,
   sessionStep,
   shortenTitle,
+  testsSpec,
   truncateMiddle,
   type Chapter,
   type Entity,
@@ -452,12 +453,11 @@ function commandRow(step: Step): OutlineItemRow {
 }
 
 function testRows(session: TraceSession): OutlineItemRow[] {
-  return session.steps.filter((step) => step.tests !== undefined).map((step) => cachedRow(testRowCache, step, testRow));
+  return session.steps.filter((step) => testsSpec(step) !== null).map((step) => cachedRow(testRowCache, step, testRow));
 }
 
 function testRow(step: Step): OutlineItemRow {
-  const tests = step.tests ?? { passed: 0, failed: 0, skipped: 0 };
-  const graphic: GraphicSpec = { kind: "tests", passed: tests.passed, failed: tests.failed, skipped: tests.skipped };
+  const graphic: GraphicSpec = testsSpec(step) ?? { kind: "tests", passed: 0, failed: 0, skipped: 0 };
   const title = commandTitle(step);
   return {
     t: "item",

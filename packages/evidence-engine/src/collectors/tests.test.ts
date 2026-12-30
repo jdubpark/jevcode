@@ -399,6 +399,19 @@ describe("parseTestOutput - recorded runs", () => {
   });
 });
 
+describe("parseTestOutput - long output", () => {
+  const failures = Array.from({ length: 20_000 }, (_, index) => ` FAIL  a.test.ts > case ${index}\nAssertionError: expected ${index} to be 0\n\n`).join("");
+  it.each([
+    ["20,000 failures", `⎯⎯ Failed Tests 20000 ⎯⎯\n\n${failures}      Tests  20000 failed (20000)\n`, 20_000],
+    ["20,000 blank lines", `${"\n".repeat(20_000)}      Tests  1 failed (1)\n`, 0],
+  ])("reads %s in time that grows with its length", (_name, output, named) => {
+    const start = performance.now();
+    expect(parseTestOutput(output)?.failures).toHaveLength(named);
+    // About 0.1 s. It took more than 2 s while every failure, or every blank line, was searched for from the start.
+    expect(performance.now() - start).toBeLessThan(1_000);
+  });
+});
+
 describe("parseTestOutput - forced runner", () => {
   it("uses the forced runner parser", () => {
     const parsed = parseTestOutput("Tests:       0 failed, 1 passed, 0 total", "jest");
@@ -455,6 +468,21 @@ describe("createTestCollector", () => {
     expect(fact).toMatchObject({ runner, failed: 2, failures: [{ file: "tests/a.test.ts", testName: "broken" }] });
     expect(JSON.stringify(fact)).not.toContain("Zx9mQ7planted");
     expect(JSON.stringify(fact)).toContain("expected 1");
+  });
+
+  it("records a test command that failed without a result as a run that reported no test", () => {
+    const collector = createTestCollector("/repo", { repoId: "repo-1", sessionId: "sess-1", isTestCommand: (command) => command === "pnpm test" });
+    const broken = "failed to load config from /repo/vitest.config.ts\n";
+    const none = { type: "test_result", passed: 0, failed: 0, skipped: 0, failures: [] };
+    expect(collector.collect(broken, "pnpm test", undefined, "c1", 1)).toMatchObject({ ...none, runner: "unknown", exitCode: 1, sourceCallId: "c1" });
+    expect(collector.collect("", "pnpm test", undefined, "c2", -1, true)).toMatchObject({ ...none, commandFailed: true });
+    // A command is known as a test command once it gave a result, and its runner with it.
+    expect(collector.collect(broken, "make check", undefined, "c3", 2)).toBeNull();
+    collector.collect(VITEST_ALL_GREEN, "make check", undefined, "c4", 0);
+    expect(collector.collect(broken, "make check", undefined, "c5", 2)).toMatchObject({ ...none, runner: "vitest", exitCode: 2 });
+    // Without a failure there is nothing to report.
+    expect(collector.collect(broken, "pnpm test", undefined, "c6", 0)).toBeNull();
+    expect(collector.collect(broken, "pnpm test", undefined, "c7", -1)).toBeNull();
   });
 
   it("does not emit for unparseable output", () => {

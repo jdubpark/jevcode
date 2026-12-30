@@ -23,7 +23,7 @@ export const GRAPHIC_COMPONENTS: { readonly [K in Kind]: ComponentType<GraphicVi
     <DiffBar size={size} label={label} added={spec.added} removed={spec.removed} files={spec.files} moreFiles={spec.moreFiles} />
   ),
   tests: ({ spec, size, label }) => (
-    <TestDots size={size} label={label} passed={spec.passed} failed={spec.failed} skipped={spec.skipped} />
+    <TestDots size={size} label={label} passed={spec.passed} failed={spec.failed} skipped={spec.skipped} runFailed={spec.runFailed} />
   ),
   duration: ({ spec, size, label, elapsedMs }) => (
     <DurationBar size={size} label={label} durationMs={spec.durationMs} running={spec.running} elapsedMs={elapsedMs} end={spec.end} />

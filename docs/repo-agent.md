@@ -156,9 +156,10 @@ available:
    carried forward verbatim, fresh open questions join the carried ones, and
    the claim check covers the merged brief. The checkout is polled every 15
    seconds while the writer runs. When something moved, the freshness check runs,
-   and the writer is stopped only when HEAD or a file whose text went into the
-   brief changed: the collected source, and every path with a change excerpt,
-   also when it is too large for the scan. The kind and the executable bit of a
+   and the writer is stopped only when HEAD, the collected source or another
+   source path that differs from the base changed. That includes a path that the
+   scan leaves out, such as a file over 1 MiB, a binary file, a link or a
+   submodule. The kind and the executable bit of a
    changed file count as Git sees them. Staging files, a database or a lockfile
    does not stop it. The same check runs once more after the claim check, when the
    stored brief is locked and nothing is left to do but write it. A run that was
@@ -188,8 +189,13 @@ expired, or that is unreadable is reclaimed, since PIDs are reused after a
 crash or reboot. Only one of the runs that find a stale lock can replace it, and
 a run that cannot renew its lock stops and saves nothing. A trigger that arrives
 meanwhile leaves a marker, and the
-active run re-checks once before it exits, without the debounce. A marker left
-during that re-check stays for the next run. A missing transcript counts as no
+active run re-checks once before it exits, without the debounce. The marker
+(`<hash>.pending.<id>` in the state directory, readable by its owner only) holds
+the session, the paths of its transcripts and its stdin activity after redaction,
+with a hash and a size for each line. A later stop of the same session replaces it.
+The re-check weighs the activity of all waiting sessions together with its own, up
+to the limit of five logs. The other markers, and any left during that re-check,
+stay for the next run. A missing transcript counts as no
 activity. Writer processes run
 with `JEVCODE_BRIEFING=1`; `auto` and the hook do nothing when it is set, so a
 briefing run never starts another.
@@ -211,7 +217,9 @@ exclude rules are used. Every field is optional:
 `base` is `merge-base` (the merge base with the upstream default branch, or HEAD on
 the default branch itself), `head` (uncommitted work only), or a revision.
 `jevcode show` prints the latest brief below one line that says how old it is and
-how many source files changed since. Both come from one file that is replaced in
+how many source files changed since. Changes outside the scan count as well. When a
+brief has no record of what such a file held, because an older version wrote it or
+its base commit is gone, the line says that the file may have changed. Both come from one file that is replaced in
 one step, so a brief is never shown with the age of another one. `jevcode status` prints global settings,
 tuning and recent decisions, the writer tokens of all checkouts in the last day
 and week, and whether the API key is visible. Neither command calls a model.
@@ -425,8 +433,9 @@ review assignment; the CLI is not a general-purpose hostile-code sandbox.
 The final report is schema-checked. Source references must resolve to collected
 files and actual lines, retained activity records, or supplied patch excerpts.
 The collected source hashes and HEAD are rechecked before output, including
-uncited files and deletions within the scan scope, and so are the kind and the
-executable bit that Git sees for each changed file. This validates provenance and
+uncited files and deletions within the scan scope, and so are the other source
+paths that differ from the base, with the kind and the executable bit that Git
+sees for each changed file. This validates provenance and
 snapshot freshness; it does not prove that every natural language assertion
 follows from its citation or cover files excluded by collection limits.
 Failed, timed-out or invalid reports do not

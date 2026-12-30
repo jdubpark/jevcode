@@ -17,6 +17,7 @@ import {
   type GitCollector,
   type RevertDetector,
 } from "@jevcode/evidence-engine";
+import { commandKind } from "@jevcode/trace-viewer/model";
 
 import { prepareDiffForStorage } from "./redactor.js";
 
@@ -57,8 +58,9 @@ export interface EvidenceSession {
   collect(): Promise<void>;
   stop(): Promise<void>;
   // sourceCallId: command_completed.callId of the agent call (R2).
-  observeCommand(command: string, exitCode: number, sourceCallId?: string): void;
-  observeTestOutput(command: string, output: string, sourceCallId?: string, exitCode?: number): void;
+  // commandFailed: the agent program reports the command as failed, whatever its exit code.
+  observeCommand(command: string, exitCode: number, sourceCallId?: string, commandFailed?: true): void;
+  observeTestOutput(command: string, output: string, sourceCallId?: string, exitCode?: number, commandFailed?: true): void;
 }
 
 export function isEBADF(error: unknown): boolean {
@@ -152,7 +154,10 @@ export function createEvidenceSession(
   // Hoisted per evidence session: one collector parses every test command
   // completion instead of constructing a fresh collector (and its config)
   // on each observeTestOutput call.
-  const testCollector = createTestCollector(options.repoPath, collectorOptions);
+  const testCollector = createTestCollector(options.repoPath, {
+    ...collectorOptions,
+    isTestCommand: (command) => commandKind(command) === "test",
+  });
   const log = options.log ?? ((message: string) => console.warn(message));
   const baselineTracker = createFailureTracker(log);
   const collectTracker = createFailureTracker(log);
@@ -172,6 +177,7 @@ export function createEvidenceSession(
     git: createGitCollector(options.repoPath, {
       ...collectorOptions,
       prepareDiff: prepareDiffForStorage,
+      sessionBase: first?.baseCommit,
       execGit: (args, opts) => (args[0] === "rev-parse" && head !== undefined ? Promise.resolve(head) : git(args, opts)),
     }),
     reverts: createRevertDetector(options.repoPath, collectorOptions),
@@ -279,11 +285,11 @@ export function createEvidenceSession(
       }
       await fileWatcher.stop();
     },
-    observeCommand(command: string, exitCode: number, sourceCallId?: string): void {
-      commandCollector.observe(command, exitCode, sourceCallId);
+    observeCommand(command: string, exitCode: number, sourceCallId?: string, commandFailed?: true): void {
+      commandCollector.observe(command, exitCode, sourceCallId, commandFailed);
     },
-    observeTestOutput(command: string, output: string, sourceCallId?: string, exitCode?: number): void {
-      testCollector.collect(output, command, undefined, sourceCallId, exitCode);
+    observeTestOutput(command: string, output: string, sourceCallId?: string, exitCode?: number, commandFailed?: true): void {
+      testCollector.collect(output, command, undefined, sourceCallId, exitCode, commandFailed);
     },
   };
 }

@@ -18,6 +18,12 @@ const call = {
 // versions before it have none.
 export const CommandIdSchema = z.string().min(1).optional();
 
+/**
+ * The agent program reports the command as failed. It can do so without an exit code, or beside one that says 0.
+ * Absent when it did not, and on rows stored before 2026-12-30.
+ */
+export const CommandFailedSchema = z.literal(true).optional();
+
 export const AgentInterruptReasonSchema = z.enum(["interrupt", "steer", "stop"]);
 
 export type AgentInterruptReason = z.infer<typeof AgentInterruptReasonSchema>;
@@ -64,6 +70,7 @@ export const NormalizedAgentEventSchema = z.discriminatedUnion("type", [
     command: z.string().min(1),
     commandId: CommandIdSchema,
     exitCode: z.number().int(),
+    commandFailed: CommandFailedSchema,
     stdout: z.string(),
     stderr: z.string(),
   }),

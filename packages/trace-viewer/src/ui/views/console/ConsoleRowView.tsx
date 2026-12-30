@@ -1,6 +1,6 @@
 import { memo, useEffect, useState, type JSX } from "react";
 
-import { TRACE_PAYLOADS_MAX, type TraceRow } from "@jevcode/contracts";
+import { commandEndedInFailure, TRACE_PAYLOADS_MAX, type TraceRow } from "@jevcode/contracts";
 
 import { CONSOLE_TAIL_LINES, type ConsoleRow } from "../../../layout/console-rows.js";
 import type { TraceIndex } from "../../../layout/trace-index.js";
@@ -9,6 +9,7 @@ import {
   exitLabel,
   formatDuration,
   truncateMiddle,
+  type CommandDetail,
   type FindingId,
   type Step,
   type TraceSession,
@@ -117,9 +118,9 @@ function elapsedOf(step: Step | undefined, nowT: number): number {
 }
 
 /** "exit 0 · 4.1 s"; a non-zero exit reads "✕ exit 1 · 6.2 s" in the neutral meta color (only tests turn red). */
-function finishedMeta(exitCode: number | null, ms: number | null): string {
-  const exit = exitLabel(exitCode);
-  const shown = exit !== "" && exitCode !== null && exitCode > 0 ? `✕ ${exit}` : exit;
+function finishedMeta(command: CommandDetail | undefined, ms: number | null): string {
+  const exit = exitLabel(command?.exitCode ?? null);
+  const shown = command !== undefined && commandEndedInFailure(command) ? `✕ ${exit}` : exit;
   return [shown, formatDuration(ms)].filter((part) => part !== "").join(" · ");
 }
 
@@ -220,7 +221,7 @@ function CommandRow({ row, session, index, expanded, lineId, nowT, payloads, onT
         {command}
       </p>
       <span className={styles.meta}>
-        {row.running ? <Running elapsed={elapsedOf(step, nowT)} /> : <span>{finishedMeta(row.exitCode, row.ms)}</span>}
+        {row.running ? <Running elapsed={elapsedOf(step, nowT)} /> : <span>{finishedMeta(step?.command, row.ms)}</span>}
         {step !== undefined && (expanded || isExpandable(row)) ? (
           <Chevron open={expanded} label="output" onToggle={onToggle} />
         ) : null}
@@ -285,7 +286,7 @@ function TestsRow({ row, session, index, expanded, lineId, onToggle }: ConsoleRo
         {displayUntrusted(command)}
       </p>
       <span className={styles.meta}>
-        <span>{finishedMeta(step?.command?.exitCode ?? null, step?.status === "running" ? null : (step?.durationMs ?? null))}</span>
+        <span>{finishedMeta(step?.command, step?.status === "running" ? null : (step?.durationMs ?? null))}</span>
         {chevron}
       </span>
       <div className={styles.under}>{results}</div>

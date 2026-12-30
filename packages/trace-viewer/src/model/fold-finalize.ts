@@ -1,4 +1,4 @@
-import { testRunOutcome, type AgentState } from "@jevcode/contracts";
+import { commandEndedInFailure, testRunOutcome, type AgentState } from "@jevcode/contracts";
 
 import { isTurnClosed, missingEvidence, noiseOf, ownsRunOutcome, problemsOf, runKey } from "./classify.js";
 import { buildChapter } from "./fold-chapters.js";
@@ -66,14 +66,13 @@ export interface FinalizeOptions {
 
 function settledStatus(draft: StepDraft): StepStatus {
   if (draft.command === undefined) return draft.status;
-  const exitCode = draft.command.exitCode;
   if (draft.tests !== undefined) {
-    const outcome = testRunOutcome({ ...draft.tests, exitCode: exitCode ?? undefined });
+    const outcome = testRunOutcome({ ...draft.tests, ...draft.command });
     return outcome === "failed" ? "failed" : outcome === "passed" ? "ok" : "unknown";
   }
-  if (exitCode !== null && exitCode > 0) return "failed";
+  if (commandEndedInFailure(draft.command)) return "failed";
   // exit -1 (Codex gave none) or no exit code: not known.
-  return exitCode === 0 ? "ok" : "unknown";
+  return draft.command.exitCode === 0 ? "ok" : "unknown";
 }
 
 function headlineOf(draft: StepDraft): string {
@@ -85,6 +84,7 @@ function headlineOf(draft: StepDraft): string {
       ? { tests: { passed: draft.tests.passed, failed: draft.tests.failed, skipped: draft.tests.skipped } }
       : {}),
     ...(draft.command !== undefined ? { exitCode: draft.open ? null : draft.command.exitCode } : {}),
+    ...(draft.command?.testsStopped ? { testsStopped: true } : {}),
     ...(draft.decision !== undefined ? { decisionTitle: draft.decision.title } : {}),
     ...(draft.guardrail !== undefined ? { clampIds: draft.guardrail.clampIds } : {}),
   });

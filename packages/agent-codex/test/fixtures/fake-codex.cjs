@@ -10,9 +10,9 @@ const emit = (event) => {
   process.stdout.write(JSON.stringify(event) + "\n");
 };
 
-// FAKE_CODEX_RESUME: what a resumed process does before it reports a turn. "fail": it ends with an error of its own.
-// "quit": it ends without one. "hold": it waits until it is killed.
-const beforeTurn = args[1] === "resume" ? process.env.FAKE_CODEX_RESUME : undefined;
+// FAKE_CODEX_RESUME, and FAKE_CODEX_START for the first process: what it does before it reports a turn. "fail": it ends
+// with an error of its own, before it names a thread. "quit": it ends without one. "hold": it waits until it is killed.
+const beforeTurn = args[1] === "resume" ? process.env.FAKE_CODEX_RESUME : process.env.FAKE_CODEX_START;
 if (beforeTurn === "fail") {
   process.stderr.write("Error: the configuration could not be read\n");
   process.exit(1);

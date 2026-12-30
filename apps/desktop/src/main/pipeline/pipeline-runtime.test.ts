@@ -1699,6 +1699,94 @@ describe("PipelineRuntime completion review", () => {
   });
 });
 
+describe("PipelineRuntime review of test commands that the agent ran", () => {
+  const NAMED = " FAIL  tests/a.test.ts > adds\nAssertionError: expected 1 to be 2\n\n Test Files  1 failed (1)\n      Tests  1 failed | 6 passed (7)\n";
+  const PASSED = " Test Files  1 passed (1)\n      Tests  7 passed (7)\n";
+  const BROKEN = "failed to load config from /repo/vitest.config.ts\nReferenceError: definConfig is not defined\n";
+
+  /** The review after the agent ran these commands, with an edit before each of them. Read from its events alone. */
+  async function reviewAfter(runs: { command?: string; exitCode: number; stdout: string; commandFailed?: true }[]) {
+    const dir = path.join(repoRoot, "apps/desktop/.test-tmp/command-review");
+    rmSync(dir, { recursive: true, force: true });
+    const repoDir = path.join(dir, "repo");
+    mkdirSync(repoDir, { recursive: true });
+    const db = createTempDb(dir);
+    db.upsertRepository({ id: "repo-cmd", path: repoDir, gitRoot: repoDir, branch: "test", baseCommit: "test" });
+    db.createSession({ id: "sess-cmd", repoId: "repo-cmd", prompt: "demo" });
+    // The collector dates its facts by the clock.
+    const start = Date.now();
+    const at = (index: number) => new Date(start + index).toISOString();
+    const base = { sessionId: "sess-cmd" };
+    const entries: MockScriptEntry[] = runs.flatMap((run, index): MockScriptEntry[] => [
+      {
+        kind: "record",
+        record: { type: "git_hunk", ...base, repoId: "repo-cmd", file: "src/a.ts", added: index + 1, removed: 0, isFormattingOnly: false, isConfigOnly: false, isLockfile: false, ts: at(index) },
+      },
+      { kind: "agent", event: { type: "command_completed", ...base, callId: `c${index}`, command: "pnpm test", stderr: "", ts: at(index), ...run } },
+    ]);
+    const runtime = new PipelineRuntime({ db, emit: () => {}, jevClient: new DegradeClient(), log: () => {} });
+    try {
+      await runtime.startSession({
+        sessionId: "sess-cmd", repoId: "repo-cmd", repoPath: repoDir, prompt: "demo", agentMode: "mock",
+        mockScript: { ...base, repoPath: repoDir, cwd: repoDir, prompt: "demo", entries: [...entries, { kind: "agent", event: { type: "agent_completed", ...base, ts: at(runs.length) } }] },
+      });
+      const review = () => db.listUiSnapshots("sess-cmd").find((entry) => entry.surfaceId === "completion");
+      await waitFor(() => review() !== undefined, 8000, "completion review");
+      const spec = review()?.spec as { root: string; elements: Record<string, { type: string; props: Record<string, unknown> }> };
+      const root = spec.elements[spec.root]?.props as { summary: string; rows: { name: string; status: string; passed: number; failed: number }[] };
+      return {
+        summary: root.summary,
+        rows: root.rows.map((row) => `${row.name}: ${row.status}, ${row.passed} passed, ${row.failed} failed`),
+        failures: Object.values(spec.elements).filter((element) => element.type === "FailureAnalysis").map((element) => element.props),
+        units: db.listChangeUnits("sess-cmd").filter((unit) => unit.files.includes("src/a.ts")).map((unit) => unit.status),
+        validations: db.listValidations("sess-cmd").map((validation) => validation.status),
+      };
+    } finally {
+      await runtime.stopSession("sess-cmd");
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  it("counts a command that the agent reports as failed as a failed run, also when its output ends in passing tests", async () => {
+    const review = await reviewAfter([
+      { exitCode: 1, stdout: NAMED },
+      { exitCode: -1, stdout: PASSED, commandFailed: true },
+    ]);
+    expect(review.units).toEqual(["failed"]);
+    expect(new Set(review.validations)).toEqual(new Set(["failed"]));
+    expect(review.rows).toEqual(["pnpm test: failed, 7 passed, 0 failed"]);
+    expect(review.failures).toMatchObject([{ title: "Test run failed", command: "pnpm test" }]);
+    expect((await reviewAfter([{ exitCode: 1, stdout: NAMED }, { exitCode: 0, stdout: PASSED, commandFailed: true }])).units).toEqual(["failed"]);
+    expect((await reviewAfter([{ exitCode: 1, stdout: NAMED }, { exitCode: 0, stdout: PASSED }])).units).toEqual(["validated"]);
+  }, 30_000);
+
+  it.each([
+    ["with an exit code and output", { exitCode: 1, stdout: BROKEN }],
+    ["with neither", { exitCode: -1, stdout: "", commandFailed: true as const }],
+  ])("replaces a pass when the same test command fails before it reports a test, %s", async (_name, stopped) => {
+    const review = await reviewAfter([{ exitCode: 0, stdout: PASSED }, stopped]);
+    expect(review.units).toEqual(["failed"]);
+    expect(review.rows).toEqual(["pnpm test: failed, 0 passed, 0 failed"]);
+    expect(review.failures).toMatchObject([{ title: "Test run failed before it reported any test", note: expect.stringContaining("How many tests fail is not known.") }]);
+    expect(review.summary).toBe("1 change unit(s), 0 failing test(s), 1 test run(s) failed without a failing test, 0 open decision(s)");
+    // The next pass clears it.
+    expect((await reviewAfter([{ exitCode: 0, stdout: PASSED }, stopped, { exitCode: 0, stdout: PASSED }])).rows).toEqual(["pnpm test: passed, 7 passed, 0 failed"]);
+  }, 30_000);
+
+  it("keeps the failing tests it knows when the command then fails before it reports a test", async () => {
+    const review = await reviewAfter([{ exitCode: 1, stdout: NAMED }, { exitCode: 1, stdout: BROKEN }]);
+    expect(review.failures).toMatchObject([{ title: "Failing test: adds" }]);
+    expect(review.summary).toContain("1 failing test(s), 0 open");
+  }, 30_000);
+
+  it("takes no other failed command for a test run", async () => {
+    const review = await reviewAfter([{ command: "grep -rn vitest src", exitCode: 1, stdout: "", commandFailed: true }]);
+    expect(review.rows).toEqual([]);
+    expect(review.units).toEqual(["detected"]);
+  }, 30_000);
+});
+
 describe("PipelineRuntime turn-end batch (lane 03 D-6, PL-2)", () => {
   it("hints each turn-end row once it is committed, the last hint carrying the last row's seq", async () => {
     const dir = path.join(repoRoot, "apps/desktop/.test-tmp/turn-end-batch");

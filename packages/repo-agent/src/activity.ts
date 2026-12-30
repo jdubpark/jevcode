@@ -17,6 +17,13 @@ export interface ActivityLog {
   truncated: boolean;
 }
 
+/** The most activity logs that one brief reads. */
+export const MAX_ACTIVITY_LOGS = 5;
+
+export function assertLogCount(count: number): void {
+  if (count > MAX_ACTIVITY_LOGS) throw new Error("At most five activity logs can be supplied per brief.");
+}
+
 function record(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
