@@ -1,4 +1,4 @@
-import { testRunFailed, type EvidenceFact, type ValidationResult } from "@jevcode/contracts";
+import { testRunOutcome, type EvidenceFact, type ValidationResult } from "@jevcode/contracts";
 
 import { hashId } from "./ids.js";
 import type { FailureRecord } from "./persistence.js";
@@ -17,7 +17,7 @@ export function extractTestResult(
     id: hashId("val", sessionId, key),
     kind: "test",
     command: fact.command,
-    status: testRunFailed(fact) ? "failed" : "passed",
+    status: testRunOutcome(fact),
     passed: fact.passed,
     failed: fact.failed,
     skipped: fact.skipped,

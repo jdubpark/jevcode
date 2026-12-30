@@ -81,6 +81,10 @@ function foldCallFact(state: FoldState, turn: TurnDraft, ctx: RowContext, fact: 
     })),
     resultSeq: ctx.seq,
   };
+  // The run's exit code, when no command row gave one.
+  if (fact.exitCode !== undefined && step.command !== undefined && (step.command.exitCode ?? -1) < 0) {
+    step.command.exitCode = fact.exitCode;
+  }
   setKind(state, step, testKind(fact.command));
   state.evidence.testRunByKey.set(`${normalizeCommand(fact.command)}\u0000${fact.ts}`, step);
 }

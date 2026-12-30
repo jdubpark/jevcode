@@ -426,9 +426,9 @@ Node types: `Task`, `ChangeUnit`, `File`, `Symbol`, `Dependency`, `Decision`, `V
 ### 6.3 Validation / Failure extraction
 
 - `test_result` facts → `Validation` rows keyed by `runner+command+ts`, plus `Failure` rows per failing test.
-- A run failed when a test failed, when it lists a failure, or when its command exited with a known non-zero code (`testRunFailed` in contracts). Every reader uses that one rule.
+- A run is failed, passed or skipped (`testRunOutcome` in contracts), and storage, clustering and the trace viewer use that one rule. It failed when a test failed, when it lists a failure, or when its command exited with a known non-zero code. It is skipped when it ran no test. A skipped run reaches no unit, so it neither clears a failure nor validates anything.
 - Run attachment works per idle bucket and compares 500ms batch windows, not sequence numbers, so reordering facts within a bucket changes nothing (§6.1). Runs are taken in window order, and every run in a window is decided from earlier windows only.
-  - Every run, passing or failing, reaches the units with a file changed in its range. Failing runs are scoped the same way as passing ones.
+  - Every run that ran a test, passing or failing, reaches the units with a file changed in its range. Failing runs are scoped the same way as passing ones.
   - If the run's command (the trimmed command string) already ran earlier in the bucket, the range is the windows after the previous run of any command, up to and including the run's own window.
   - On the command's first run in the bucket, the range starts after the last run that came before the most recent change. With edits since the previous run, that is the same range. With no edits since, it is the batch the previous run covered, so a second command run right after the first reaches what the first reached, not nothing and not the whole bucket.
   - A change in the run's own window counts whatever its order inside the window.
@@ -447,7 +447,7 @@ Node types: `Task`, `ChangeUnit`, `File`, `Symbol`, `Dependency`, `Decision`, `V
 | FileWatcher | chokidar on repo root | `file_changed` | 300ms debounce, ignores `.git`, `node_modules` and what Git ignores (untracked files that match an ignore rule are not opened or reported), does not follow links, drop policy merges same-file |
 | SymbolCollector (worker) | tree-sitter parse of changed files | `symbol_delta` | vs. base parse snapshot, signature hash identity |
 | DependencyCollector | `package.json` (+ `pnpm-lock.yaml`/`yarn.lock`/`package-lock.json` for resolution) | `dependency_change` | lockfile-only changes → still emit, guardrail suppresses UI |
-| TestCollector | PTY + command log parsing (vitest/jest/pytest formats) | `test_result` | regex suite v0, runner registry for extension; adds up every summary in the output, reads `pnpm -r` output per package, counts a suite that cannot load as one failure; `exitCode` = the call's exit code when known; `sourceCallId` = the agent call's `callId` |
+| TestCollector | PTY + command log parsing (vitest/jest/pytest/go test formats) | `test_result` | regex suite v0, runner registry for extension; adds up every summary of every runner in the output (`runner` lists them), reads `pnpm -r` output per package, counts a suite that cannot load as one failure; the summary decides the counts, and a heading never raises them; `go test` without `-v` lists no passed test, so a passed package counts as one; `exitCode` = the call's exit code when known; `sourceCallId` = the agent call's `callId` |
 | CommandCollector | PTY log | `command_executed` | destructive classifier (§8.3.1); `sourceCallId` = the agent call's `callId` |
 | RevertDetector | reflog entries added during the session | `revert_detected` | A reset, or a checkout of a commit, that left commits behind. Lists the files of those commits that are gone from the folder. One fact per entry |
 

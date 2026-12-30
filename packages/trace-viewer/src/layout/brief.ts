@@ -1,6 +1,7 @@
 import type { NarrativeSentence } from "@jevcode/contracts";
 
 import type { Chapter, Entity, Finding, Step, StepId, TraceSession } from "../model/index.js";
+import { ranNoTest } from "../model/classify.js";
 import type { TraceIndex } from "./trace-index.js";
 import { briefArchitecture } from "./brief-architecture.js";
 import { buildBriefDecisions, decisionSteps, type BriefDecisionCard } from "./brief-decisions.js";
@@ -89,7 +90,7 @@ function changeOf(chapter: Chapter, session: TraceSession, index: TraceIndex): C
       added += step.edit.added;
       removed += step.edit.removed;
     }
-    if (step.tests !== undefined && step.firstSeq > testsSeq) {
+    if (step.tests !== undefined && !ranNoTest(step) && step.firstSeq > testsSeq) {
       testsSeq = step.firstSeq;
       tests = { passed: step.tests.passed, failed: step.tests.failed };
     }

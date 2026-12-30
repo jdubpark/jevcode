@@ -120,7 +120,7 @@ export const STEP_KINDS = [
 ] as const;
 export type StepKind = (typeof STEP_KINDS)[number];
 
-/** "unknown" covers exit code -1, unpaired starts and interrupted runs. Never rendered as failed. */
+/** "unknown" covers exit code -1, a test run that ran no test, unpaired starts and interrupted runs. Never rendered as failed. */
 export type StepStatus = "ok" | "failed" | "running" | "unknown" | "info";
 
 export const PROBLEM_KINDS = [

@@ -22,10 +22,10 @@ function findingsOf(session: TraceSession, ruleId: SignalId): Finding[] {
   return session.findings.filter((finding) => finding.ruleId === ruleId);
 }
 
-function testRun(b: TraceBuilder, passed: number, failed: number, command = "pnpm test"): { start: number; result: number } {
+function testRun(b: TraceBuilder, passed: number, failed: number, command = "pnpm test", skipped = 0): { start: number; result: number } {
   const start = b.agent({ type: "command_started", command });
   b.agent({ type: "command_completed", command, exitCode: failed > 0 ? 1 : 0, stdout: "", stderr: "" });
-  const result = b.fact({ type: "test_result", runner: "vitest", command, passed, failed, skipped: 0, failures: [] });
+  const result = b.fact({ type: "test_result", runner: "vitest", command, passed, failed, skipped, failures: [] });
   return { start, result };
 }
 
@@ -183,6 +183,20 @@ describe("failing_tests", () => {
       [fixedRun.result, "warning"],
       [brokenRun.result, "critical"],
     ]);
+  });
+
+  it("keeps a failure open while later runs of its command run no test", () => {
+    const b = new TraceBuilder();
+    b.agent({ type: "agent_started", prompt: "p" });
+    testRun(b, 4, 1);
+    editFile(b, "src/a.ts", 1);
+    const skipped = testRun(b, 0, 0, "pnpm test", 5);
+    const claim = b.agent({ type: "agent_message", role: "assistant", text: "All tests pass." });
+    const session = fold(b);
+    expect(session.steps.find((step) => step.firstSeq === skipped.start)?.status).toBe("unknown");
+    expect(findingsOf(session, "failing_tests")).toMatchObject([{ severity: "critical", reason: "pnpm test still fails in its final run that ran a test." }]);
+    expect(findingsOf(session, "claim_contradicted")).toMatchObject([{ anchorSeq: claim }]);
+    expect(findingsOf(session, "recovery_arc")).toEqual([]);
   });
 
   it("does not treat an unknown exit code as a failing test", () => {

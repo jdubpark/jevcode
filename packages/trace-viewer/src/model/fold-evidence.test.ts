@@ -83,6 +83,19 @@ describe("evidence attach", () => {
     expect(stepAt(fold(b), 2)).toMatchObject({ status: "failed", tests: { failed: 1 }, problems: ["tests_failed"] });
   });
 
+  it("fails a run with no command row, or with one that lacks the exit code, by the exit code of its result", () => {
+    const b = new TraceBuilder();
+    b.agent({ type: "agent_started", prompt: "p" });
+    const alone = b.fact({ type: "test_result", runner: "vitest", command: "pnpm test", passed: 5, failed: 0, skipped: 0, failures: [], exitCode: 1 });
+    const start = b.agent({ type: "command_started", command: "pytest", callId: "t:1" });
+    b.agent({ type: "command_completed", command: "pytest", exitCode: -1, stdout: "", stderr: "", callId: "t:1" });
+    b.fact({ type: "test_result", runner: "pytest", command: "pytest", passed: 5, failed: 0, skipped: 0, failures: [], exitCode: 1, sourceCallId: "t:1" });
+    const session = fold(b);
+    for (const seq of [alone, start]) {
+      expect(stepAt(session, seq)).toMatchObject({ status: "failed", command: { exitCode: 1 }, problems: ["exit_nonzero"] });
+    }
+  });
+
   it("keeps at most 20 failures and makes a check command a check", () => {
     const b = new TraceBuilder();
     b.agent({ type: "agent_started", prompt: "p" });

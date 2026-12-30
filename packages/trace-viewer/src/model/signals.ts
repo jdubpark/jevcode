@@ -1,4 +1,4 @@
-import { hasSevereClamp, ownsRunOutcome } from "./classify.js";
+import { hasSevereClamp, ownsRunOutcome, ranNoTest } from "./classify.js";
 import { normalizeCommand } from "./format.js";
 import { clampMeta, severityRank } from "./registry.js";
 import {
@@ -353,7 +353,7 @@ const claimContradicted: SignalRule & { readonly id: "claim_contradicted" } = {
     const drafts: FindingDraft[] = [];
     for (const step of visit) {
       if (isRun(step) && step.target !== undefined) {
-        latestByTarget.set(commandKey(step.target), step);
+        if (!ranNoTest(step)) latestByTarget.set(commandKey(step.target), step);
         continue;
       }
       if (!claimIds.has(step.id)) continue;
@@ -411,8 +411,17 @@ const failingTests: SignalRule & { readonly id: "failing_tests" } = {
     const scan = scanOf(input);
     const runs = scan === undefined ? session.steps : at(scan, scan.runs);
     const finalRun = new Map<string, Step>();
+    // Commands whose later runs ran no test.
+    const ranNoneSince = new Set<string>();
     for (const step of runs) {
-      if (isRun(step) && step.target !== undefined) finalRun.set(commandKey(step.target), step);
+      if (!isRun(step) || step.target === undefined) continue;
+      const key = commandKey(step.target);
+      if (ranNoTest(step)) {
+        ranNoneSince.add(key);
+        continue;
+      }
+      ranNoneSince.delete(key);
+      finalRun.set(key, step);
     }
     return runs
       .filter((step) => isRun(step) && step.tests !== undefined && step.tests.failed > 0)
@@ -426,7 +435,7 @@ const failingTests: SignalRule & { readonly id: "failing_tests" } = {
           severity: unresolved ? "critical" : "warning",
           headline: `${tests.failed} failing test${tests.failed === 1 ? "" : "s"}`,
           reason: unresolved
-            ? `${step.target ?? "The test command"} still fails in its final run.`
+            ? `${step.target ?? "The test command"} still fails in its final run${ranNoneSince.has(commandKey(step.target ?? "")) ? " that ran a test" : ""}.`
             : `${step.target ?? "The test command"} passed in a later run.`,
           stepIds: [step.id],
           chapterIds: chaptersOfRun(step),
