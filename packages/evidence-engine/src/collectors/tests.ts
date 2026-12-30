@@ -1,5 +1,6 @@
 import type { EvidenceFact, TestFailure } from "@jevcode/contracts";
 
+import { redactText } from "../redactor.js";
 import {
   resolveCollectorConfig,
   sinkFacts,
@@ -274,37 +275,45 @@ function packageSections(text: string): Map<string, string> {
   return sections;
 }
 
-/** Adds up the result of every run in the output: one failure anywhere is a failure of the command. */
+/** The result of every run of the runners in one package's output. */
+function runResults(directory: string, section: string, runners: readonly TestRunnerName[]): (RunnerResult & { runner: string })[] {
+  const results: (RunnerResult & { runner: string })[] = [];
+  for (const runner of runners) {
+    for (const run of section.split(PARSERS[runner].between)) {
+      const parsed = PARSERS[runner].parse(run);
+      if (parsed === null) continue;
+      if (directory !== "" && directory !== ".") {
+        for (const failure of parsed.failures) {
+          if (!failure.file.startsWith("/")) failure.file = `${directory}/${failure.file}`;
+        }
+      }
+      results.push({ ...parsed, runner });
+    }
+  }
+  return results;
+}
+
+/**
+ * Adds up the result of every run in the output: one failure anywhere is a failure of the command. The output as it
+ * was printed gives the counts only. The failures are read from it after redaction, because a message that is cut out
+ * and trimmed first no longer shows which of its lines belong to a secret.
+ */
 export function parseTestOutput(
   text: string,
   forcedRunner?: TestRunnerName,
 ): ParsedTestOutput | null {
   const runners = forcedRunner === undefined ? (Object.keys(PARSERS) as TestRunnerName[]) : [forcedRunner];
-  const found = new Set<TestRunnerName>();
-  const parts: RunnerResult[] = [];
-  for (const [directory, section] of packageSections(text)) {
-    for (const runner of runners) {
-      for (const run of section.split(PARSERS[runner].between)) {
-        const parsed = PARSERS[runner].parse(run);
-        if (parsed === null) continue;
-        if (directory !== "" && directory !== ".") {
-          for (const failure of parsed.failures) {
-            if (!failure.file.startsWith("/")) failure.file = `${directory}/${failure.file}`;
-          }
-        }
-        found.add(runner);
-        parts.push(parsed);
-      }
-    }
-  }
+  const sections = [...packageSections(text)];
+  const parts = sections.flatMap(([directory, section]) => runResults(directory, section, runners));
   if (parts.length === 0) return null;
   const sum = (count: "passed" | "failed" | "skipped") => parts.reduce((total, part) => total + part[count], 0);
   return {
-    runner: [...found].join(", "),
+    runner: [...new Set(parts.map((part) => part.runner))].join(", "),
     passed: sum("passed"),
     failed: sum("failed"),
     skipped: sum("skipped"),
-    failures: parts.flatMap((part) => part.failures),
+    failures: sections.flatMap(([directory, section]) =>
+      runResults(directory, redactText(section).text, runners).flatMap((part) => part.failures)),
   };
 }
 
