@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { canonicalJson, EvidenceFactSchema, type EvidenceFact } from "@jevcode/contracts";
 
 import { createCommandCollector } from "./collectors/commands.js";
-import { createGitCollector, type GitExec } from "./collectors/git.js";
+import { createGitCollector, STATUS_ARGS, type GitExec } from "./collectors/git.js";
 import { createRevertDetector } from "./collectors/revert.js";
 import { createTestCollector } from "./collectors/tests.js";
 
@@ -21,7 +21,8 @@ function expectNoStrip(fact: EvidenceFact | null): void {
 }
 
 const GIT_RESPONSES: Record<string, string> = {
-  "status --porcelain": " M src/app.ts\n",
+  "rev-parse --verify -q HEAD": "HEAD\n",
+  [STATUS_ARGS.join(" ")]: " M src/app.ts\0",
   "diff HEAD -- src/app.ts": [
     "diff --git a/src/app.ts b/src/app.ts",
     "--- a/src/app.ts",
@@ -62,7 +63,7 @@ describe("collector facts survive EvidenceFactSchema.parse unchanged", () => {
   });
 
   it("git_hunk", async () => {
-    const collector = createGitCollector("/repo", "HEAD", { ...opts, execGit: fakeGit });
+    const collector = createGitCollector("/repo", { ...opts, execGit: fakeGit });
     const facts = await collector.collect();
     expect(facts).toHaveLength(1);
     for (const fact of facts) expectNoStrip(fact);

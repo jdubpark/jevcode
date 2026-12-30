@@ -7,7 +7,11 @@ import {
   createGitCollector,
   createRevertDetector,
   createTestCollector,
-  runGit,
+  defaultGitExec,
+  diffArgs,
+  isUntracked,
+  parsePorcelain,
+  STATUS_ARGS,
   type FactSink,
 } from "@jevcode/evidence-engine";
 
@@ -17,7 +21,6 @@ export interface EvidenceSessionOptions {
   repoId: string;
   sessionId: string;
   repoPath: string;
-  baseCommit?: string;
   sink: FactSink;
   onFact?: (fact: EvidenceFact) => void;
   pollGitMs?: number;
@@ -25,13 +28,15 @@ export interface EvidenceSessionOptions {
 }
 
 export interface EvidenceSession {
+  /** The commit that was checked out when the session started. */
+  readonly baseCommit: string | undefined;
+  // The first start resolves after the changes that exist already are noted.
   start(): Promise<void>;
   stop(): Promise<void>;
   // sourceCallId: command_completed.callId of the agent call (R2).
   observeCommand(command: string, exitCode: number, sourceCallId?: string): void;
   observeTestOutput(command: string, output: string, sourceCallId?: string, exitCode?: number): void;
   observeReset(files: readonly string[]): void;
-  collectGit(): Promise<EvidenceFact[]>;
 }
 
 export function isEBADF(error: unknown): boolean {
@@ -89,7 +94,7 @@ export function createEvidenceSession(
     sessionId: options.sessionId,
     sink: bridgeSink,
   };
-  const gitCollector = createGitCollector(options.repoPath, options.baseCommit, {
+  const gitCollector = createGitCollector(options.repoPath, {
     ...collectorOptions,
     prepareDiff: prepareDiffForStorage,
   });
@@ -105,36 +110,56 @@ export function createEvidenceSession(
   const checkTracker = createFailureTracker(log);
   let pollTimer: ReturnType<typeof setInterval> | null = null;
   let stopped = false;
+  let hasBaseline = false;
+  let polling = false;
+
+  // Collectors push every fact into bridgeSink themselves; re-pushing the
+  // returned facts would deliver each one twice.
+  const collectGit = async (): Promise<void> => {
+    try {
+      if (hasBaseline) {
+        await gitCollector.collect();
+      } else {
+        // The user's own edits. When this pass fails, the next one is the baseline.
+        await gitCollector.baseline();
+        hasBaseline = true;
+      }
+      collectTracker.success();
+    } catch (error) {
+      collectTracker.failure(hasBaseline ? "git collect" : "initial git collect", error);
+    }
+  };
+  const checkReverts = async (): Promise<void> => {
+    try {
+      await revertDetector.check();
+      checkTracker.success();
+    } catch (error) {
+      checkTracker.failure("revert check", error);
+    }
+  };
+  // A pass over many files can outlast the interval. A second one would report them twice.
+  const poll = async (): Promise<void> => {
+    if (polling) return;
+    polling = true;
+    await Promise.all([collectGit(), checkReverts()]);
+    polling = false;
+  };
 
   return {
+    get baseCommit(): string | undefined {
+      return gitCollector.baseCommit;
+    },
     // Also restarts a stopped session (a paused stop, then resume). The git
-    // collector keeps its last emitted hashes, so the first collect reports
-    // only diffs that changed meanwhile.
+    // collector keeps what it reported, so the first pass reports only what
+    // changed meanwhile.
     async start(): Promise<void> {
       if (pollTimer !== null) return;
       stopped = false;
-      // Collectors push every fact into bridgeSink themselves; re-pushing the
-      // returned facts would deliver each one twice.
-      try {
-        await gitCollector.collect();
-        collectTracker.success();
-      } catch (error) {
-        collectTracker.failure("initial git collect", error);
-      }
-      // stop() ran during the initial collect: start nothing.
+      await poll();
+      // stop() ran during the first pass: start nothing.
       if (stopped || pollTimer !== null) return;
       fileWatcher.start();
-      pollTimer = setInterval(() => {
-        if (stopped) return;
-        void gitCollector
-          .collect()
-          .then(() => collectTracker.success())
-          .catch((error: unknown) => collectTracker.failure("git collect", error));
-        void revertDetector
-          .check()
-          .then(() => checkTracker.success())
-          .catch((error: unknown) => checkTracker.failure("revert check", error));
-      }, options.pollGitMs ?? 5000);
+      pollTimer = setInterval(() => void poll(), options.pollGitMs ?? 5000);
     },
     async stop(): Promise<void> {
       stopped = true;
@@ -153,9 +178,6 @@ export function createEvidenceSession(
     observeReset(files: readonly string[]): void {
       revertDetector.observeReset(files);
     },
-    collectGit(): Promise<EvidenceFact[]> {
-      return gitCollector.collect();
-    },
   };
 }
 
@@ -164,11 +186,13 @@ export async function gitDiffFiles(
   files: readonly string[],
   baseCommit?: string,
 ): Promise<string> {
-  const rev = baseCommit && baseCommit.length > 0 ? baseCommit : "HEAD";
+  const git = defaultGitExec();
+  const changes = parsePorcelain(await git([...STATUS_ARGS, "--", ...files], { cwd: repoPath, allowFailure: true }));
   const chunks: string[] = [];
   for (const file of files) {
+    const untracked = isUntracked(changes.get(file));
     try {
-      chunks.push(await runGit(repoPath, ["diff", rev, "--", file], { maxBuffer: 16 * 1024 * 1024 }));
+      chunks.push(await git(diffArgs(file, untracked, baseCommit ?? "HEAD"), { cwd: repoPath, allowFailure: untracked }));
     } catch {
       chunks.push(`# diff unavailable for ${file}`);
     }

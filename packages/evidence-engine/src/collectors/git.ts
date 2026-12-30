@@ -1,11 +1,17 @@
+import { createHash } from "node:crypto";
+import { createReadStream } from "node:fs";
+import { lstat, readlink } from "node:fs/promises";
+import { resolve } from "node:path";
+
 import type { EvidenceFact } from "@jevcode/contracts";
 
-import { diffHash, notCapturedDiff, type PrepareDiff } from "../diff.js";
+import { notCapturedDiff, type PrepareDiff } from "../diff.js";
 import { runGit } from "../git-run.js";
 import {
   isConfigPath,
   isFormattingOnlyDiff,
   isLockfilePath,
+  parseDiffHunks,
   parseNumstat,
 } from "../hunks.js";
 import {
@@ -25,7 +31,7 @@ export type GitExec = (args: string[], opts?: GitExecOptions) => Promise<string>
 
 export function defaultGitExec(): GitExec {
   return (args, opts) =>
-    runGit(opts?.cwd ?? process.cwd(), args, { maxBuffer: 64 * 1024 * 1024 }).catch((error: unknown) => {
+    runGit(opts?.cwd ?? process.cwd(), args, { maxBuffer: 64 * 1024 * 1024, timeout: 60_000 }).catch((error: unknown) => {
       if (!opts?.allowFailure) throw error;
       // `diff --no-index` exits 1 when it has a difference to print.
       return String((error as { stdout?: unknown }).stdout ?? "");
@@ -37,60 +43,34 @@ export interface PorcelainChange {
   worktreeStatus: string;
 }
 
+/** The tree of a repository that has no commit yet. */
+const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+/** Every changed file by name: new folders are opened up, and a rename is a deletion and an addition. */
+export const STATUS_ARGS = ["status", "--porcelain", "-z", "--no-renames", "--untracked-files=all"];
+
+export function splitNul(output: string): string[] {
+  return output.split("\0").filter((entry) => entry.length > 0);
+}
+
+/** Reads the output of STATUS_ARGS. */
 export function parsePorcelain(output: string): Map<string, PorcelainChange> {
   const changes = new Map<string, PorcelainChange>();
-  for (const rawLine of output.split(/\r?\n/)) {
-    const line = rawLine.trimEnd();
-    if (line.length < 4) continue;
-    const indexStatus = line.charAt(0);
-    const worktreeStatus = line.charAt(1);
-    let entry = line.slice(3);
-    if (entry.startsWith('"')) {
-      entry = unquoteGitPath(entry);
-    }
-    const renameIndex = entry.indexOf(" -> ");
-    if (renameIndex !== -1) {
-      entry = entry.slice(renameIndex + 4);
-    }
-    if (!entry || !isSafeRelativePath(entry)) continue;
-    changes.set(entry, { indexStatus, worktreeStatus });
+  for (const line of splitNul(output)) {
+    const file = line.slice(3);
+    if (!isSafeRelativePath(file)) continue;
+    changes.set(file, { indexStatus: line.charAt(0), worktreeStatus: line.charAt(1) });
   }
   return changes;
 }
 
-function unquoteGitPath(quoted: string): string {
-  let out = "";
-  let i = quoted.startsWith('"') ? 1 : 0;
-  while (i < quoted.length) {
-    const ch = quoted.charAt(i);
-    if (ch === '"') break;
-    if (ch !== "\\") {
-      out += ch;
-      i++;
-      continue;
-    }
-    i++;
-    const esc = quoted.charAt(i);
-    if (esc === "t") out += "\t";
-    else if (esc === "n") out += "\n";
-    else if (esc === "r") out += "\r";
-    else if (esc === '"') out += '"';
-    else if (esc === "\\") out += "\\";
-    else {
-      if (/[0-7]/.test(esc)) {
-        let octal = esc;
-        for (let k = 0; k < 2 && /[0-7]/.test(quoted.charAt(i + 1)); k++) {
-          i++;
-          octal += quoted.charAt(i);
-        }
-        out += String.fromCharCode(Number.parseInt(octal, 8));
-      } else {
-        out += esc;
-      }
-    }
-    i++;
-  }
-  return out;
+export function isUntracked(change: PorcelainChange | undefined): boolean {
+  return change?.indexStatus === "?";
+}
+
+/** One file's diff against a commit. Git shows an untracked file only when it is compared with nothing. */
+export function diffArgs(file: string, untracked: boolean, base: string): string[] {
+  return untracked ? ["diff", "--no-index", "--", "/dev/null", file] : ["diff", base, "--", file];
 }
 
 export function isSafeRelativePath(filePath: string): boolean {
@@ -101,99 +81,124 @@ export function isSafeRelativePath(filePath: string): boolean {
 
 export interface GitCollectorOptions extends CollectorOptions {
   execGit?: GitExec;
-  readFile?: (absPath: string) => Promise<string>;
   // Builds git_hunk.diff from the raw diff. Default: notCapturedDiff (no text).
   prepareDiff?: PrepareDiff;
 }
 
 export interface GitCollector {
   readonly repoPath: string;
+  /** The commit that diffs start from: HEAD at the first read. */
   readonly baseCommit: string | undefined;
   readonly sink: FactSink;
   readonly facts: readonly EvidenceFact[];
+  /** Remembers the changes that exist now, so that collect() does not report them. */
+  baseline(): Promise<void>;
   collect(): Promise<EvidenceFact[]>;
 }
 
 export function createGitCollector(
   repoPath: string,
-  baseCommit?: string,
   opts: GitCollectorOptions = {},
 ): GitCollector {
   const cfg = resolveCollectorConfig(repoPath, opts);
   const ctx: CollectorContext = cfg.ctx;
   const execGit = opts.execGit ?? defaultGitExec();
-  const readFile =
-    opts.readFile ??
-    ((absPath: string) =>
-      import("node:fs/promises").then((fs) => fs.readFile(absPath, "utf8")));
-
   const git = (args: string[], allowFailure = false): Promise<string> =>
     execGit(args, { cwd: repoPath, allowFailure });
   const prepareDiff = opts.prepareDiff ?? notCapturedDiff;
-  // diffHash of the last emitted diff per file. A poll emits a file only when
-  // its hash changed, so an unchanged dirty file is not re-emitted every 5 s.
-  const lastEmittedHash = new Map<string, string>();
+  let base: string | undefined;
+  let startedAt = 0;
+  // The content of each file that was already changed at the baseline.
+  const before = new Map<string, string>();
+  // The content last reported per file. A pass runs git only for a file whose content changed.
+  const reported = new Map<string, string>();
+  const hashes = new Map<string, { stamp: string; hash: string }>();
+
+  /** Changes with the file's bytes and mode. Null for a submodule, which has no bytes of its own. */
+  async function contentOf(file: string): Promise<string | null> {
+    const path = resolve(repoPath, file);
+    const info = await lstat(path).catch(() => null);
+    if (info === null) return "deleted";
+    if (info.isSymbolicLink()) return `link ${await readlink(path).catch(() => "")}`;
+    if (!info.isFile()) return null;
+    const stamp = `${info.mtimeMs} ${info.ctimeMs} ${info.size}`;
+    const known = hashes.get(file);
+    if (known?.stamp === stamp) return known.hash;
+    const digest = createHash("sha256").update(info.mode & 0o100 ? "x" : "-");
+    try {
+      for await (const chunk of createReadStream(path)) digest.update(chunk as Buffer);
+    } catch {
+      return "unreadable";
+    }
+    const hash = digest.digest("hex");
+    hashes.set(file, { stamp, hash });
+    return hash;
+  }
 
   async function diffFor(
     file: string,
     status: PorcelainChange,
   ): Promise<{ added: number; removed: number; diffText: string } | null> {
-    const untracked = status.indexStatus === "?" && status.worktreeStatus === "?";
-    if (untracked) {
-      const diffText = await git(
-        ["diff", "--no-index", "--", "/dev/null", file],
-        true,
-      );
-      const numstat = parseNumstat(
-        await git(["diff", "--no-index", "--numstat", "--", "/dev/null", file], true),
-      );
-      const counts = numstat.get(file);
-      const added = counts?.added ?? 0;
-      if (added === 0) {
-        const { resolve } = await import("node:path");
-        const content = await readFile(resolve(repoPath, file));
-        return {
-          added: content.split(/\r?\n/).filter((line) => line.length > 0).length,
-          removed: 0,
-          diffText,
-        };
-      }
-      return { added, removed: counts?.removed ?? 0, diffText };
+    const rev = base ?? "HEAD";
+    const diffText = await git(diffArgs(file, isUntracked(status), rev), true);
+    if (diffText.trim() === "") return null;
+    if (isUntracked(status)) {
+      const added = parseDiffHunks(diffText).reduce((total, hunk) => total + hunk.addedLines.length, 0);
+      return { added, removed: 0, diffText };
     }
-    const rev = baseCommit && baseCommit.length > 0 ? baseCommit : "HEAD";
-    const diffText = await git(["diff", rev, "--", file], true);
-    const numstat = parseNumstat(await git(["diff", "--numstat", rev, "--", file], true));
-    const counts = numstat.get(file);
-    if (!counts && !diffText.trim()) return null;
-    return {
-      added: counts?.added ?? 0,
-      removed: counts?.removed ?? 0,
-      diffText,
-    };
+    // One file, so one line. Its name can be quoted.
+    const [counts] = parseNumstat(await git(["diff", "--numstat", rev, "--", file], true)).values();
+    return { added: counts?.added ?? 0, removed: counts?.removed ?? 0, diffText };
+  }
+
+  async function changedFiles(): Promise<Map<string, PorcelainChange>> {
+    if (startedAt === 0) startedAt = Math.floor(Date.now() / 1000);
+    base ??= (await git(["rev-parse", "--verify", "-q", "HEAD"], true)).trim() || EMPTY_TREE;
+    const changes = parsePorcelain(await git(STATUS_ARGS));
+    // Work committed since the last pass is clean again, so status does not list it. A
+    // commit older than this session came from a pull or a branch switch.
+    const range = base === EMPTY_TREE ? "HEAD" : `${base}..HEAD`;
+    const committed = await git(
+      ["log", "--format=", "--name-only", "-z", "--no-renames", `--since=@${startedAt}`, range],
+      true,
+    );
+    for (const file of splitNul(committed)) {
+      if (!changes.has(file) && isSafeRelativePath(file)) changes.set(file, { indexStatus: " ", worktreeStatus: "M" });
+    }
+    // An untracked repository inside this one is listed as a folder.
+    for (const file of [...changes.keys()]) if (file.endsWith("/")) changes.delete(file);
+    return changes;
   }
 
   return {
     repoPath,
-    baseCommit,
+    get baseCommit(): string | undefined {
+      return base;
+    },
     sink: cfg.sink,
     get facts(): readonly EvidenceFact[] {
       return sinkFacts(cfg.sink);
     },
+    async baseline(): Promise<void> {
+      for (const [file, status] of await changedFiles()) {
+        const content = (await contentOf(file)) ?? (await diffFor(file, status))?.diffText;
+        if (content !== undefined) before.set(file, content);
+      }
+    },
     async collect(): Promise<EvidenceFact[]> {
-      const statusOutput = await git(["status", "--porcelain"]);
-      const changes = parsePorcelain(statusOutput);
-      // Forget files that left `git status`, so a file that returns emits again.
-      for (const file of [...lastEmittedHash.keys()]) {
-        if (!changes.has(file)) lastEmittedHash.delete(file);
+      const changes = await changedFiles();
+      // Forget files that are no longer changed, so a file that returns emits again.
+      for (const file of [...reported.keys()]) {
+        if (!changes.has(file)) reported.delete(file);
       }
       const emitted: EvidenceFact[] = [];
       for (const [file, status] of changes) {
-        if (file.endsWith("/")) continue;
+        const last = reported.get(file) ?? before.get(file);
+        const content = await contentOf(file);
+        if (content !== null && content === last) continue;
         const diff = await diffFor(file, status);
-        if (!diff) continue;
-        const hash = diffHash(diff.diffText);
-        if (lastEmittedHash.get(file) === hash) continue;
-        lastEmittedHash.set(file, hash);
+        if (!diff || (content === null && diff.diffText === last)) continue;
+        reported.set(file, content ?? diff.diffText);
         const fact: EvidenceFact = {
           type: "git_hunk",
           repoId: ctx.repoId,

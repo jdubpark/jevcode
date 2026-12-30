@@ -7,18 +7,22 @@ import {
   type CollectorOptions,
   type FactSink,
 } from "../sink.js";
-import { defaultGitExec, type GitExec } from "./git.js";
+import { defaultGitExec, splitNul, type GitExec } from "./git.js";
 
-export function detectRevertInReflog(reflogText: string): string | null {
-  for (const line of reflogText.split(/\r?\n/)) {
-    if (!line.trim()) continue;
-    if (/reset: moving to\s/.test(line)) return line;
-    if (/checkout: moving from\s+.+?\s+to\s+[0-9a-f]{7,40}\s*$/.test(line)) {
-      return line;
-    }
-    if (/\brebase\b.*\b(finish|abort)\b/.test(line)) return line;
-  }
-  return null;
+/**
+ * True for a reflog message that can undo commits: a reset, or a checkout of a
+ * commit. A rebase is not one, because it keeps the commits, and aborting it
+ * brings them back.
+ */
+export function isRevertEntry(message: string): boolean {
+  return /^reset: moving to\s/.test(message) || /^checkout: moving from\s+.+?\s+to\s+[0-9a-f]{7,40}\s*$/.test(message);
+}
+
+interface ReflogEntry {
+  /** The commit that HEAD moved to. */
+  commit: string;
+  message: string;
+  id: string;
 }
 
 export interface RevertDetectorOptions extends CollectorOptions {
@@ -29,7 +33,8 @@ export interface RevertDetectorOptions extends CollectorOptions {
 export interface RevertDetector {
   readonly sink: FactSink;
   readonly facts: readonly EvidenceFact[];
-  check(): Promise<EvidenceFact | null>;
+  /** Reports the work undone since the last check. The first check only notes where the reflog stands. */
+  check(): Promise<EvidenceFact[]>;
   observeReset(files: readonly string[]): EvidenceFact | null;
 }
 
@@ -56,26 +61,53 @@ export function createRevertDetector(
     return fact;
   };
 
+  let newestSeen: string | undefined;
+
+  const list = async (args: string[]): Promise<string[]> =>
+    splitNul(await execGit(args, { cwd: repoPath, allowFailure: true }));
+
+  /** Newest first, with one entry more than is examined, because a move starts at the entry before it. */
+  const readReflog = async (): Promise<ReflogEntry[]> => {
+    const output = await execGit(["reflog", `-${reflogLines + 1}`, "--date=unix", "--format=%H%x09%gd%x09%gs"], { cwd: repoPath }).catch(
+      (error: unknown) => {
+        if (String(error).includes("does not have any commits yet")) return "";
+        throw error;
+      },
+    );
+    return output.split("\n").filter((line) => line !== "").map((id) => {
+      const [commit = "", , ...message] = id.split("\t");
+      return { commit, message: message.join("\t"), id };
+    });
+  };
+
   return {
     sink: cfg.sink,
     get facts(): readonly EvidenceFact[] {
       return sinkFacts(cfg.sink);
     },
-    async check(): Promise<EvidenceFact | null> {
-      const reflog = await execGit(["reflog", `-${reflogLines}`], {
-        cwd: repoPath,
-        allowFailure: true,
-      });
-      if (!detectRevertInReflog(reflog)) return null;
-      const filesOutput = await execGit(
-        ["diff", "--name-only", "HEAD@{1}", "HEAD"],
-        { cwd: repoPath, allowFailure: true },
-      );
-      const files = filesOutput
-        .split(/\r?\n/)
-        .map((line) => line.trim())
-        .filter((line) => line.length > 0);
-      return emit(files);
+    async check(): Promise<EvidenceFact[]> {
+      const entries = await readReflog();
+      const previous = newestSeen;
+      newestSeen = entries[0]?.id ?? "";
+      if (previous === undefined) return [];
+      const known = entries.findIndex((entry) => entry.id === previous);
+      const facts: EvidenceFact[] = [];
+      for (let i = (known === -1 ? entries.length : known) - 1; i >= 0; i--) {
+        const entry = entries[i];
+        const from = entries[i + 1];
+        if (entry === undefined || from === undefined || !isRevertEntry(entry.message)) continue;
+        // The files of the commits that this move left behind. None when it moved nowhere or forward.
+        const undone = await list(["log", "--format=", "--name-only", "-z", "--no-renames", `${entry.commit}..${from.commit}`]);
+        if (undone.length === 0) continue;
+        // A soft or mixed reset leaves the work in the folder.
+        const kept = new Set([
+          ...(await list(["diff", "--name-only", "-z", "--no-renames", entry.commit])),
+          ...(await list(["ls-files", "--others", "--exclude-standard", "-z"])),
+        ]);
+        const fact = emit(undone.filter((file) => !kept.has(file)));
+        if (fact !== null) facts.push(fact);
+      }
+      return facts;
     },
     observeReset(files: readonly string[]): EvidenceFact | null {
       return emit(files);

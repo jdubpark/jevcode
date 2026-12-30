@@ -115,6 +115,8 @@ function createSlicer(main: MainSlicer, isStopped: () => boolean, beforeYield: (
 }
 
 const RESUME_BUDGET = 3;
+/** The longest time that reading the repository can hold back the start of an agent. */
+const BASELINE_WAIT_MS = 10_000;
 
 interface ActiveSession {
   sessionId: string;
@@ -305,12 +307,12 @@ export class PipelineRuntime {
       });
     }
 
+    let baseline: Promise<void> = Promise.resolve();
     if (this.opts.evidence !== false && adapterKind !== "none") {
       const evidence = createEvidenceSession({
         repoId: input.repoId,
         sessionId,
         repoPath: input.repoPath,
-        baseCommit: input.baseCommit,
         sink: new InMemorySink(false),
         onFact: (fact) => {
           this.ingestRecord(sessionId, fact);
@@ -318,7 +320,7 @@ export class PipelineRuntime {
         log: (message) => this.log(message),
       });
       session.evidence = evidence;
-      void evidence.start().catch((error: unknown) => {
+      baseline = evidence.start().catch((error: unknown) => {
         this.log(`evidence start failed: ${String(error)}`);
       });
     }
@@ -332,6 +334,10 @@ export class PipelineRuntime {
 
     this.ensureSessionRow(sessionId, input);
     this.opts.db.setSessionState(sessionId, "starting");
+    // The agent starts once the user's own edits are noted, or its first edits would
+    // be taken for theirs. A slow repository holds it back for a few seconds at most.
+    await Promise.race([baseline, new Promise((resolve) => setTimeout(resolve, BASELINE_WAIT_MS).unref())]);
+    if (session.stopping) return;
     await adapter?.startSession({
       repoPath: input.repoPath,
       cwd: input.repoPath,
@@ -786,7 +792,7 @@ export class PipelineRuntime {
 
   async showExactDiff(sessionId: string, files: readonly string[]): Promise<void> {
     const session = this.requireSession(sessionId);
-    const diff = await gitDiffFiles(session.repoPath, files);
+    const diff = await gitDiffFiles(session.repoPath, files, session.evidence?.baseCommit);
     const surfaceId = surfaceIdForDiff(files);
     const spec = compileDiffSurface(files[0] ?? "diff", diff);
     this.emitSurface(session, {
