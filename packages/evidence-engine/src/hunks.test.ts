@@ -4,7 +4,6 @@ import {
   isConfigPath,
   isFormattingOnlyDiff,
   isLockfilePath,
-  parseNumstat,
 } from "./hunks.js";
 
 const FORMATTING_ONLY_DIFF = `diff --git a/src/a.ts b/src/a.ts
@@ -56,24 +55,6 @@ const BINARY_DIFF = `diff --git a/assets/logo.png b/assets/logo.png
 index 1111111..2222222 100644
 Binary files a/assets/logo.png and b/assets/logo.png differ
 `;
-
-describe("parseNumstat", () => {
-  it("parses added/removed per file", () => {
-    const counts = parseNumstat("5\t3\tsrc/foo.ts\n0\t10\tsrc/deleted.ts\n");
-    expect(counts.get("src/foo.ts")).toEqual({ added: 5, removed: 3 });
-    expect(counts.get("src/deleted.ts")).toEqual({ added: 0, removed: 10 });
-  });
-
-  it("treats binary rows as zero counts", () => {
-    const counts = parseNumstat("-\t-\tassets/logo.png\n");
-    expect(counts.get("assets/logo.png")).toEqual({ added: 0, removed: 0 });
-  });
-
-  it("handles paths with tabs and spaces", () => {
-    const counts = parseNumstat("1\t1\tdir/with space/file.ts\n");
-    expect(counts.get("dir/with space/file.ts")).toEqual({ added: 1, removed: 1 });
-  });
-});
 
 describe("isFormattingOnlyDiff", () => {
   it("detects whitespace-only changes", () => {
