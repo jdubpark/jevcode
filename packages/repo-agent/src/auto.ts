@@ -45,8 +45,8 @@ export interface AutoOutcome { action: "skip" | "run" | "coalesced" | "disabled"
 const AutoStateSchema = z.object({
   quickKey: z.string().nullable(), activity: z.record(z.number()), briefActivity: z.record(z.number()).default({}),
   marks: z.record(z.string()).default({}), briefMarks: z.record(z.string()).default({}),
-  // quickKey of the checkout that the last automatic brief describes.
-  briefKey: z.string().nullable().default(null),
+  // generatedAt of the brief that was stored at the last check. Another one may replace it without a check.
+  brief: z.string().nullable().default(null),
 });
 type AutoState = z.infer<typeof AutoStateSchema>;
 const SUPERSEDED = "Briefing cancelled, because another run took over this checkout; no successful checkpoint was saved.";
@@ -54,7 +54,7 @@ const autoBase = (directory: string, repo: string): string => path.join(director
 
 async function readAutoState(directory: string, repo: string): Promise<AutoState> {
   try { return AutoStateSchema.parse(JSON.parse(await readFile(`${autoBase(directory, repo)}.auto.json`, "utf8"))); }
-  catch { return { quickKey: null, activity: {}, briefActivity: {}, marks: {}, briefMarks: {}, briefKey: null }; }
+  catch { return { quickKey: null, activity: {}, briefActivity: {}, marks: {}, briefMarks: {}, brief: null }; }
 }
 async function saveAutoState(directory: string, repo: string, state: AutoState): Promise<void> {
   const target = `${autoBase(directory, repo)}.auto.json`;
@@ -230,9 +230,8 @@ function age(since: string, now: Date): string {
 export async function describeStoredBrief(directory: string, repo: string, now = new Date()): Promise<string> {
   const checkpoint = await readCheckpoint(directory, repo).catch(() => null);
   if (!checkpoint) return "The age of this brief is unknown, because its checkpoint is missing or unreadable.";
-  const { briefKey } = await readAutoState(directory, repo);
   const changed = await (async () => {
-    if (briefKey !== null && briefKey === await quickKey(repo)) return 0;
+    if (checkpoint.checkoutKey !== undefined && checkpoint.checkoutKey === await quickKey(repo)) return 0;
     const current = await sourceHashes(repo);
     return new Set([...Object.keys(checkpoint.fileHashes), ...Object.keys(current)].filter((file) => checkpoint.fileHashes[file] !== current[file])).size;
   })().catch(() => null);
@@ -264,11 +263,15 @@ async function evaluate(options: AutoOptions, repo: string, directory: string, n
   // so activity from skipped turns accumulates the way file changes do.
   const newActivityBytes = grown(state.activity, state.marks);
   const own = await readCheckpoint(directory, repo);
-  const remember = async (briefed = false) => {
+  // generatedAt of the brief that this pass checks or publishes.
+  let brief = own?.generatedAt ?? null;
+  /** briefedKey: quickKey of the checkout when this pass published a brief. */
+  const remember = async (briefedKey?: string) => {
     if (options.dryRun) return;
+    const briefed = briefedKey !== undefined;
     const mark = lastMark ? { [streamKey]: lastMark } : {};
     await saveAutoState(directory, repo, {
-      quickKey: key, briefKey: briefed ? key : state.briefKey, activity: { ...state.activity, ...sizes }, briefActivity: briefed ? { ...state.briefActivity, ...sizes } : state.briefActivity,
+      quickKey: briefedKey ?? key, brief, activity: { ...state.activity, ...sizes }, briefActivity: briefed ? { ...state.briefActivity, ...sizes } : state.briefActivity,
       marks: { ...state.marks, ...mark }, briefMarks: briefed ? { ...state.briefMarks, ...mark } : state.briefMarks,
     });
   };
@@ -284,7 +287,7 @@ async function evaluate(options: AutoOptions, repo: string, directory: string, n
   const requestedBase = options.base ? await git(repo, ["rev-parse", "--verify", "--end-of-options", `${options.base}^{commit}`]).then((value) => value.trim(), () => undefined) : undefined;
   const rebuild = own !== null && requestedBase !== undefined && own.base !== undefined && own.base !== requestedBase;
   // Unseen, so small turns add up across checks instead of each resetting the baseline.
-  if (own && !rebuild && state.quickKey === key && newActivityBytes < MIN_ACTIVITY_BYTES) return skip("no source or activity change since the last check", "deterministic", {}, false);
+  if (own && !rebuild && state.quickKey === key && state.brief === own.generatedAt && newActivityBytes < MIN_ACTIVITY_BYTES) return skip("no source or activity change since the last check", "deterministic", {}, false);
   // Back off after a failed run so an unavailable provider is not retried at every agent stop.
   // Provider failures back off. A checkout that moved mid-run is retried on the immediate re-check and
   // once more, then backs off too, so an agent that keeps editing does not pay for a doomed run per stop.
@@ -300,6 +303,7 @@ async function evaluate(options: AutoOptions, repo: string, directory: string, n
   const context = await collectRepository({ repo, base, logs: options.logs, activityText: options.activityText, activityTail: true });
   // A new worktree starts from its repository's newest brief.
   const checkpoint = own ?? await inheritCheckpoint(directory, context, { sameBase: options.base !== undefined, save: !options.dryRun });
+  brief = checkpoint?.generatedAt ?? null;
   const activitySinceBrief = grown(state.briefActivity, state.briefMarks);
   const signals = gateSignals(context, checkpoint, activitySinceBrief, now());
   const counts = { changedFiles: signals.changedSinceBrief.length + signals.removedSinceBrief.length, newActivityBytes: activitySinceBrief, minutesSinceBrief: signals.minutesSinceBrief };
@@ -368,14 +372,17 @@ async function evaluate(options: AutoOptions, repo: string, directory: string, n
       judge: options.judge, verifyThreshold: tuning.verifyThreshold, carry: update ? { previous: checkpoint.brief, stale } : undefined, spent, log: options.log,
     });
     // The claim check ran after the last freshness check, so all three are checked right before publishing.
+    // The key is read first: an unchanged context then describes the checkout that the key names.
+    const published = await quickKey(repo);
     await assertContextUnchanged(context);
     if (signal.aborted) throw new Error(CANCELLED);
     if (!(await owned())) throw new Error(SUPERSEDED);
-    await saveCheckpoint(directory, context, result.brief, renderBrief(result.brief, context));
+    await saveCheckpoint(directory, context, result.brief, renderBrief(result.brief, context), published);
     await saveSnapshot(directory, context);
     const total = judgment.usage && result.jevUsage ? { input: judgment.usage.input + result.jevUsage.input, output: judgment.usage.output + result.jevUsage.output } : judgment.usage ?? result.jevUsage;
+    brief = context.generatedAt;
     await record(run({ ok: true, writer: result.writer, model: result.model, attempts: result.attempts, writerUsage: foldWriterUsage(result.writerUsage), jevUsage: total, churn: churn(checkpoint?.brief ?? null, result.brief, update ? stale : undefined), weakClaims: result.weakClaims, removedClaims: result.removedClaims, unsupportedAtDefault: result.unsupportedAtDefault, removed: result.removed }));
-    await remember(true);
+    await remember(published);
     const modelParts = result.model?.split("/") ?? [];
     const usage = result.writerUsageComplete && result.writerUsage && modelParts.length === 2 && modelParts.every(Boolean)
       ? { providerId: modelParts[0]!, modelId: modelParts[1]!, tokens: {

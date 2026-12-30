@@ -15,7 +15,7 @@ import { heuristicGate, jevGate, type GateSignals, type JevQuestion, type JevTra
 import { calibrate, churn, DEFAULT_TUNING, readLedger, readTuning, type LedgerEntry } from "./learning.js";
 import { buildPrompt } from "./prompt.js";
 import { BriefSchema, renderBrief, validateBrief, type Brief } from "./report.js";
-import { readCheckpoint } from "./state.js";
+import { readCheckpoint, saveCheckpoint } from "./state.js";
 
 const exec = promisify(execFile);
 const temporary: string[] = [];
@@ -662,6 +662,21 @@ describe("automatic refresh", () => {
     expect(await healthWarning(state)).toContain("3 runs in a row");
   });
 
+  it("does not take a manual brief about other source for the automatic brief it replaced", async () => {
+    const root = await fixture();
+    const state = await scratch("jevcode-auto-state-");
+    await writeFile(path.join(root, "src/auth/policy.ts"), "export const allowed = () => true;\n");
+    await auto(root, state, { now: later(0) });
+    const readme = await readFile(path.join(root, "README.md"), "utf8");
+    await writeFile(path.join(root, "README.md"), "# Example\n\nTried another design.\n");
+    await saveCheckpoint(state, await collectRepository({ repo: root }), brief());
+    // README.md is clean again, so the cheap key equals the one of the automatic brief.
+    await writeFile(path.join(root, "README.md"), readme);
+    expect(await describeStoredBrief(state, root)).toContain("; 1 source file changed since.");
+    expect(await auto(root, state, { judge: judge({ worthwhile: 0.9 }), now: later(30) })).toMatchObject({ action: "run" });
+    expect(await describeStoredBrief(state, root)).toContain("; up to date.");
+  }, 30_000);
+
   it("says how old a stored brief is and how many source files changed since", async () => {
     const root = await fixture();
     const state = await scratch("jevcode-auto-state-");
@@ -678,7 +693,7 @@ describe("automatic refresh", () => {
     expect(await after(180)).toBe("Written 3 h ago; 2 source files changed since. The last refresh failed; jevcode status shows why.");
   }, 30_000);
 
-  it("reads a store written before briefs recorded a base, a brief key or an origin", async () => {
+  it("reads a store written before briefs recorded a base, a checkout key or an origin", async () => {
     const root = await fixture();
     const state = await scratch("jevcode-auto-state-");
     await auto(root, state, {});
@@ -690,10 +705,12 @@ describe("automatic refresh", () => {
       for (const key of keys) delete stored[key];
       await writeFile(file, JSON.stringify(stored));
     };
-    await drop(".json", ["base", "coverage", "inheritedFrom"]);
-    await drop(".auto.json", ["briefKey"]);
+    await drop(".json", ["base", "coverage", "inheritedFrom", "checkoutKey"]);
+    await drop(".auto.json", ["brief"]);
     for (const file of await readdir(state)) if (/family|health/.test(file)) await rm(path.join(state, file));
-    expect(await auto(root, state, { now: later(1) })).toMatchObject({ action: "skip", reason: "no source or activity change since the last check" });
+    // It does not say which brief its last check was about, so the source is compared once.
+    expect(await auto(root, state, { now: later(1) })).toMatchObject({ action: "skip", reason: "source matches the last brief" });
+    expect(await auto(root, state, { now: later(2) })).toMatchObject({ action: "skip", reason: "no source or activity change since the last check" });
     expect(await describeStoredBrief(state, root)).toContain("; up to date.");
     expect(await healthWarning(state)).toBeNull();
     await writeFile(path.join(root, "README.md"), "# Example\n\nRewritten.\n");

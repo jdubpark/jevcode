@@ -15,6 +15,9 @@ const CheckpointSchema = z.object({
   coverage: z.array(z.string()).optional(),
   // The checkout this brief was written for, when it came from another worktree of the same repository.
   inheritedFrom: z.string().optional(),
+  // quickKey of the checkout this brief describes, when it was read right before the brief was saved. It is
+  // stored in the checkpoint so that another brief replaces it too.
+  checkoutKey: z.string().optional(),
 });
 export type Checkpoint = z.infer<typeof CheckpointSchema>;
 const statePath = (directory: string, repo: string): string => path.join(directory, `${hash(repo)}.json`);
@@ -115,7 +118,7 @@ export async function inheritCheckpoint(directory: string, context: RepoContext,
   const shared = files.filter(([file, info]) => original.fileHashes[file] === info.hash).length;
   if (shared < MIN_SHARED * Math.max(files.length, Object.keys(original.fileHashes).length)) return null;
   const checkpoint: Checkpoint = {
-    ...original, repo: context.repo, inheritedFrom: original.repo,
+    ...original, repo: context.repo, inheritedFrom: original.repo, checkoutKey: undefined,
     coverage: [`This brief was written for another worktree of this repository, ${original.repo}.`, ...(original.coverage ?? [])],
   };
   if (save) {
@@ -128,7 +131,7 @@ export async function inheritCheckpoint(directory: string, context: RepoContext,
 }
 
 /** Atomic, per-worktree state; concurrent or older runs cannot overwrite a newer checkpoint. */
-export async function saveCheckpoint(directory: string, context: RepoContext, brief: Brief, rendered?: string): Promise<void> {
+export async function saveCheckpoint(directory: string, context: RepoContext, brief: Brief, rendered?: string, checkoutKey?: string): Promise<void> {
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const target = statePath(directory, context.repo);
   await withLock(target + ".lock", async () => {
@@ -136,7 +139,7 @@ export async function saveCheckpoint(directory: string, context: RepoContext, br
     if (previous && previous.generatedAt > context.generatedAt) return;
     const checkpoint: Checkpoint = {
       version: 1, repo: context.repo, generatedAt: context.generatedAt, fingerprint: contextFingerprint(context), head: context.head, base: context.base, coverage: context.limitations,
-      fileHashes: Object.fromEntries(Object.entries(context.files).map(([file, info]) => [file, info.hash])), brief, evidence: referencedEvidence(brief, context),
+      fileHashes: Object.fromEntries(Object.entries(context.files).map(([file, info]) => [file, info.hash])), brief, evidence: referencedEvidence(brief, context), checkoutKey,
     };
     await replaceFile(target, JSON.stringify(checkpoint));
     if (rendered !== undefined) await replaceFile(renderedPath(directory, context.repo), rendered);
