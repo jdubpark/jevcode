@@ -181,6 +181,12 @@ export function createEvidenceSession(
   };
 }
 
+/** One line in place of a file's diff, laid out as a diff so that the viewer shows it under the file's name. */
+function diffNote(file: string, text: string): string {
+  return `diff --git a/${file} b/${file}\n--- a/${file}\n+++ b/${file}\n@@ -0,0 +0,0 @@\n ${text}\n`;
+}
+
+/** The files' diffs as text that can be stored: each file passes the collector's redaction and size rules. */
 export async function gitDiffFiles(
   repoPath: string,
   files: readonly string[],
@@ -191,10 +197,27 @@ export async function gitDiffFiles(
   const chunks: string[] = [];
   for (const file of files) {
     const untracked = isUntracked(changes.get(file));
+    let raw: string;
     try {
-      chunks.push(await git(diffArgs(file, untracked, baseCommit ?? "HEAD"), { cwd: repoPath, allowFailure: untracked }));
+      raw = await git(diffArgs(file, untracked, baseCommit ?? "HEAD"), { cwd: repoPath, allowFailure: untracked });
     } catch {
-      chunks.push(`# diff unavailable for ${file}`);
+      chunks.push(diffNote(file, "Diff unavailable: Git could not read this file."));
+      continue;
+    }
+    // A folder or a pattern would bring in files whose own names were not checked.
+    if ((raw.match(/^diff --git /gm)?.length ?? 0) > 1) {
+      chunks.push(diffNote(file, "Not shown: this path covers more than one file."));
+      continue;
+    }
+    const diff = prepareDiffForStorage(file, raw);
+    if (diff.text === undefined) {
+      chunks.push(diffNote(file, "Not shown: this file can hold secrets."));
+      continue;
+    }
+    chunks.push(diff.text);
+    if (diff.truncated) {
+      const kb = (bytes: number) => `${Math.ceil(bytes / 1024)} KB`;
+      chunks.push(diffNote(file, `Only the first ${kb(Buffer.byteLength(diff.text))} of ${kb(diff.bytes)} are shown.`));
     }
   }
   return chunks.join("");

@@ -84,6 +84,32 @@ describe("gitDiffFiles", () => {
   });
 });
 
+describe("PipelineRuntime showExactDiff", () => {
+  it("stores no secret, no secret file and no more text than the collector keeps", async () => {
+    const { root, write } = repository({ "a.ts": "1\n" });
+    write("config.yml", "db_password: Zx9mQ7planted\n");
+    write(".env.local", "PLAIN_NAME=plantedEnvValue\n");
+    write("big.txt", "a line of text\n".repeat(20_000));
+    const db = openDb({ dbPath: path.join(root, ".git", "test.db") });
+    db.upsertRepository({ id: "repo-1", path: root, gitRoot: root, branch: "main", baseCommit: "older" });
+    db.createSession({ id: "sess-1", repoId: "repo-1", prompt: "demo" });
+    const runtime = new PipelineRuntime({ db, emit: () => {}, evidence: false, jevClient: new DegradeClient(), log: () => {} });
+    await runtime.startSession({ sessionId: "sess-1", repoId: "repo-1", repoPath: root, prompt: "demo", agentMode: "replay" });
+    try {
+      await runtime.showExactDiff("sess-1", ["config.yml", ".env.local", "big.txt"]);
+      const [stored] = db.listEvents("sess-1").filter((row) => row.type === "ui_snapshot").map((row) => row.payloadJson);
+      expect(stored).toContain("db_password");
+      expect(stored).not.toContain("Zx9mQ7planted");
+      expect(stored).toContain(".env.local");
+      expect(stored).not.toContain("plantedEnvValue");
+      expect(stored?.length).toBeLessThan(50_000);
+    } finally {
+      await runtime.stopSession("sess-1");
+      db.close();
+    }
+  });
+});
+
 describe("PipelineRuntime evidence baseline", () => {
   it("never names a file that only the user changed, and catches the agent's first edit", async () => {
     const { root, write } = repository({ "src/a-user.ts": "1\n", "src/b-agent.ts": "1\n" });
