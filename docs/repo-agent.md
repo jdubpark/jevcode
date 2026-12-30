@@ -425,7 +425,8 @@ review assignment; the CLI is not a general-purpose hostile-code sandbox.
 The final report is schema-checked. Source references must resolve to collected
 files and actual lines, retained activity records, or supplied patch excerpts.
 The collected source hashes and HEAD are rechecked before output, including
-uncited files and deletions within the scan scope. This validates provenance and
+uncited files and deletions within the scan scope, and so are the kind and the
+executable bit that Git sees for each changed file. This validates provenance and
 snapshot freshness; it does not prove that every natural language assertion
 follows from its citation or cover files excluded by collection limits.
 Failed, timed-out or invalid reports do not

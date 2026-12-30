@@ -99,13 +99,13 @@ async function acquire(directory: string, repo: string): Promise<CheckoutLock | 
   };
 }
 
-/** HEAD, status and the size/mtime of dirty paths: detects "nothing changed" without scanning the repository. */
+/** HEAD, status and the size, mtime and executable bit of dirty paths: detects "nothing changed" without scanning the repository. */
 async function quickKey(repo: string): Promise<string> {
   const head = await git(repo, ["rev-parse", "--verify", "HEAD"]).catch(() => "");
   const status = await git(repo, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
   const stats = await Promise.all(status.split("\0").filter((entry) => entry.length > 3).map(async (entry) => {
     const info = await lstat(path.join(repo, entry.slice(3))).catch(() => null);
-    return info ? `${entry}:${info.size}:${info.mtimeMs}` : entry;
+    return info ? `${entry}:${info.size}:${info.mtimeMs}${info.isFile() && info.mode & 0o100 ? ":x" : ""}` : entry;
   }));
   return hash(head + "\0" + stats.join("\0"));
 }

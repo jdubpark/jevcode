@@ -32,6 +32,8 @@ export interface RepoContext {
   patches: { source: string; path: string; text: string; truncated: boolean }[];
   /** What each patched path held right before its patch was read. The scan leaves out large files and deleted ones. */
   quoted: Record<string, string | null>;
+  /** Git's mode of each changed source path that is not an ordinary file as in the base (see `differences`). */
+  modes: Record<string, string>;
   documents: { path: string; text: string }[];
   activity: ActivityLog[];
   focus: string[];
@@ -90,12 +92,9 @@ export async function collectRepository(options: CollectOptions): Promise<RepoCo
     }
   }
   const graph = aggregateComponentEdges(links, owner);
-  const tracked = base === null ? await git(repo, ["ls-files", "-z"]) : await git(repo, ["diff", "--name-only", "-z", base, "--"]);
-  const untracked = await git(repo, ["ls-files", "--others", "--exclude-standard", "-z"]);
-  const allChanged = [...new Set((tracked + untracked).split("\0").filter(Boolean))].sort();
+  const { paths: allChanged, added, modes } = await differences(repo, base);
   const changed = allChanged.filter(eligible);
   const selected = [...changed].sort((a, b) => Number(focus.some((p) => b === p || b.startsWith(p + "/"))) - Number(focus.some((p) => a === p || a.startsWith(p + "/"))));
-  const untrackedSet = new Set(untracked.split("\0").filter(Boolean));
   const patches: RepoContext["patches"] = [];
   const quoted: RepoContext["quoted"] = {};
   let remaining = 48_000;
@@ -103,7 +102,7 @@ export async function collectRepository(options: CollectOptions): Promise<RepoCo
     if (remaining <= 0) break;
     quoted[file] = await contentHash(repo, file);
     let raw: string;
-    if (base === null || untrackedSet.has(file)) {
+    if (base === null || added.has(file)) {
       const text = await readSource(repo, file);
       if (text === null) continue;
       raw = `New file: ${file}\n${text}`;
@@ -138,7 +137,7 @@ export async function collectRepository(options: CollectOptions): Promise<RepoCo
   if (latestHead !== head) throw new Error("HEAD changed during collection. Retry against a stable checkout.");
   return {
     version: 1, repo, generatedAt: new Date().toISOString(), head, base, files, components,
-    edges: graph.edges, changed, patches, quoted, documents: documents.sort((a, b) => a.path.length - b.path.length).slice(0, 6), activity, focus, limitations,
+    edges: graph.edges, changed, patches, quoted, modes, documents: documents.sort((a, b) => a.path.length - b.path.length).slice(0, 6), activity, focus, limitations,
   };
 }
 
@@ -148,7 +147,8 @@ export const hashesOf = (context: RepoContext): Record<string, string> => Object
 export function contextFingerprint(context: RepoContext): string {
   const sorted = (files: Record<string, unknown>) => Object.entries(files).sort(([a], [b]) => a.localeCompare(b));
   const unscanned = sorted(context.quoted).filter(([file]) => context.files[file] === undefined);
-  return hash(JSON.stringify([context.head, sorted(context.files), ...(unscanned.length ? [unscanned] : [])]));
+  const modes = sorted(context.modes);
+  return hash(JSON.stringify([context.head, sorted(context.files), ...(unscanned.length ? [unscanned] : []), ...(modes.length ? [{ modes }] : [])]));
 }
 
 /** Identifies what a path holds now, whatever its size or kind: a file, a link, or a submodule at a commit. Null when it is absent. */
@@ -161,6 +161,41 @@ async function contentHash(repo: string, file: string): Promise<string | null> {
   if (!info.isFile()) return "special";
   const digest = createHash("sha1");
   return pipeline(createReadStream(absolute), digest).then(() => digest.digest("hex"), () => "unreadable");
+}
+
+/**
+ * The paths that are not what the base has, those that the base cannot be compared with (untracked, or no base), and
+ * the mode that Git gives each source path that has another mode in the base, or is new and not an ordinary file:
+ * 100755 executable, 120000 link, 160000 submodule. Content hashes say nothing about it. Git ignores the executable
+ * bit where `core.fileMode` is off.
+ */
+async function differences(repo: string, base: string | null): Promise<{ paths: string[]; added: Set<string>; modes: RepoContext["modes"] }> {
+  const modes: RepoContext["modes"] = {};
+  const note = (file: string, before: string, after: string) => {
+    if (eligible(file) && after !== "000000" && after !== (before === "000000" ? "100644" : before)) modes[file] = after;
+  };
+  const tracked: string[] = [];
+  // ":<old mode> <new mode> <old id> <new id> <status>", then the path.
+  const raw = base === null ? [] : (await git(repo, ["diff", "--raw", "--no-renames", "-z", base, "--"])).split("\0");
+  for (let index = 0; index + 1 < raw.length; index += 2) {
+    const [before = "", after = ""] = raw[index]!.slice(1).split(" ");
+    tracked.push(raw[index + 1]!);
+    note(raw[index + 1]!, before, after);
+  }
+  const listed = await git(repo, ["ls-files", "--others", "--exclude-standard", "-z", ...(base === null ? ["--cached"] : [])]);
+  const added = new Set(listed.split("\0").filter(Boolean));
+  const bits = (await git(repo, ["config", "--type=bool", "--default=true", "core.fileMode"])).trim() === "true";
+  await Promise.all([...added].map(async (file) => {
+    const info = await lstat(path.join(repo, file)).catch(() => null);
+    if (info !== null) note(file, "000000", info.isSymbolicLink() ? "120000" : bits && info.isFile() && info.mode & 0o100 ? "100755" : "100644");
+  }));
+  return { paths: [...new Set([...tracked, ...added])].sort(), added, modes };
+}
+
+/** The paths whose mode is not what it was when a brief was written. */
+export async function modeChanges(repo: string, base: string | null, before: RepoContext["modes"]): Promise<string[]> {
+  const { modes } = await differences(repo, base);
+  return Object.keys({ ...before, ...modes }).filter((file) => before[file] !== modes[file]);
 }
 
 /** The paths that no longer hold what a brief quoted. */
@@ -184,7 +219,7 @@ export async function assertContextUnchanged(context: RepoContext): Promise<void
   if (head !== context.head) throw new Error("HEAD changed during review. Run the brief again; no checkpoint was saved.");
   const files = Object.entries(await sourceHashes(context.repo));
   if (files.length !== Object.keys(context.files).length || files.some(([file, current]) => context.files[file]?.hash !== current)
-    || (await quotedChanges(context.repo, context.quoted)).length > 0) {
+    || (await quotedChanges(context.repo, context.quoted)).length > 0 || (await modeChanges(context.repo, context.base, context.modes)).length > 0) {
     throw new Error("Source changed during review. Run the brief again; no checkpoint was saved.");
   }
 }

@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, mkdir, readdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, readdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -720,7 +720,7 @@ describe("automatic refresh", () => {
       for (const key of keys) delete stored[key];
       await writeFile(file, JSON.stringify(stored));
     };
-    await drop(".json", ["base", "coverage", "inheritedFrom", "checkoutKey"]);
+    await drop(".json", ["base", "coverage", "inheritedFrom", "checkoutKey", "modes"]);
     await drop(".auto.json", ["brief"]);
     for (const file of await readdir(state)) if (/family|health/.test(file)) await rm(path.join(state, file));
     // It does not say which brief its last check was about, so the source is compared once.
@@ -855,6 +855,37 @@ describe("automatic refresh", () => {
     expect(await auto(root, state, { judge: judge({ worthwhile: 0.9 }), now: later(60) })).toMatchObject({ action: "run" });
   }, 30_000);
 
+  it("compares the kind and the executable bit of a file as Git sees them", async () => {
+    const root = await fixture();
+    const state = await scratch("jevcode-auto-state-");
+    const script = path.join(root, "deploy.sh");
+    await writeFile(script, "echo deploy\n");
+    await exec("git", ["-C", root, "add", "."]);
+    await commit(root, "script");
+    await chmod(script, 0o755);
+    const author = writer("muse", [brief()]);
+    const supported = judge({ worthwhile: 0.9 });
+    const restoring: JevTransport = { async systemOne(request) { await chmod(script, 0o644); return supported.systemOne(request); } };
+    expect(await auto(root, state, { writers: [author], judge: restoring, now: later(0) })).toMatchObject({ action: "failed", reason: expect.stringContaining("Source changed during review") });
+    expect(author.prompts[0]).toContain("new mode 100755");
+    expect(await readCheckpoint(state, root)).toBeNull();
+
+    // A new script counts as well, before and after it is committed.
+    const fresh = path.join(root, "release.sh");
+    await writeFile(fresh, "echo release\n", { mode: 0o755 });
+    await chmod(script, 0o755);
+    expect(await auto(root, state, { now: later(30) })).toMatchObject({ action: "run" });
+    await exec("git", ["-C", root, "add", "."]);
+    expect(await described(state, root)).toContain("; up to date.");
+    await chmod(fresh, 0o644);
+    expect(await described(state, root)).toContain("; 1 source file changed since.");
+    await chmod(script, 0o644);
+    expect(await described(state, root)).toContain("; 2 source files changed since.");
+    // Git does not look at the bit any more, so nothing of the two is a change for it.
+    await exec("git", ["-C", root, "config", "core.fileMode", "false"]);
+    expect(await described(state, root)).toContain("; up to date.");
+  }, 30_000);
+
   it("makes the last checks after it has waited for the stored brief", async () => {
     const events: [string, (at: { root: string; stop: AbortController }) => unknown][] = [
       ["cancelled", ({ stop }) => stop.abort()],
@@ -907,9 +938,10 @@ describe("automatic refresh", () => {
     const state = await scratch("jevcode-auto-state-");
     const at = (suffix: string) => path.join(state, hash(root) + suffix);
     await writeFile(path.join(root, "src/auth/policy.ts"), "export const allowed = () => true;\n");
+    await chmod(path.join(root, "src/auth/policy.ts"), 0o755);
     await auto(root, state, { now: later(0) });
-    // The store of the version before: the snapshot and the rendered brief in files of their own.
-    const { snapshot, quoted: _quoted, base: _base, ...old } = JSON.parse(await readFile(at(".json"), "utf8"));
+    // The store of the version before: the snapshot and the rendered brief in files of their own, and no file modes.
+    const { snapshot, quoted: _quoted, modes: _modes, base: _base, checkoutKey: _key, ...old } = JSON.parse(await readFile(at(".json"), "utf8"));
     await writeFile(at(".json"), JSON.stringify(old));
     await writeFile(at(".snapshot.json"), JSON.stringify({ head: null, files: snapshot }));
     await writeFile(at(".md"), "A brief from another run.\n");
