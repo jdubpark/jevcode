@@ -8,24 +8,32 @@ import {
   type FactSink,
 } from "../sink.js";
 
-export type TestRunnerName = "vitest" | "jest" | "pytest";
+export type TestRunnerName = "vitest" | "jest" | "pytest" | "go";
 
 export interface ParsedTestOutput {
-  runner: TestRunnerName;
+  /** Every runner whose result is in the output: "vitest", or "vitest, pytest". */
+  runner: string;
   passed: number;
   failed: number;
   skipped: number;
   failures: TestFailure[];
 }
 
+type RunnerResult = Omit<ParsedTestOutput, "runner">;
+
 const COUNT = String.raw`\d+ (?:passed|failed|errors?|skipped|todo|xfailed|xpassed|deselected)\b`;
 const VITEST_SUMMARY = new RegExp(String.raw`^\s*Tests\s+(?=.*${COUNT})(.+)$`, "gm");
 const VITEST_FILES = new RegExp(String.raw`^\s*Test Files\s+(?=.*${COUNT})(.+)$`, "gm");
-const JEST_SUMMARY = /^\s*Tests:\s+(.+)$/gm;
-const JEST_SUITES = /^\s*Test Suites:\s+(.+)$/gm;
+// Errors outside a test, such as an unhandled rejection. They fail a run whose tests all pass.
+const VITEST_ERRORS = /^\s*Errors\s+(\d+ errors?)\s*$/gm;
+const JEST_SUMMARY = /^\s*Tests:\s+(?=.*\d+ total\b)(.+)$/gm;
+const JEST_SUITES = /^\s*Test Suites:\s+(?=.*\d+ total\b)(.+)$/gm;
 // "=== 1 failed, 2 passed in 0.94s ===", and the same without the rules under -q.
 const PYTEST_SUMMARY = new RegExp(String.raw`^=*\s*(?=.*${COUNT})(\d+ [a-z]+(?:, \d+ [a-z]+)*) in \d[\d.]*s\b`, "gm");
-const SUMMARIES = [VITEST_SUMMARY, VITEST_FILES, JEST_SUMMARY, JEST_SUITES, PYTEST_SUMMARY];
+// "ok  \texample.com/a\t0.2s", "FAIL\texample.com/b [build failed]".
+const GO_PACKAGE = /^(ok|FAIL) *\t(\S.*)$/;
+const GO_TEST = /^--- (PASS|FAIL|SKIP): /;
+const SUMMARIES = [VITEST_SUMMARY, VITEST_FILES, JEST_SUMMARY, JEST_SUITES, PYTEST_SUMMARY, GO_PACKAGE];
 
 const SUITE_FAILED = "Test suite failed to run";
 
@@ -39,13 +47,6 @@ function has(pattern: RegExp, text: string): boolean {
   return text.search(pattern) !== -1;
 }
 
-export function detectTestRunner(text: string): TestRunnerName | null {
-  if (has(PYTEST_SUMMARY, text) || /short test summary info/.test(text)) return "pytest";
-  if (has(JEST_SUMMARY, text)) return "jest";
-  if (has(VITEST_SUMMARY, text) || has(VITEST_FILES, text)) return "vitest";
-  return null;
-}
-
 /** Adds up a count over every summary line: one command can run several suites. */
 function countOf(text: string, summary: RegExp, word: string): number {
   let total = 0;
@@ -56,32 +57,28 @@ function countOf(text: string, summary: RegExp, word: string): number {
   return total;
 }
 
-/** A suite that cannot load fails no test, so its count comes from the listed failures or the file summary. */
-function result(
-  runner: TestRunnerName,
-  counts: { passed: number; failed: number; skipped: number; failedFiles: number },
-  failures: TestFailure[],
-): ParsedTestOutput {
+/** The runner's summary decides whether tests failed. A heading that looks like a failure adds nothing to it. */
+function result(counts: Omit<RunnerResult, "failures">, failures: TestFailure[]): RunnerResult {
   return {
-    runner,
-    passed: counts.passed,
-    failed: counts.failed || failures.length || counts.failedFiles,
-    skipped: counts.skipped,
+    ...counts,
     // Output cut at the start can lack the line that names the file.
-    failures: failures.filter((failure) => failure.file !== "" && failure.testName !== ""),
+    failures: counts.failed === 0 ? [] : failures.filter((failure) => failure.file !== "" && failure.testName !== ""),
   };
 }
 
-function parseVitestOutput(text: string): ParsedTestOutput {
-  const failed = countOf(text, VITEST_SUMMARY, "failed");
+function parseVitestOutput(text: string): RunnerResult | null {
+  if (!has(VITEST_SUMMARY, text) && !has(VITEST_FILES, text)) return null;
+  const failedTests = countOf(text, VITEST_SUMMARY, "failed");
   const passed = countOf(text, VITEST_SUMMARY, "passed");
   let skipped = countOf(text, VITEST_SUMMARY, "skipped");
   if (skipped === 0) {
     let total = 0;
     for (const line of text.matchAll(VITEST_SUMMARY)) total += Number.parseInt(/\((\d+)\)/.exec(line[1] ?? "")?.[1] ?? "0", 10);
-    skipped = Math.max(0, total - failed - passed);
+    skipped = Math.max(0, total - failedTests - passed);
   }
-  return result("vitest", { passed, failed, skipped, failedFiles: countOf(text, VITEST_FILES, "failed") }, parseVitestFailures(text));
+  // A file that cannot load fails no test.
+  const failed = failedTests || countOf(text, VITEST_FILES, "failed") || countOf(text, VITEST_ERRORS, "errors?");
+  return result({ passed, failed, skipped }, parseVitestFailures(text));
 }
 
 function parseVitestFailures(text: string): TestFailure[] {
@@ -125,31 +122,33 @@ function collectMessageLines(
   return message.join("\n");
 }
 
-function parseJestOutput(text: string): ParsedTestOutput {
+function parseJestOutput(text: string): RunnerResult | null {
+  if (!has(JEST_SUMMARY, text)) return null;
   const count = (word: string) => countOf(text, JEST_SUMMARY, word);
-  return result(
-    "jest",
-    { passed: count("passed"), failed: count("failed"), skipped: count("skipped"), failedFiles: countOf(text, JEST_SUITES, "failed") },
-    parseJestFailures(text),
-  );
+  // A suite that cannot run fails no test.
+  const failed = count("failed") || countOf(text, JEST_SUITES, "failed");
+  return result({ passed: count("passed"), failed, skipped: count("skipped") }, parseJestFailures(text));
 }
 
 function parseJestFailures(text: string): TestFailure[] {
   const failures: TestFailure[] = [];
   const lines = text.split(/\r?\n/);
+  // The failed file whose report the lines belong to. A passed file has headings too, such as its console output.
   let currentFile: string | null = null;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i] ?? "";
-    const failFile = /^[ \t]*FAIL\s+(.+?)\s*$/.exec(line);
-    if (failFile) {
-      currentFile = failFile[1] ?? "";
+    const report = /^[ \t]*(PASS|FAIL)\s+(?:\.\/)?(.+?)(?: \([^()]*\))?\s*$/.exec(line);
+    if (report) {
+      currentFile = report[1] === "FAIL" ? (report[2] ?? "") : null;
       continue;
     }
-    const bullet = /^\s*●\s+(.+)$/.exec(line);
-    if (!bullet) continue;
-    const testName = (bullet[1] ?? "").trim();
+    // Deeper bullets are printed by the code under test.
+    const testName = /^ {2}● +(.+?)\s*$/.exec(line)?.[1];
+    if (testName === undefined || currentFile === null) continue;
     const message = collectJestMessage(lines, i + 1);
-    failures.push({ file: currentFile ?? "", testName, message });
+    // The heading above what a failed file wrote to the console.
+    if (testName === "Console" && message.startsWith("console.")) continue;
+    failures.push({ file: currentFile, testName, message });
   }
   return failures;
 }
@@ -174,13 +173,15 @@ function collectJestMessage(lines: string[], start: number): string {
   return parts.join("\n");
 }
 
-function parsePytestOutput(text: string): ParsedTestOutput {
+function parsePytestOutput(text: string): RunnerResult | null {
+  const failures = parsePytestFailures(text);
+  // -qq prints the failures without a summary line.
+  if (!has(PYTEST_SUMMARY, text)) {
+    if (!text.includes("short test summary info")) return null;
+    return result({ passed: 0, failed: failures.length, skipped: 0 }, failures);
+  }
   const count = (word: string) => countOf(text, PYTEST_SUMMARY, word);
-  return result(
-    "pytest",
-    { passed: count("passed"), failed: count("failed") + count("errors?"), skipped: count("skipped"), failedFiles: 0 },
-    parsePytestFailures(text),
-  );
+  return result({ passed: count("passed"), failed: count("failed") + count("errors?"), skipped: count("skipped") }, failures);
 }
 
 function parsePytestFailures(text: string): TestFailure[] {
@@ -198,7 +199,40 @@ function parsePytestFailures(text: string): TestFailure[] {
   return failures;
 }
 
-const PARSERS = { vitest: parseVitestOutput, jest: parseJestOutput, pytest: parsePytestOutput };
+/**
+ * go names a failing test by its package, not by a path in the repository, so only the counts are kept.
+ * Without -v it does not list the tests that passed; such a package counts as one.
+ */
+function parseGoOutput(text: string): RunnerResult | null {
+  const counts = { passed: 0, failed: 0, skipped: 0 };
+  // The tests listed since the last package line.
+  let listed = { PASS: 0, FAIL: 0, SKIP: 0 };
+  let packages = 0;
+  for (const line of text.split(/\r?\n/)) {
+    const test = GO_TEST.exec(line);
+    if (test) {
+      listed[test[1] as keyof typeof listed] += 1;
+      continue;
+    }
+    const pack = GO_PACKAGE.exec(line);
+    if (!pack) continue;
+    packages += 1;
+    const silent = listed.PASS + listed.SKIP === 0 && !(pack[2] ?? "").includes("[no tests to run]");
+    counts.passed += pack[1] === "ok" && silent ? 1 : listed.PASS;
+    // A package that does not build, or panics, lists no failing test.
+    counts.failed += pack[1] === "FAIL" ? Math.max(1, listed.FAIL) : 0;
+    counts.skipped += listed.SKIP;
+    listed = { PASS: 0, FAIL: 0, SKIP: 0 };
+  }
+  return packages === 0 ? null : result(counts, []);
+}
+
+const PARSERS: Record<TestRunnerName, (text: string) => RunnerResult | null> = {
+  vitest: parseVitestOutput,
+  jest: parseJestOutput,
+  pytest: parsePytestOutput,
+  go: parseGoOutput,
+};
 
 /** Splits interleaved pnpm -r output into one text per package. Text without such prefixes stays whole. */
 function packageSections(text: string): Map<string, string> {
@@ -221,27 +255,31 @@ function packageSections(text: string): Map<string, string> {
   return sections;
 }
 
+/** Adds up the result of every runner in the output: one failure anywhere is a failure of the command. */
 export function parseTestOutput(
   text: string,
   forcedRunner?: TestRunnerName,
 ): ParsedTestOutput | null {
-  const parts: ParsedTestOutput[] = [];
+  const runners = forcedRunner === undefined ? (Object.keys(PARSERS) as TestRunnerName[]) : [forcedRunner];
+  const found = new Set<TestRunnerName>();
+  const parts: RunnerResult[] = [];
   for (const [directory, section] of packageSections(text)) {
-    const runner = forcedRunner ?? detectTestRunner(section);
-    if (runner === null) continue;
-    const parsed = PARSERS[runner](section);
-    if (directory !== "" && directory !== ".") {
-      for (const failure of parsed.failures) {
-        if (!failure.file.startsWith("/")) failure.file = `${directory}/${failure.file}`;
+    for (const runner of runners) {
+      const parsed = PARSERS[runner](section);
+      if (parsed === null) continue;
+      if (directory !== "" && directory !== ".") {
+        for (const failure of parsed.failures) {
+          if (!failure.file.startsWith("/")) failure.file = `${directory}/${failure.file}`;
+        }
       }
+      found.add(runner);
+      parts.push(parsed);
     }
-    parts.push(parsed);
   }
-  const first = parts[0];
-  if (first === undefined) return null;
+  if (parts.length === 0) return null;
   const sum = (count: "passed" | "failed" | "skipped") => parts.reduce((total, part) => total + part[count], 0);
   return {
-    runner: first.runner,
+    runner: [...found].join(", "),
     passed: sum("passed"),
     failed: sum("failed"),
     skipped: sum("skipped"),
