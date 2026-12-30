@@ -10,7 +10,7 @@ import {
 } from "@jevcode/contracts";
 import type { TraceBundle, TraceRow, TraceRowsPage } from "@jevcode/contracts";
 
-import { redactText } from "./pipeline/redactor.js";
+import { mapStrings, redactText } from "./pipeline/redactor.js";
 import { clipTraceRow } from "./trace-service.js";
 import type { TraceService } from "./trace-service.js";
 
@@ -46,21 +46,12 @@ export function redactBundleValue(
 ): { value: unknown; count: number } {
   const home = homePattern(homeDir);
   let count = 0;
-  const walk = (current: unknown): unknown => {
-    if (typeof current === "string") {
-      const redacted = redactText(current);
-      if (redacted.text !== current) count += redacted.count;
-      return home === null ? redacted.text : redacted.text.replace(home, "~");
-    }
-    if (Array.isArray(current)) return current.map(walk);
-    if (current !== null && typeof current === "object") {
-      return Object.fromEntries(
-        Object.entries(current).map(([key, entry]): [string, unknown] => [key, walk(entry)]),
-      );
-    }
-    return current;
-  };
-  return { value: walk(value), count };
+  const redacted = mapStrings(value, (current) => {
+    const result = redactText(current);
+    if (result.text !== current) count += result.count;
+    return home === null ? result.text : result.text.replace(home, "~");
+  });
+  return { value: redacted, count };
 }
 
 type JsonObject = Record<string, unknown>;

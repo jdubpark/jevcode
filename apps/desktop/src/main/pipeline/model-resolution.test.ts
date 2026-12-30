@@ -49,6 +49,14 @@ const INPUT = {
 };
 
 describe("resolveSessionModelSelection", () => {
+  it("sends the selector the task without its secrets", async () => {
+    const deps = makeDeps();
+    await resolveSessionModelSelection({ ...INPUT, prompt: "connect with DB_PASSWORD=Zx9mQ7planted and add a test" }, deps);
+    const sent = JSON.stringify(deps.select.mock.calls);
+    expect(sent).toContain("add a test");
+    expect(sent).not.toContain("Zx9mQ7planted");
+  });
+
   it("bypasses auto selection for explicit model and effort", async () => {
     const deps = makeDeps();
     const result = await resolveSessionModelSelection(

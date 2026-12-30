@@ -52,6 +52,7 @@ import {
 } from "./model-selection.js";
 import { createMainSlicer, type MainSlicer } from "./main-slicer.js";
 import { resolveSessionModelSelection } from "./model-resolution.js";
+import { redactRecord } from "./redactor.js";
 import { deriveRepoContext } from "./repo-context.js";
 import {
   compileCallsiteSurface,
@@ -465,8 +466,10 @@ export class PipelineRuntime {
     record: IngestibleRecord,
   ): void {
     const sessionId = session.sessionId;
+    const redacted = redactRecord(record);
+    if (redacted.count > 0) this.recordTelemetry(session, "redaction", { count: redacted.count });
     if (EvidenceFactSchema.safeParse(record).success) {
-      const fact = record as EvidenceFact;
+      const fact = redacted.record as EvidenceFact;
       this.opts.db.appendEvidenceFact(sessionId, fact);
       if (fact.type === "command_executed") {
         this.opts.db.recordCommand(sessionId, {
@@ -484,18 +487,19 @@ export class PipelineRuntime {
       return;
     }
     if (NormalizedAgentEventSchema.safeParse(record).success) {
-      const event = record as NormalizedAgentEvent;
+      const event = redacted.record as NormalizedAgentEvent;
       this.opts.db.appendAgentEvent(sessionId, event);
       this.recordTelemetry(session, "agent_event_count", {});
       this.opts.emit(MainToRendererChannels.agentEvent, event);
       this.ingestIntoCoordinator(session, event);
-      this.observeAgentEventForEvidence(session, event);
+      // Test results are read from the raw output, and come back through this door as facts.
+      this.observeAgentEventForEvidence(session, record as NormalizedAgentEvent);
       this.applyAgentStateEvent(session, event);
       this.scheduleSync(session);
       return;
     }
     if (DecisionSchema.safeParse(record).success) {
-      const decision = record as Decision;
+      const decision = redacted.record as Decision;
       const wasOpen = session.openDecisions.has(decision.id);
       this.opts.db.upsertDecision(decision);
       this.ingestIntoCoordinator(session, decision);
@@ -534,7 +538,7 @@ export class PipelineRuntime {
       return;
     }
     if (SemanticEventSchema.safeParse(record).success) {
-      this.ingestIntoCoordinator(session, record);
+      this.ingestIntoCoordinator(session, redacted.record);
       this.scheduleSync(session);
       return;
     }
