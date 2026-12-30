@@ -1693,6 +1693,7 @@ button:where(:not([data-trace-viewer], [data-trace-viewer] *), [data-host-view],
   flex: none;
   height: 280px;
   flex-direction: column;
+  overflow: hidden;
   border-top: 1px solid var(--tv-hair);
   background: var(--tv-fill);
 }
@@ -1710,6 +1711,7 @@ button:where(:not([data-trace-viewer], [data-trace-viewer] *), [data-host-view],
 .terminal-container {
   flex: 1;
   min-height: 0;
+  overflow: hidden;
   padding: 4px 8px 8px;
   background: var(--tv-panel);
 }

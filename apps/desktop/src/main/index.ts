@@ -45,6 +45,7 @@ import { createTraceService } from "./trace-service.js";
 import { forwardTracePerf, runSmoke } from "./smoke.js";
 import {
   MAIN_WINDOW_BACKGROUND,
+  MAIN_WINDOW_MIN_HEIGHT,
   MAIN_WINDOW_MIN_WIDTH,
   createTraceWindowRegistry,
   sharedWebPreferences,
@@ -158,6 +159,7 @@ function createWindow(): BrowserWindow {
     width: 1440,
     height: 900,
     minWidth: MAIN_WINDOW_MIN_WIDTH,
+    minHeight: MAIN_WINDOW_MIN_HEIGHT,
     backgroundColor: MAIN_WINDOW_BACKGROUND,
     show: false,
     webPreferences: sharedWebPreferences(PRELOAD_PATH),
