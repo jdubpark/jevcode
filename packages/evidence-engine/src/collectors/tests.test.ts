@@ -399,6 +399,19 @@ describe("parseTestOutput - recorded runs", () => {
   });
 });
 
+describe("parseTestOutput - long output", () => {
+  const failures = Array.from({ length: 20_000 }, (_, index) => ` FAIL  a.test.ts > case ${index}\nAssertionError: expected ${index} to be 0\n\n`).join("");
+  it.each([
+    ["20,000 failures", `⎯⎯ Failed Tests 20000 ⎯⎯\n\n${failures}      Tests  20000 failed (20000)\n`, 20_000],
+    ["20,000 blank lines", `${"\n".repeat(20_000)}      Tests  1 failed (1)\n`, 0],
+  ])("reads %s in time that grows with its length", (_name, output, named) => {
+    const start = performance.now();
+    expect(parseTestOutput(output)?.failures).toHaveLength(named);
+    // About 0.1 s. It took more than 2 s while every failure, or every blank line, was searched for from the start.
+    expect(performance.now() - start).toBeLessThan(1_000);
+  });
+});
+
 describe("parseTestOutput - forced runner", () => {
   it("uses the forced runner parser", () => {
     const parsed = parseTestOutput("Tests:       0 failed, 1 passed, 0 total", "jest");
