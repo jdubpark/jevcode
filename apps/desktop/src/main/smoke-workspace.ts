@@ -179,7 +179,9 @@ export function startSessionScript(prompt: string): string {
   return `(async () => {
     const [repo] = await window.jevcode.repo.listRecent(1);
     if (repo === undefined) throw new Error("no recent repo after repo:open");
-    await window.jevcode.session.start(repo.repoId, ${JSON.stringify(prompt)});
+    const selected = new Promise((resolve) => window.jevcode.on("session:selected", (session) => resolve(session.sessionId)));
+    await window.jevcode.session.newTask(repo.repoId);
+    await window.jevcode.session.start(repo.repoId, await selected, ${JSON.stringify(prompt)});
     return repo.repoId;
   })()`;
 }

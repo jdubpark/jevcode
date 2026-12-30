@@ -32,6 +32,9 @@ export function SessionSwitcher(props: SessionSwitcherProps) {
   const bridge = getBridge();
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [now, setNow] = useState(() => Date.now());
+  // The listed sessions run on in the background, so a change of any session reads the list again.
+  const [changes, setChanges] = useState(0);
+  useEffect(() => bridge.on("session:state", () => setChanges((count) => count + 1)), [bridge]);
 
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), AGE_REFRESH_MS);
@@ -52,7 +55,7 @@ export function SessionSwitcher(props: SessionSwitcherProps) {
       .catch((error: unknown) => {
         console.error("failed to list sessions", error);
       });
-  }, [bridge, props.repo, props.sessionState?.ts]);
+  }, [bridge, props.repo, props.sessionState?.sessionId, changes]);
 
   if (!props.repo) return null;
 

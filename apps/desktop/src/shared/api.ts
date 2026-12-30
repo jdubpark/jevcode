@@ -89,7 +89,8 @@ export interface JevcodeApi {
     close(repoId: string): Promise<void>;
   };
   session: {
-    start(repoId: string, prompt: string): Promise<void>;
+    /** Starts the draft session whose task box the task was written in. */
+    start(repoId: string, sessionId: string, prompt: string): Promise<void>;
     stop(sessionId: string): Promise<void>;
     switchTo(sessionId: string): Promise<void>;
     /** New task: shows the open repository's draft session, which has the task box. */
@@ -245,8 +246,8 @@ export function createJevcodeApi(deps: ApiDeps): JevcodeApi {
       },
     },
     session: {
-      start: async (repoId, prompt) => {
-        await invoke("session:start", { repoId, prompt });
+      start: async (repoId, sessionId, prompt) => {
+        await invoke("session:start", { repoId, sessionId, prompt });
       },
       stop: async (sessionId) => {
         await invoke("session:stop", { sessionId });

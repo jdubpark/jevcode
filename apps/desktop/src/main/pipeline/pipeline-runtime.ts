@@ -129,6 +129,8 @@ interface ActiveSession {
   prompt: string;
   adapter: CodingAgentAdapter | null;
   adapterKind: "codex" | "mock" | "none";
+  /** The agent was started, so there is a task that a later resume can continue. */
+  launched: boolean;
   coordinator: PipelineCoordinator;
   /** The coordinator's stores: the session state counts the change units the unit store already holds (PL-3). */
   stores: PipelineStores;
@@ -203,9 +205,56 @@ export class PipelineRuntime {
         `session ${sessionId} is already running`,
       );
     }
-    const mode = this.resolveAgentMode(input.agentMode ?? this.opts.agentMode);
     const stores = this.buildStores(sessionId);
+    const session: ActiveSession = {
+      sessionId,
+      repoId: input.repoId,
+      repoPath: input.repoPath,
+      prompt: input.prompt,
+      adapter: null,
+      adapterKind: "none",
+      launched: false,
+      coordinator: new PipelineCoordinator({ stores, onRebuildError: (error) => this.log(`pipeline rebuild failed (retried on the next sync): ${String(error)}`) }),
+      stores,
+      client: this.opts.jevClient ?? this.opts.createJevClient?.() ?? createJevClient(),
+      facts: [],
+      unitState: new Map(),
+      surfaces: new Map(),
+      openDecisions: new Set(),
+      emittedValidationIds: new Set(),
+      agentState: "starting",
+      interruptedForDecision: false,
+      threadId: null,
+      evidence: null,
+      syncTimer: null,
+      syncChain: Promise.resolve(),
+      ingestFailures: 0,
+      stopping: false,
+      parked: false,
+      pinned: new Set(),
+      dismissed: new Set(),
+      playbackLabels: input.playbackLabels ?? null,
+    };
+    // Held from here on, so that closing the repository also stops a session that is still starting.
+    this.sessions.set(sessionId, session);
+    try {
+      await this.launch(session, input);
+    } catch (error) {
+      if (session.stopping) return;
+      // No agent runs: let go of the session, so that it collects nothing and can be started again.
+      session.stopping = true;
+      if (session.syncTimer !== null) clearTimeout(session.syncTimer);
+      this.sessions.delete(sessionId);
+      await session.evidence?.stop();
+      this.opts.db.setExecutionClaim(sessionId, null);
+      throw error;
+    }
+  }
 
+  /** Picks the agent and its model, notes the state of the repository, then starts the agent. */
+  private async launch(session: ActiveSession, input: SessionStartOptions): Promise<void> {
+    const sessionId = session.sessionId;
+    const mode = this.resolveAgentMode(input.agentMode ?? this.opts.agentMode);
     let adapter: CodingAgentAdapter | null = null;
     let adapterKind: ActiveSession["adapterKind"] = "none";
 
@@ -280,35 +329,10 @@ export class PipelineRuntime {
       modelSelection = resolution.selection;
     }
 
-    const session: ActiveSession = {
-      sessionId,
-      repoId: input.repoId,
-      repoPath: input.repoPath,
-      prompt: input.prompt,
-      adapter,
-      adapterKind,
-      coordinator: new PipelineCoordinator({ stores, onRebuildError: (error) => this.log(`pipeline rebuild failed (retried on the next sync): ${String(error)}`) }),
-      stores,
-      client: this.opts.jevClient ?? this.opts.createJevClient?.() ?? createJevClient(),
-      facts: [],
-      unitState: new Map(),
-      surfaces: new Map(),
-      openDecisions: new Set(),
-      emittedValidationIds: new Set(),
-      agentState: "starting",
-      interruptedForDecision: false,
-      threadId: null,
-      evidence: null,
-      syncTimer: null,
-      syncChain: Promise.resolve(),
-      ingestFailures: 0,
-      stopping: false,
-      parked: false,
-      pinned: new Set(),
-      dismissed: new Set(),
-      playbackLabels: input.playbackLabels ?? null,
-    };
-    this.sessions.set(sessionId, session);
+    // Stopped, or its repository closed, during the waits above.
+    if (session.stopping) return;
+    session.adapter = adapter;
+    session.adapterKind = adapterKind;
     this.log(
       `session ${sessionId} started (agent: ${adapterKind}${
         startModel !== undefined ? `, model: ${startModel}` : ""
@@ -370,6 +394,7 @@ export class PipelineRuntime {
       approvalMode: input.approvalMode,
       env: {},
     });
+    session.launched = true;
     this.emitAgentState(session);
   }
 
@@ -540,7 +565,8 @@ export class PipelineRuntime {
    * paused session stays registered with its adapter, which keeps the Codex
    * thread id, so `resume()` can relaunch it; its evidence collection pauses
    * until then. `teardown: true`, the default (repo close, the replay CLI and
-   * soak), releases the session as before.
+   * soak), releases the session as before. A session stopped before its agent
+   * started has nothing to resume, so it is always released.
    */
   async stopSession(
     sessionId: string,
@@ -552,7 +578,7 @@ export class PipelineRuntime {
     // `stopping` makes ingestRecord drop records.
     const pausing =
       session.agentState !== "completed" && session.agentState !== "failed";
-    const keep = pausing && opts.teardown === false;
+    const keep = pausing && opts.teardown === false && session.launched;
     if (pausing) {
       this.ingestRecord(sessionId, {
         type: "agent_interrupted",
@@ -589,6 +615,18 @@ export class PipelineRuntime {
     this.emitAgentState(session);
     this.emitSessionState(sessionId);
     this.log(`session ${sessionId} stopped (state ${session.agentState})`);
+  }
+
+  /** The repository is closed: every session of it stops, also those that run in the background or are still starting. */
+  async stopRepoSessions(repoId: string): Promise<void> {
+    const own = [...this.sessions.values()].filter((session) => session.repoId === repoId);
+    await Promise.all(
+      own.map((session) =>
+        this.stopSession(session.sessionId).catch((error: unknown) => {
+          this.log(`session ${session.sessionId}: stop failed while its repository closed: ${String(error)}`);
+        }),
+      ),
+    );
   }
 
   async interrupt(sessionId: string): Promise<void> {

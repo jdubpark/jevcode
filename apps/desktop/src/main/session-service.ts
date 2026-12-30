@@ -47,19 +47,14 @@ export function buildSessionState(
   };
 }
 
-/** Stores the task on the repository's draft session. The task's start time is now, not when the repo was opened. */
-export function startSession(
-  db: JevcodeDb,
-  repoId: string,
-  prompt: string,
-  activeSessionId: string,
-): void {
-  const session = db.getSession(activeSessionId);
-  if (!session || session.repoId !== repoId) {
-    throw new IpcError(
-      "NO_ACTIVE_SESSION",
-      `active session ${activeSessionId} does not belong to repo ${repoId}`,
-    );
+/**
+ * Stores the task on a draft session, which makes it a started one: a second start of the same draft is refused. The
+ * task's start time is now, not when the repo was opened.
+ */
+export function startSession(db: JevcodeDb, sessionId: string, prompt: string): void {
+  const session = db.getSession(sessionId);
+  if (session?.prompt !== "" || session.state !== "starting") {
+    throw new IpcError("NO_ACTIVE_SESSION", `session ${sessionId} already has a task. Open a new task instead.`);
   }
   db.setSessionPrompt(session.id, prompt);
   db.setSessionState(session.id, "starting");

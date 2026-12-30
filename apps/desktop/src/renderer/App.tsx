@@ -50,9 +50,14 @@ export function App() {
 
   useEffect(() => {
     const offRepo = bridge.on("repo:opened", setRepo);
-    const offSession = bridge.on("session:state", setSessionState);
+    const offSelected = bridge.on("session:selected", setSessionState);
+    // Every session reports its state here. Only the one on screen is this component's to update.
+    const offSession = bridge.on("session:state", (next) => {
+      setSessionState((shown) => (shown?.sessionId === next.sessionId ? next : shown));
+    });
     return () => {
       offRepo();
+      offSelected();
       offSession();
     };
   }, [bridge]);
@@ -177,8 +182,8 @@ export function App() {
               agentLine={agentSummaryLabel(prefs)}
               taskSeed={taskSeed}
               onStart={async (prompt) => {
-                if (!repo) return;
-                await bridge.session.start(repo.repoId, prompt);
+                if (!repo || !sessionState) throw new Error("The repository is still opening. Try again in a moment.");
+                await bridge.session.start(repo.repoId, sessionState.sessionId, prompt);
                 setTaskSeed("");
               }}
               onNewTask={handleNewTask}

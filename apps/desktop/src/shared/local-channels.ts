@@ -4,6 +4,7 @@ import {
   AgentStateSchema,
   EVENT_TYPES,
   RendererToMainChannels,
+  SessionStatePayloadSchema,
   TRACE_LIST_SESSIONS_MAX,
   TRACE_PAYLOADS_MAX,
   TRACE_ROWS_PAGE_MAX,
@@ -45,6 +46,11 @@ export const RendererToMainLocalChannels = {
 export const MainToRendererLocalChannels = {
   recentRepos: "repo:recentRepos",
   repoSessions: "repo:sessions",
+  /**
+   * The session the window shows from now on: sent only when the person chooses one (opens a repository, a session or
+   * a new task, or clicks a notification). session:state reports what a session is doing and never selects it.
+   */
+  sessionSelected: "session:selected",
   debugTelemetry: "debug:telemetry",
   preferencesUpdated: "preferences:updated",
   composerPrefill: "composer:prefill",
@@ -76,12 +82,14 @@ export const SessionNewPayloadSchema = z.object({
   repoId: z.string().min(1),
 });
 
-// Desktop-side extension of the contracts session:start payload: carries the
-// model and approval mode through to the adapter's StartSessionInput. This
+// Desktop-side extension of the contracts session:start payload: names the draft
+// session to start (the one whose task box was used), and carries the model and
+// approval mode through to the adapter's StartSessionInput. This
 // entry overrides the contracts schema in the toMain registry (spread after
 // `rendererToMainPayloads`), so the extra fields survive zod validation.
 export const SessionStartPayloadSchema = z.object({
   repoId: z.string().min(1),
+  sessionId: z.string().min(1),
   prompt: z.string(),
   agentId: z.literal("codex").optional(),
   model: z.string().optional(),
@@ -355,6 +363,7 @@ export const localToMain = {
 export const localFromMain = {
   [MainToRendererLocalChannels.recentRepos]: RecentReposPayloadSchema,
   [MainToRendererLocalChannels.repoSessions]: RepoSessionsPayloadSchema,
+  [MainToRendererLocalChannels.sessionSelected]: SessionStatePayloadSchema,
   [MainToRendererLocalChannels.debugTelemetry]: DebugTelemetryPayloadSchema,
   [MainToRendererLocalChannels.preferencesUpdated]:
     PreferencesUpdatedPayloadSchema,

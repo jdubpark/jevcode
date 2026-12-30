@@ -1226,6 +1226,32 @@ describe("PipelineRuntime honest lifecycle (D10)", () => {
       .flatMap((event) => (event.type === "agent_message" ? [event.text] : []));
   }
 
+  it("closing a repository stops its background sessions and one that is still starting", async () => {
+    const { db, runtime } = await startScripted("close-repo", []);
+    try {
+      const repoPath = db.listRecentRepositories()[0]!.path;
+      const start = (sessionId: string, repoId: string): Promise<void> => {
+        db.createSession({ id: sessionId, repoId, prompt: "demo" });
+        return runtime.startSession({
+          sessionId, repoId, repoPath, prompt: "demo", agentMode: "mock",
+          mockScript: { sessionId, repoPath, cwd: repoPath, prompt: "demo", entries: [] },
+        });
+      };
+      db.upsertRepository({ id: "repo-other", path: "/other", gitRoot: "/other", branch: "test", baseCommit: "test" });
+      await start("sess-other", "repo-other");
+      const starting = start("sess-starting", "repo-lifecycle");
+      await runtime.stopRepoSessions("repo-lifecycle");
+      await starting;
+
+      expect(runtime.activeSessions).toEqual(["sess-other"]);
+      expect(db.listAgentEvents("sess-starting").map((event) => event.type)).toEqual(["agent_interrupted"]);
+      expect(db.getSession("sess-starting")?.state).toBe("paused");
+    } finally {
+      await runtime.stopSession("sess-other");
+      db.close();
+    }
+  }, 30_000);
+
   it("a stop without teardown keeps the session registered, and resume relaunches the agent", async () => {
     const { db, runtime, sessionId } = await startScripted("stop-resume", []);
     try {

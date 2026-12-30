@@ -92,6 +92,8 @@ export function WorkspaceHost(props: WorkspaceHostProps) {
     return (
       <section className="workspace workspace-onboarding">
         <TaskPrompt
+          // One box per draft: a start that finishes later must not clear or report into another draft's box.
+          key={sessionId}
           repo={props.repo}
           agentLine={props.agentLine}
           seed={props.taskSeed}
