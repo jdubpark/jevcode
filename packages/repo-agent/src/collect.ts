@@ -69,7 +69,7 @@ export async function collectRepository(options: CollectOptions): Promise<RepoCo
       if (!eligible(file.path) || await realpath(path.join(repo, file.path)).catch(() => "") !== path.join(repo, file.path)) { excluded += 1; return; }
       files[file.path] = { hash: file.hash, lines: source.split("\n").length };
       if (/(^|\/)(README\.md|AGENTS\.md|ARCHITECTURE\.md)$/.test(file.path) || /^docs\/(architecture|design)\.md$/i.test(file.path)) {
-        documents.push({ path: file.path, text: clean(source).slice(0, 3000) });
+        documents.push({ path: file.path, text: clean(source, file.path).slice(0, 3000) });
       }
       const language = languageForPath(file.path);
       if (language === null || language === "json" || isTestPath(file.path)) return;
@@ -110,7 +110,7 @@ export async function collectRepository(options: CollectOptions): Promise<RepoCo
       raw = await git(repo, ["diff", "--no-renames", "--unified=3", base, "--", `:(literal)${file}`]);
     }
     const prepared = prepareDiffForStorage(file, raw);
-    const text = clean(prepared.text ?? "").slice(0, Math.min(12_000, remaining));
+    const text = clean(prepared.text ?? "", file).slice(0, Math.min(12_000, remaining));
     remaining -= text.length;
     patches.push({ source: `patch:${patches.length + 1}`, path: file, text, truncated: prepared.truncated || text.length < (prepared.text?.length ?? 0) });
   }

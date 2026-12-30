@@ -43,7 +43,7 @@ export async function checkpointOf(context: RepoContext, brief: Brief): Promise<
   for (const file of context.changed) {
     const text = await readSource(context.repo, file);
     if (text === null) continue;
-    const cleaned = clean(text);
+    const cleaned = clean(text, file);
     if (total + cleaned.length > 1_500_000) break;
     snapshot[file] = cleaned;
     total += cleaned.length;

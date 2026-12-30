@@ -178,6 +178,26 @@ describe("repository briefing boundary", () => {
     expect(JSON.stringify(sent)).toContain('"excerpt":"[REDACTED:password] [REDACTED:password] retries: 3"');
   });
 
+  it("takes nothing in a configuration file for code, wherever its text goes", async () => {
+    const root = await fixture();
+    await writeFile(path.join(root, "src/settings.toml"), "retries = 3\n");
+    await exec("git", ["-C", root, "add", "."]);
+    const secrets = "db_password = true!Zx9mQ7planted\napi_token = get(planted)\n";
+    await writeFile(path.join(root, "src/settings.toml"), `retries = 3\n${secrets}`);
+    await writeFile(path.join(root, "src/config.yaml"), secrets.replaceAll(" =", ":"));
+    const context = await collectRepository({ repo: root });
+    expect(context.patches.map((patch) => patch.path)).toEqual(expect.arrayContaining(["src/settings.toml", "src/config.yaml"]));
+    const claim = { text: "The database needs a password.", citations: [{ source: "src/config.yaml", line: 1 }] };
+    const sent: unknown[] = [];
+    const brief = { ...report(), review: [], architecture: [claim] };
+    await verifyClaims({ systemOne: async (request) => { sent.push(request.state); return { answers: {} }; } }, brief, context).catch(() => {});
+    const { snapshot } = await checkpointOf(context, brief);
+    for (const text of [JSON.stringify(context.patches), JSON.stringify(sent), JSON.stringify(snapshot)]) {
+      expect(text).toContain("db_password");
+      expect(text).not.toContain("planted");
+    }
+  });
+
   it("validates real source lines, rejects stale and fabricated evidence, and isolates durable state by checkout", async () => {
     const root = await fixture();
     const context = await collectRepository({ repo: root });

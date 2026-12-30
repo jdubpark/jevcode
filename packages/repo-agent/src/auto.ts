@@ -143,7 +143,7 @@ async function changesSinceBrief(repo: string, checkpoint: Checkpoint, changed: 
     const before = checkpoint.snapshot?.[file] ?? (checkpoint.head ? await git(repo, ["show", `${checkpoint.head}:${file}`]).catch(() => "") : "");
     const after = await readSource(repo, file);
     if (after === null || before.includes("\0")) continue;
-    const delta = lineChanges(clean(before), clean(after));
+    const delta = lineChanges(clean(before, file), clean(after, file));
     out.push({ path: file, added: delta.added.length, removed: delta.removed.length, lines: [...delta.added.slice(0, 4).map((line) => `+ ${line.trim()}`), ...delta.removed.slice(0, 4).map((line) => `- ${line.trim()}`)] });
   }
   for (const file of removed.slice(0, Math.max(0, 8 - out.length))) out.push({ path: file, added: 0, removed: (checkpoint.snapshot?.[file] ?? "").split("\n").length, lines: [] });

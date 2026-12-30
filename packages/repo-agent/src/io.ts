@@ -8,16 +8,17 @@ import { isSecretPath, redactText } from "@jevcode/evidence-engine/redactor";
 /** Set in every writer process so a hook fired inside a briefing run cannot start another one. */
 export const NESTED_ENV = "JEVCODE_BRIEFING";
 export const hash = (text: string | Buffer): string => createHash("sha1").update(text).digest("hex");
+/** Hides secrets. Name the file that a text is from: its kind decides what can be code. */
 // eslint-disable-next-line no-control-regex -- Strip terminal control and bidi characters from untrusted evidence.
-export const clean = (text: string): string => redactText(text).text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, "");
+export const clean = (text: string, file?: string): string => redactText(text, file).text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, "");
 /**
  * Cleans a whole text and returns its lines under their own numbers. A line that is cut out first says nothing about
  * the secret key above it, and a private key would become one line.
  */
-export const cleanLines = (text: string): string[] => clean(text.replace(
+export const cleanLines = (text: string, file?: string): string[] => clean(text.replace(
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g,
   (block) => `[REDACTED:private_key]${block.replace(/[^\n]/g, "")}`,
-)).split("\n");
+), file).split("\n");
 /** Redact values before JSON encoding so a replacement cannot consume JSON delimiters. */
 export function cleanData(value: unknown): unknown {
   if (typeof value === "string") return clean(value);
