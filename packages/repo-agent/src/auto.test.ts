@@ -551,6 +551,18 @@ describe("automatic refresh", () => {
     expect(await auto(root, state, { now: later(1) })).toMatchObject({ action: "run" });
   }, 30_000);
 
+  it("does not count a change as judged when the run is cancelled during the gate", async () => {
+    const root = await fixture();
+    const state = await scratch("jevcode-auto-state-");
+    await writeFile(path.join(root, "src/auth/policy.ts"), "export const allowed = () => true;\n");
+    await auto(root, state, { now: later(0) });
+    await writeFile(path.join(root, "README.md"), "# Example\n\nRewritten.\n");
+    const stop = new AbortController();
+    const gate: JevTransport = { systemOne: async () => { stop.abort(); throw new Error("aborted"); } };
+    expect(await auto(root, state, { judge: gate, signal: stop.signal, now: later(30) })).toMatchObject({ action: "failed", reason: expect.stringContaining("cancelled") });
+    expect(await auto(root, state, { judge: judge({ worthwhile: 0.9 }), now: later(31) })).toMatchObject({ action: "run" });
+  });
+
   it("publishes nothing when the run is cancelled, its source changes or its lock is taken over during the claim check", async () => {
     const newOwner = JSON.stringify({ pid: process.pid, token: "new owner", expiresAt: Date.now() + 60_000 });
     const events: [string, (at: { root: string; lock: string; stop: AbortController }) => unknown][] = [

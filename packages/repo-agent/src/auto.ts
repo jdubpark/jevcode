@@ -319,7 +319,10 @@ async function evaluate(options: AutoOptions, repo: string, directory: string, n
     judgment = rebuild ? { worthwhile: 1, scope: "full", stale: [...SECTIONS], judge: "heuristic", usage: null }
       : options.judge ? await jevGate(options.judge, signals, options.signal) : heuristicGate(signals, tuning.minFiles);
   }
-  catch (error) { judgment = { ...heuristicGate(signals, tuning.minFiles), error: error instanceof Error ? clean(error.message) : "Jev was unavailable" }; }
+  catch (error) {
+    if (options.signal?.aborted) return { action: "failed", reason: CANCELLED };
+    judgment = { ...heuristicGate(signals, tuning.minFiles), error: error instanceof Error ? clean(error.message) : "Jev was unavailable" };
+  }
   const judged = { worthwhile: judgment.worthwhile, scope: judgment.scope, stale: judgment.stale, jevUsage: judgment.usage, signals: counts };
   if (judgment.scope === "skip" || judgment.worthwhile < tuning.gateThreshold) {
     const outcome = await skip(`${judgment.judge} judged a refresh not worthwhile (${judgment.worthwhile.toFixed(2)} < ${tuning.gateThreshold})`, judgment.judge, judged);
