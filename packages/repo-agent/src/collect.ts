@@ -7,14 +7,15 @@ import { aggregateComponentEdges, componentize, componentOf, isTestPath } from "
 import { scanRepo } from "@jevcode/codebase-map/node";
 import { createImportExtractor, languageForPath, resolveSpecifier } from "@jevcode/evidence-engine";
 import { prepareDiffForStorage } from "@jevcode/evidence-engine/redactor";
-import { readActivity, readActivityText, type ActivityLog } from "./activity.js";
+import { assertLogCount, readActivity, type ActivityLog } from "./activity.js";
 import { clean, eligible, git, hash, readSource } from "./io.js";
 
 export interface CollectOptions {
   repo: string;
   base?: string;
   logs?: string[];
-  activityText?: string;
+  /** Activity that was read already, such as from stdin. */
+  activity?: ActivityLog[];
   focus?: string[];
   /** Read the end of each log instead of the beginning, for live sessions. */
   activityTail?: boolean;
@@ -55,7 +56,7 @@ export async function collectRepository(options: CollectOptions): Promise<RepoCo
   const base = options.base === undefined ? head : (await git(repo, ["rev-parse", "--verify", "--end-of-options", `${options.base}^{commit}`])).trim();
   const focus = (options.focus ?? []).map((entry) => entry.replace(/\/$/, ""));
   if (focus.some((entry) => !eligible(entry) || entry === "")) throw new Error("Focus paths must be repository-relative source paths.");
-  if ((options.logs?.length ?? 0) + Number(options.activityText !== undefined) > 5) throw new Error("At most five activity logs can be supplied per brief.");
+  assertLogCount((options.logs?.length ?? 0) + (options.activity?.length ?? 0));
   const limitations = [
     "Component boundaries are inferred from repository layout; they are not an approved architecture.",
     "Static import edges cover JavaScript/TypeScript only and do not prove runtime flows or complete dependency coverage.",
@@ -125,7 +126,10 @@ export async function collectRepository(options: CollectOptions): Promise<RepoCo
   if (patches.length < changed.length || patches.some((patch) => patch.truncated)) limitations.push("Change excerpts are partial. Inspect relevant source before drawing conclusions; deleted content may require the base revision.");
   if (graph.total > graph.edges.length) limitations.push("The component edge list was capped.");
   const activity = await Promise.all((options.logs ?? []).map((file, index) => readActivity(path.resolve(file), `activity:${index + 1}`, options.activityTail)));
-  if (options.activityText !== undefined) activity.push(await readActivityText(options.activityText, `activity:${activity.length + 1}`));
+  for (const log of options.activity ?? []) {
+    const source = `activity:${activity.length + 1}`;
+    activity.push({ ...log, source, records: log.records.map((entry) => ({ ...entry, source })) });
+  }
   for (const log of activity) if (log.omitted || log.truncated) limitations.push(`${log.source}: ${log.omitted} unique or unsupported records omitted; byte limit reached: ${log.truncated}.`);
   if (activity.length === 0) limitations.push("No agent activity supplied. Intent, authorship, decisions and test outcomes cannot be recovered from Git alone.");
   const counts = new Map<string, number>();

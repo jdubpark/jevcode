@@ -189,8 +189,13 @@ expired, or that is unreadable is reclaimed, since PIDs are reused after a
 crash or reboot. Only one of the runs that find a stale lock can replace it, and
 a run that cannot renew its lock stops and saves nothing. A trigger that arrives
 meanwhile leaves a marker, and the
-active run re-checks once before it exits, without the debounce. A marker left
-during that re-check stays for the next run. A missing transcript counts as no
+active run re-checks once before it exits, without the debounce. The marker
+(`<hash>.pending.<id>` in the state directory, readable by its owner only) holds
+the session, the paths of its transcripts and its stdin activity after redaction,
+with a hash and a size for each line. A later stop of the same session replaces it.
+The re-check weighs the activity of all waiting sessions together with its own, up
+to the limit of five logs. The other markers, and any left during that re-check,
+stay for the next run. A missing transcript counts as no
 activity. Writer processes run
 with `JEVCODE_BRIEFING=1`; `auto` and the hook do nothing when it is set, so a
 briefing run never starts another.

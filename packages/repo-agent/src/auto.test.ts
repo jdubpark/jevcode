@@ -1,10 +1,10 @@
 import { execFile } from "node:child_process";
-import { chmod, mkdtemp, mkdir, readdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
-import { describeStoredBrief, lineChanges, runAuto, type AutoOptions } from "./auto.js";
+import { describeStoredBrief, lineChanges, runAuto, type AutoOptions, type AutoOutcome } from "./auto.js";
 import { carryForward, generateBrief, unstableSections, type Writer } from "./brief.js";
 import { collectRepository } from "./collect.js";
 import { AutoConfigSchema } from "./config.js";
@@ -624,6 +624,59 @@ describe("automatic refresh", () => {
     expect(tail.slice(0, 2).sort()).toEqual(["coalesced", "run"]);
     expect(tail.slice(2)).toEqual(["run", "skip"]);
   });
+
+  it("weighs the activity of each session that stopped while another one's brief was written", async () => {
+    const root = await fixture();
+    const state = await scratch("jevcode-auto-state-");
+    await writeFile(path.join(root, "src/auth/policy.ts"), "export const allowed = () => true;\n");
+    const turn = (text: string) => JSON.stringify({ role: "assistant", text }) + "\n";
+    const transcript = async (session: string, text: string) => {
+      const file = path.join(state, `${session}.jsonl`);
+      await writeFile(file, turn(text));
+      return file;
+    };
+    const secret = "Zx9mQ7planted";
+    const piped = turn(`Session B logged in with db_password: ${secret} and wrote ${"b".repeat(3000)}`) + turn("Session B decided to keep the retry limit.");
+    const waits = async () => {
+      const files = (await readdir(state)).filter((file) => file.includes(".pending"));
+      return Promise.all(files.map(async (file) => ({ mode: (await stat(path.join(state, file))).mode & 0o777, text: await readFile(path.join(state, file), "utf8") })));
+    };
+    const others: AutoOutcome[] = [];
+    let markers: Awaited<ReturnType<typeof waits>> = [];
+    const author = writer("muse", [brief()]);
+    const busy: Writer = { ...author, async run(...request) {
+      if (author.prompts.length === 0) {
+        others.push(await auto(root, state, { session: "b", trigger: "host", activityText: piped, now: later(0) }));
+        others.push(await auto(root, state, { session: "c", logs: [await transcript("c", `Session C moved the parser. ${"c".repeat(3000)}`)], now: later(0) }));
+        markers = await waits();
+      }
+      return author.run(...request);
+    } };
+    const gate = judge({ worthwhile: 0.9, scope: "full" });
+    const mine = { session: "a", logs: [await transcript("a", "Session A opened the policy.")], judge: gate };
+    expect(await auto(root, state, { ...mine, writers: [busy], now: later(0) })).toMatchObject({ action: "run" });
+    expect(others).toMatchObject([{ action: "coalesced" }, { action: "coalesced" }]);
+    expect(markers.map((marker) => marker.mode)).toEqual([0o600, 0o600]);
+    expect(markers.map((marker) => marker.text).join()).toContain("Session B decided to keep the retry limit.");
+    expect(markers.map((marker) => marker.text).join()).not.toContain(secret);
+
+    expect(author.prompts).toHaveLength(2);
+    for (const said of ["Session A opened", "Session B decided", "Session C moved"]) expect(author.prompts[1]).toContain(said);
+    expect(author.prompts[1]).not.toContain(secret);
+    const decisions = (await readLedger(state, root)).filter((entry): entry is Extract<LedgerEntry, { kind: "decision" }> => entry.kind === "decision" && entry.action === "run");
+    expect(["b", "c"]).toContain(decisions[1]?.session);
+    expect(decisions[1]?.signals.newActivityBytes).toBeGreaterThan(6000);
+    expect(await waits()).toEqual([]);
+    // It has been seen, so the same activity asks for nothing at the next stop.
+    expect(await auto(root, state, { session: "b", activityText: piped, now: later(30) })).toMatchObject({ reason: "no source or activity change since the last check" });
+
+    // A marker that no run was left to use waits for the next one, also when that one is for another session.
+    const running = (await acquireLock(path.join(state, hash(root) + ".auto.lock"), 60_000))!;
+    await auto(root, state, { session: "b", activityText: piped + turn(`Session B went on. ${"b".repeat(3000)}`), now: later(31) });
+    await running.release();
+    expect(await auto(root, state, { ...mine, writers: [author], now: later(60) })).toMatchObject({ action: "run" });
+    expect(author.prompts[2]).toContain("Session B went on.");
+  }, 30_000);
 
   it("serves every host repository, measures sliding activity from the last record seen, and rebuilds for another base", async () => {
     const root = await fixture();
