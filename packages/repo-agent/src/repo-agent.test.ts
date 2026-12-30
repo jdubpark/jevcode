@@ -464,6 +464,19 @@ process.stdin.on('end', () => {
     }
   });
 
+  it("counts the scan for links toward the time limit, and stops it when cancelled", async () => {
+    const root = await fixture();
+    const record = await fakeOpenCode({ "meta/muse-spark-1.3#high": "{\"finished\":true}" });
+    // A checkout whose files take three seconds to list.
+    await writeFile(path.join(path.dirname(record), "bin/git"), `#!/bin/sh\ncase "$*" in *ls-files*) exec sleep 3;; esac\nPATH='${originalPath ?? ""}' exec git "$@"\n`, { mode: 0o700 });
+    const attempt = { repo: root, prompt: "inspect", model: "meta/muse-spark-1.3", variant: "high" };
+    const started = Date.now();
+    await expect(runOpenCode({ ...attempt, timeoutMs: 200 })).rejects.toThrow("Briefing timed out");
+    await expect(runOpenCode({ ...attempt, signal: AbortSignal.timeout(200) })).rejects.toThrow("Briefing cancelled");
+    expect(Date.now() - started).toBeLessThan(3000);
+    await expect(readFile(record, "utf8")).rejects.toThrow();
+  }, 15_000);
+
   it("stops the writer when auto is terminated, and records what it had used", async () => {
     const root = await fixture();
     await writeFile(path.join(root, "src/auth/policy.ts"), "export const allowed = () => true;\n");

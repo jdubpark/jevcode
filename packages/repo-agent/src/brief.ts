@@ -63,6 +63,7 @@ const add = <T extends JevUsage>(a: T | null, b: T | null): T | null => {
     ...(left.cacheWrite !== undefined || right.cacheWrite !== undefined ? { cacheWrite: (left.cacheWrite ?? 0) + (right.cacheWrite ?? 0) } : {}),
   } as T;
 };
+export const TIMED_OUT = "Briefing timed out; no successful checkpoint was saved.";
 export const CANCELLED = "Briefing cancelled; no successful checkpoint was saved.";
 const repairable = (error: unknown): boolean => error instanceof Error && (error.name === "ZodError" || error.message.startsWith("Brief cites"));
 // Another writer cannot fix a moving checkout or a cancellation.
@@ -108,7 +109,7 @@ export async function generateBrief(options: GenerateOptions): Promise<GenerateR
       if (next) options.log(`${writer.id} did not produce a valid brief; trying ${next.id}…`);
     }
   }
-  if (Date.now() >= options.deadline) throw new Error("Briefing timed out; no successful checkpoint was saved.");
+  if (Date.now() >= options.deadline) throw new Error(TIMED_OUT);
   throw new Error(`No validated brief was produced (${failures.join("; ") || "no writer available"}); no checkpoint was saved.`);
 }
 
@@ -119,7 +120,7 @@ async function writeWith(writer: Writer, options: GenerateOptions, spent: Spent)
   let brief: Brief | undefined;
   const call = async (text: string): Promise<unknown> => {
     const remaining = options.deadline - Date.now();
-    if (remaining <= 0) throw new Error("Briefing timed out; no successful checkpoint was saved.");
+    if (remaining <= 0) throw new Error(TIMED_OUT);
     spent.writer = writer.id;
     spent.model = writer.model;
     spent.attempts += 1;
