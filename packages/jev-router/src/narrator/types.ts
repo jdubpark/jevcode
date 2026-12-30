@@ -37,7 +37,8 @@ export interface SessionStoryInput {
   recentSteps: { id: string; headline: string }[];
   decisions: { id: string; title: string; status: SessionDecisionStatus; answer: string | null }[];
   /** `stepId` is the latest test step; the model cites it as `t1`. */
-  tests: { passed: number; failed: number; stepId: string } | null;
+  /** `failedRuns`: the test commands that failed in their last run and reported no failing test. */
+  tests: { passed: number; failed: number; failedRuns?: number; stepId: string } | null;
   touchedComponents: { id: string; name: string }[];
 }
 

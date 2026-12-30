@@ -1,5 +1,7 @@
 import { useState, type ReactNode } from "react";
 
+import { commandEndedInFailure } from "@jevcode/contracts";
+
 import { decisionComponents } from "../../layout/brief-decisions.js";
 import type { SelectionId, TraceIndex } from "../../layout/trace-index.js";
 import {
@@ -15,6 +17,8 @@ import {
   pickGraphic,
   shortenTitle,
   signalMeta,
+  testsPhrase,
+  testsSpec,
   type Chapter,
   type DecisionDetail,
   type Finding,
@@ -31,7 +35,6 @@ import { DiffBar } from "../graphics/DiffBar.js";
 import { DurationBar } from "../graphics/DurationBar.js";
 import { ForkGlyph } from "../graphics/ForkGlyph.js";
 import { Graphic } from "../graphics/Graphic.js";
-import { TestDots } from "../graphics/TestDots.js";
 import type { IconName } from "../icons/icon-names.js";
 import { Icon } from "../icons/Icon.js";
 import { CATEGORY_ICON, KIND_ICON, ROLE_ICON, SIGNAL_ICON } from "../icons/kind-icons.js";
@@ -215,8 +218,7 @@ function Failures({ failures, total }: { failures: readonly TestFailureSummary[]
 
 function durationEnd(step: Step): "none" | "bad_dot" | "exit_x" {
   if ((step.kind === "test" || step.kind === "check") && step.status === "failed") return "bad_dot";
-  const exit = step.command?.exitCode ?? null;
-  return step.kind === "command" && exit !== null && exit > 0 ? "exit_x" : "none";
+  return step.kind === "command" && step.command !== undefined && commandEndedInFailure(step.command) ? "exit_x" : "none";
 }
 
 function Row({
@@ -263,12 +265,16 @@ function Row({
   );
 }
 
+function testsMetric({ passed, failed, skipped }: { passed: number; failed: number; skipped: number }): string {
+  return `${passed}/${passed + failed + skipped}`;
+}
+
 /** A command, test or check as evidence rows: the run (DurationBar, exit) and its test counts (TestDots, passed/total). */
 function RunRows({ step, onSelect }: { step: Step; onSelect?: Select }) {
   const command = step.command === undefined ? displayUntrusted(step.headline) : displayUntrusted(normalizeCommand(step.command.command));
   const exit = step.command === undefined ? "" : exitLabel(step.command.exitCode);
-  const tests = step.tests;
-  const total = tests === undefined ? 0 : tests.passed + tests.failed + tests.skipped;
+  // A run that reported no test has no row of counts.
+  const tests = step.tests === undefined ? null : testsSpec(step);
   const select = onSelect === undefined ? undefined : () => onSelect(step.id);
   return (
     <>
@@ -288,21 +294,13 @@ function RunRows({ step, onSelect }: { step: Step; onSelect?: Select }) {
         metric={exit !== "" ? exit : step.durationMs === null ? "" : formatDuration(step.durationMs)}
         onClick={select}
       />
-      {tests === undefined ? null : (
+      {tests === null ? null : (
         <Row
           icon="test"
-          label={displayUntrusted(tests.runner ?? "tests")}
+          label={displayUntrusted(step.tests?.runner ?? "tests")}
           mono
-          graphic={
-            <TestDots
-              size="sm"
-              label={`${tests.passed} passed, ${tests.failed} failed`}
-              passed={tests.passed}
-              failed={tests.failed}
-              skipped={tests.skipped}
-            />
-          }
-          metric={`${tests.passed}/${total}`}
+          graphic={<Graphic spec={tests} size="sm" label={testsPhrase(tests)} />}
+          metric={testsMetric(tests)}
           onClick={select}
         />
       )}
@@ -558,7 +556,7 @@ function sessionStats(session: TraceSession): SessionStats {
   if (cached !== undefined) return cached;
   const stats: SessionStats = { commands: 0, failedCommands: 0, edits: 0, added: 0, removed: 0, lastTests: undefined };
   for (const step of session.steps) {
-    if (step.tests !== undefined) stats.lastTests = step;
+    if (testsSpec(step) !== null) stats.lastTests = step;
     if (step.command !== undefined) {
       stats.commands += 1;
       if (step.status === "failed") stats.failedCommands += 1;
@@ -592,7 +590,7 @@ function SessionSummary({ session, onSelect }: { session: TraceSession; onSelect
   const active = signals.filter((signal) => signal.active);
   const inactive = signals.filter((signal) => !signal.active);
   const stats = sessionStats(session);
-  const tests = stats.lastTests?.tests;
+  const tests = stats.lastTests === undefined ? null : testsSpec(stats.lastTests);
   return (
     <>
       <section className={styles.section} aria-label="Session">
@@ -640,14 +638,13 @@ function SessionSummary({ session, onSelect }: { session: TraceSession; onSelect
           graphic={stats.edits > 0 ? <DiffBar size="xs" added={stats.added} removed={stats.removed} label={`+${stats.added} −${stats.removed}`} /> : null}
           metric={String(stats.edits)}
         />
-        {tests === undefined ? null : (
+        {tests === null ? null : (
           <Row
             icon="test"
             label="Tests"
-            graphic={
-              <TestDots size="sm" label={`${tests.passed} passed, ${tests.failed} failed`} passed={tests.passed} failed={tests.failed} skipped={tests.skipped} />
-            }
-            metric={`${tests.passed}/${tests.passed + tests.failed + tests.skipped}`}
+            title={testsPhrase(tests)}
+            graphic={<Graphic spec={tests} size="sm" label={testsPhrase(tests)} />}
+            metric={stats.lastTests?.command?.testsStopped ? "failed" : testsMetric(tests)}
           />
         )}
       </Section>

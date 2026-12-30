@@ -160,6 +160,16 @@ describe("Frame", () => {
     expect(within(group).getByText("14").className).toBe(styles.passCount);
   });
 
+  it("does not call a failed run all passed", () => {
+    const session = structuredClone(oauthCanvasSession());
+    for (const step of session.steps) if (step.tests !== undefined) Object.assign(step.tests, { passed: 15, failed: 0, failures: [] });
+    const { view } = renderFrame(session, (frame) => frame.selId === "unit:oauth-linking-test-failure");
+    const text = screen.getByRole("group").textContent;
+    expect(text).toContain("Run failed");
+    expect(text).not.toContain("All passed");
+    expect(view.container.querySelector('[data-state="run_failed"]')).not.toBeNull();
+  });
+
   it("puts the tests card's duration bar in the graphic part and ends a failed run in a red dot", () => {
     const { view } = renderFrame(oauthCanvasSession(), (frame) => frame.selId === "unit:oauth-linking-test-failure");
     const dot = view.container.querySelector('[data-end="bad_dot"]');

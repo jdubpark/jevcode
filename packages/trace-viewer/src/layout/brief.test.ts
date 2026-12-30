@@ -1,7 +1,7 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 
-import { foldRows, type TraceSession } from "../model/index.js";
+import { foldRows, pickGraphic, type TraceSession } from "../model/index.js";
 import { arbTraceSession } from "../test-support/arbitraries.js";
 import { buildSession } from "../test-support/session-builder.js";
 import { TraceBuilder, testMeta } from "../test-support/trace-builder.js";
@@ -72,6 +72,25 @@ describe("buildBrief (spec §3.3, §8.4)", () => {
     const session = fold(b, "completed");
     const identity = buildBrief(session, buildTraceIndex(session)).changes.find((change) => change.unitId === "unit:cu_identity");
     expect(identity).toMatchObject({ added: 41, removed: 12, tests: { passed: 14, failed: 1 }, attention: true });
+  });
+
+  it.each([
+    ["failed before it reported any test", 0],
+    ["failed although its counts pass", 5],
+  ])("shows that the unit's last test run %s", (_name, passed) => {
+    const b = new TraceBuilder();
+    b.agent({ type: "agent_started", prompt: "p" });
+    b.fact(hunk("tests/a.test.ts", 5, 0));
+    for (const [count, exitCode, id] of [[5, 0, "val_1"], [passed, 1, "val_2"]] as const) {
+      b.agent({ type: "command_started", command: "pnpm test" });
+      b.agent({ type: "command_completed", command: "pnpm test", exitCode, stdout: "", stderr: "" });
+      b.fact({ type: "test_result", runner: "vitest", command: "pnpm test", passed: count, failed: 0, skipped: 0, failures: [], exitCode });
+      b.validation({ id, kind: "test", command: "pnpm test", status: exitCode > 0 ? "failed" : "passed", passed: count, failed: 0, skipped: 0 });
+    }
+    b.unit({ id: "cu_tests", category: "tests", status: "failed", files: ["tests/a.test.ts"], validationResults: ["val_1", "val_2"] });
+    const session = fold(b, "completed");
+    expect(buildBrief(session, buildTraceIndex(session)).changes).toMatchObject([{ tests: { passed, failed: 0, runFailed: true } }]);
+    expect(pickGraphic(session.chapters[0]!, session)).toEqual({ kind: "tests", passed, failed: 0, skipped: 0, runFailed: true });
   });
 
   it("gives a shared failing run's counts only to the unit that owns its outcome", () => {

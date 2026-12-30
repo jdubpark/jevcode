@@ -1,4 +1,4 @@
-import type { EvidenceFact, TestFailure } from "@jevcode/contracts";
+import { commandEndedInFailure, type EvidenceFact, type TestFailure } from "@jevcode/contracts";
 
 import { redactText } from "../redactor.js";
 import {
@@ -309,19 +309,25 @@ export function parseTestOutput(
   return ran.size === 0 ? null : { runner: [...ran].join(", "), ...total, failures };
 }
 
-export interface TestCollectorOptions extends CollectorOptions {}
+export interface TestCollectorOptions extends CollectorOptions {
+  /** Whether a command is known to run tests. One that gave a result before is, whatever it is called. */
+  isTestCommand?: (command: string) => boolean;
+}
 
 export interface TestCollector {
   readonly sink: FactSink;
   readonly facts: readonly EvidenceFact[];
   // sourceCallId: the agent call whose output this is (command_completed.callId).
   // exitCode: that call's exit code; a negative one means the agent gave none.
+  // commandFailed: the agent program reports the command as failed, whatever its exit code.
+  // A test command that failed without a result gives a fact without any test. Other output without one gives null.
   collect(
     text: string,
     command: string,
     runner?: TestRunnerName,
     sourceCallId?: string,
     exitCode?: number,
+    commandFailed?: true,
   ): EvidenceFact | null;
 }
 
@@ -331,6 +337,7 @@ export function createTestCollector(
 ): TestCollector {
   const cfg = resolveCollectorConfig(repoPath, opts);
   const ctx: CollectorContext = cfg.ctx;
+  const runnerByCommand = new Map<string, string>();
   return {
     sink: cfg.sink,
     get facts(): readonly EvidenceFact[] {
@@ -342,9 +349,15 @@ export function createTestCollector(
       runner?: TestRunnerName,
       sourceCallId?: string,
       exitCode?: number,
+      commandFailed?: true,
     ): EvidenceFact | null {
-      const parsed = parseTestOutput(text, runner);
-      if (!parsed) return null;
+      let parsed = parseTestOutput(text, runner);
+      if (parsed === null) {
+        const known = runnerByCommand.get(command) ?? (opts.isTestCommand?.(command) ? "unknown" : undefined);
+        if (known === undefined || !commandEndedInFailure({ exitCode, commandFailed })) return null;
+        parsed = { runner: known, passed: 0, failed: 0, skipped: 0, failures: [] };
+      }
+      runnerByCommand.set(command, parsed.runner);
       const fact: EvidenceFact = {
         type: "test_result",
         repoId: ctx.repoId,
@@ -356,6 +369,7 @@ export function createTestCollector(
         skipped: parsed.skipped,
         failures: parsed.failures,
         ...(exitCode !== undefined && exitCode >= 0 ? { exitCode } : {}),
+        ...(commandFailed ? { commandFailed } : {}),
         ...(sourceCallId !== undefined && sourceCallId !== "" ? { sourceCallId } : {}),
         ts: cfg.now(),
       };

@@ -1,5 +1,4 @@
 import {
-  testRunOutcome,
   type ChangeUnit,
   type Citation,
   type Component,
@@ -19,8 +18,10 @@ import {
   agentEventLabel,
   clampMeta,
   componentIdForPath,
+  replacesRun,
   runKey,
   stepHeadline,
+  testsSpec,
   truncateMiddle,
   type OverviewModel,
   type Step,
@@ -101,9 +102,9 @@ export function repoRelative(repoRoot: string, path: string): string {
  */
 export function latestTestRuns(session: TraceSession): Step[] {
   return lastTestRuns(
-    session.steps.filter((step) => step.tests !== undefined && step.status !== "running"),
+    session.steps.filter((step) => testsSpec(step) !== null && step.status !== "running"),
     runKey,
-    (step) => (step.tests === undefined || step.status === "failed" ? "failed" : testRunOutcome(step.tests)),
+    replacesRun,
   ).sort((a, b) => a.firstSeq - b.firstSeq);
 }
 
@@ -276,6 +277,7 @@ export function narratorHeadline(step: Step, sources: ReadonlyMap<number, string
     ...(text !== undefined ? { text } : {}),
     ...(tests !== undefined ? { tests: { passed: tests.passed, failed: tests.failed, skipped: tests.skipped } } : {}),
     ...(step.command !== undefined ? { exitCode: step.command.exitCode } : {}),
+    ...(step.command?.testsStopped ? { testsStopped: true } : {}),
     ...(step.decision !== undefined ? { decisionTitle: redact(step.decision.title) } : {}),
     ...(step.guardrail !== undefined ? { clampIds: step.guardrail.clampIds } : {}),
   });
@@ -317,14 +319,14 @@ export function sessionStoryInput(
   recent.reverse();
   const runs = latestTestRuns(session);
   const lastRun = runs.at(-1);
+  const failedRuns = runs.filter((step) => testsSpec(step)?.runFailed).length;
   const tests =
     lastRun === undefined
       ? null
       : {
-          ...runs.reduce(
-            (sum, step) => ({ passed: sum.passed + (step.tests?.passed ?? 0), failed: sum.failed + (step.tests?.failed ?? 0) }),
-            { passed: 0, failed: 0 },
-          ),
+          passed: runs.reduce((sum, step) => sum + (step.tests?.passed ?? 0), 0),
+          failed: runs.reduce((sum, step) => sum + (step.tests?.failed ?? 0), 0),
+          ...(failedRuns > 0 ? { failedRuns } : {}),
           stepId: lastRun.id,
         };
   const names = session.overview?.componentById;
@@ -383,6 +385,13 @@ function citable(id: string): boolean {
   return id.length > 0 && id.length <= CITATION_ID_MAX;
 }
 
+function testsSentence({ passed, failed, failedRuns = 0 }: NonNullable<SessionStoryInput["tests"]>): string {
+  const counts = `Latest tests: ${passed} passed, ${failed} failed`;
+  if (failedRuns === 0) return `${counts}.`;
+  if (passed + failed > 0) return `${counts}, and ${plural(failedRuns, "test run")} failed without a failing test.`;
+  return `The latest ${failedRuns === 1 ? "test run" : `${failedRuns} test runs`} failed before any test passed or failed.`;
+}
+
 /** Factual sentences from rule-based data; every citation names an id the session holds. */
 export function ruleStory(
   session: TraceSession,
@@ -415,7 +424,7 @@ export function ruleStory(
   }
   if (input.tests !== null) {
     sentences.push({
-      text: `Latest tests: ${input.tests.passed} passed, ${input.tests.failed} failed.`,
+      text: testsSentence(input.tests),
       citations: [{ kind: "step", id: input.tests.stepId }],
     });
   }

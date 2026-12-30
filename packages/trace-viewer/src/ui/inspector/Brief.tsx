@@ -7,6 +7,7 @@ import {
   displayUntrusted,
   formatDuration,
   overviewStatusOf,
+  testsPhrase,
   type OverviewModel,
   type Chapter,
   type Step,
@@ -195,7 +196,7 @@ function ChangeRow({ change, session, index, onSelect }: { change: BriefChange; 
   const parts = [title];
   if (files.length > 0) parts.push(files.length === 1 ? "1 file" : `${files.length} files`);
   parts.push(`+${change.added} −${change.removed}`);
-  if (change.tests !== null) parts.push(`${change.tests.passed} passed, ${change.tests.failed} failed`);
+  if (change.tests !== null) parts.push(testsPhrase(change.tests));
   if (change.attention) parts.push("needs attention");
   // The tooltip names the files in play (the context rail's list before D-3).
   const tooltip = [
@@ -217,7 +218,7 @@ function ChangeRow({ change, session, index, onSelect }: { change: BriefChange; 
         <span className={styles.diff}>
           <DiffBar size="xs" added={change.added} removed={change.removed} />
         </span>
-        {tally === null ? <span /> : <TestDots size="xs" passed={tally.passed} failed={tally.failed} skipped={0} />}
+        {tally === null ? <span /> : <TestDots size="xs" passed={tally.passed} failed={tally.failed} skipped={0} runFailed={change.tests?.runFailed} />}
         {change.attention ? <Icon name="flag" size={14} className={styles.flag} /> : <span />}
       </button>
     </li>

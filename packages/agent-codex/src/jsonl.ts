@@ -288,6 +288,7 @@ function mapCommandCompleted(
       command,
       // -1 means Codex reported no exit code; readers show it as unknown.
       exitCode: item.exit_code ?? -1,
+      ...(item.status === "failed" ? { commandFailed: true } : {}),
       stdout: output,
       stderr: "",
       ts: ctx.now(),

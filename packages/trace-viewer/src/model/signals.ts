@@ -351,7 +351,9 @@ const claimContradicted: SignalRule & { readonly id: "claim_contradicted" } = {
         severity: "critical",
         headline: "Claim contradicted by tests",
         reason: `The agent said "${text}" but ${failed.target ?? "the latest run"} had ${
-          tests.failed > 0 ? `${tests.failed} failing test${tests.failed === 1 ? "" : "s"}` : "a non-zero exit"
+          tests.failed > 0
+            ? `${tests.failed} failing test${tests.failed === 1 ? "" : "s"}`
+            : (failed.command?.exitCode ?? 0) > 0 ? "a non-zero exit" : "a failed run"
         }.`,
         stepIds: sortStepIds([step.id, failed.id], stepById),
         chapterIds: chaptersOfRun(failed),

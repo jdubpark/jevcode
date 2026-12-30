@@ -101,7 +101,7 @@ the same on an item's `item.started` and `item.completed`.
 | `thread.started` | none (thread id captured internally. Exposed via `CodingAgentAdapter.getThreadId()` and surfaced on the desktop session state as `agentThreadId`) |
 | `turn.started` | none |
 | `item.started` `command_execution` | `command_started {command, callId}` |
-| `item.completed` `command_execution` (completed/failed) | `command_completed {command, callId, exitCode: exit_code ?? -1, stdout: aggregated_output, stderr: ""}` (`-1` means Codex reported no exit code) |
+| `item.completed` `command_execution` (completed/failed) | `command_completed {command, callId, exitCode: exit_code ?? -1, stdout: aggregated_output, stderr: ""}` (`-1` means Codex reported no exit code), with `commandFailed: true` when the status is `failed` |
 | `item.completed` `command_execution` (declined) | `approval_requested {command, callId, rationale: output or "declined by codex approval policy"}` |
 | `item.started` `mcp_tool_call` | `tool_started {tool: server.tool, callId, input: JSON(arguments)}` |
 | `item.completed` `mcp_tool_call` | `tool_completed {tool: server.tool, callId, output: JSON(result \| error)}` |

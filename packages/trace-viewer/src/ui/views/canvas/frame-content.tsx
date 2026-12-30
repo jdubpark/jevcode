@@ -6,6 +6,7 @@ import {
   displayUntrusted,
   formatDuration,
   formatOffset,
+  testsSpec,
   type GraphicSpec,
   type Level,
   type Step,
@@ -15,7 +16,6 @@ import { DiffBar } from "../../graphics/DiffBar.js";
 import { DurationBar } from "../../graphics/DurationBar.js";
 import { Graphic } from "../../graphics/Graphic.js";
 import { compactCount } from "../../graphics/scales.js";
-import { TestDots } from "../../graphics/TestDots.js";
 import { Icon } from "../../icons/Icon.js";
 import { KIND_ICON } from "../../icons/kind-icons.js";
 import styles from "./Frame.module.css";
@@ -138,8 +138,9 @@ function OptionFork({ spec }: { spec: Extract<GraphicSpec, { kind: "fork" }> }):
 
 function StepGraphic({ step }: { step: Step }): React.JSX.Element | null {
   let graphic: React.JSX.Element | null = null;
-  if (step.tests !== undefined) {
-    graphic = <TestDots size="xs" passed={step.tests.passed} failed={step.tests.failed} skipped={step.tests.skipped} />;
+  const tests = testsSpec(step);
+  if (tests !== null) {
+    graphic = <Graphic spec={tests} size="xs" />;
   } else if (step.edit !== undefined) {
     graphic = <DiffBar size="xs" added={step.edit.added} removed={step.edit.removed} />;
   }
@@ -195,8 +196,8 @@ function StepList({ steps }: { steps: readonly Step[] }): React.JSX.Element {
 
 /** The chapter's last owned test or check run (the one its TestDots summarize), else the last shared one. */
 function testRunOf({ frame, ctx, model }: BodyProps): Step | undefined {
-  const own = model.steps.filter((step) => step.tests !== undefined).at(-1);
-  return own ?? frameSteps(frame, ctx).filter((step) => step.tests !== undefined).at(-1);
+  const own = model.steps.filter((step) => testsSpec(step) !== null).at(-1);
+  return own ?? frameSteps(frame, ctx).filter((step) => testsSpec(step) !== null).at(-1);
 }
 
 /** Spec §7.12 DurationBar: a failed test or check ends in a red dot. */
@@ -208,7 +209,7 @@ function TestsGraphic({ spec, run, nowMs }: { spec: Extract<GraphicSpec, { kind:
   return (
     <>
       <div className={styles.graphic} data-part="graphic" data-graphic="tests">
-        <TestDots size="sm" passed={spec.passed} failed={spec.failed} skipped={spec.skipped} />
+        <Graphic spec={spec} size="sm" />
       </div>
       <div className={styles.result}>
         {spec.failed > 0 ? (
@@ -216,6 +217,8 @@ function TestsGraphic({ spec, run, nowMs }: { spec: Extract<GraphicSpec, { kind:
             <span className={styles.big}>{spec.failed}</span>{" "}
             <span className={styles.bigWord}>failed</span>
           </>
+        ) : spec.runFailed ? (
+          <span className={styles.bigWord}>Run failed</span>
         ) : (
           <span className={styles.passWord}>All passed</span>
         )}
@@ -369,7 +372,7 @@ function LooseBody({ frame, ctx, model }: BodyProps): React.JSX.Element {
       <div className={styles.row}>
         <StepGraphic step={step} />
         <span className={styles.spacer} />
-        {graphic.failed > 0 ? <span className={styles.failed}>{`${graphic.failed} failed`}</span> : null}
+        {graphic.failed > 0 ? <span className={styles.failed}>{`${graphic.failed} failed`}</span> : graphic.runFailed ? <FailedWord /> : null}
         <Icon name="check" size={12} className={styles.passMark} />
         <span className={styles.passCount}>{graphic.passed}</span>
       </div>

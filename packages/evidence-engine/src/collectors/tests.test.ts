@@ -470,6 +470,21 @@ describe("createTestCollector", () => {
     expect(JSON.stringify(fact)).toContain("expected 1");
   });
 
+  it("records a test command that failed without a result as a run that reported no test", () => {
+    const collector = createTestCollector("/repo", { repoId: "repo-1", sessionId: "sess-1", isTestCommand: (command) => command === "pnpm test" });
+    const broken = "failed to load config from /repo/vitest.config.ts\n";
+    const none = { type: "test_result", passed: 0, failed: 0, skipped: 0, failures: [] };
+    expect(collector.collect(broken, "pnpm test", undefined, "c1", 1)).toMatchObject({ ...none, runner: "unknown", exitCode: 1, sourceCallId: "c1" });
+    expect(collector.collect("", "pnpm test", undefined, "c2", -1, true)).toMatchObject({ ...none, commandFailed: true });
+    // A command is known as a test command once it gave a result, and its runner with it.
+    expect(collector.collect(broken, "make check", undefined, "c3", 2)).toBeNull();
+    collector.collect(VITEST_ALL_GREEN, "make check", undefined, "c4", 0);
+    expect(collector.collect(broken, "make check", undefined, "c5", 2)).toMatchObject({ ...none, runner: "vitest", exitCode: 2 });
+    // Without a failure there is nothing to report.
+    expect(collector.collect(broken, "pnpm test", undefined, "c6", 0)).toBeNull();
+    expect(collector.collect(broken, "pnpm test", undefined, "c7", -1)).toBeNull();
+  });
+
   it("does not emit for unparseable output", () => {
     const collector = createTestCollector("/repo", {
       repoId: "repo-1",

@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-import { CommandIdSchema } from "./agent-events.js";
+import { CommandFailedSchema, CommandIdSchema } from "./agent-events.js";
 
 export const SymbolKindSchema = z.enum([
   "function",
@@ -112,6 +112,7 @@ export const EvidenceFactSchema = z.discriminatedUnion("type", [
     failures: z.array(TestFailureSchema),
     // Exit code of the command that printed the result. Absent when unknown.
     exitCode: z.number().int().nonnegative().optional(),
+    commandFailed: CommandFailedSchema,
     sourceCallId: z.string().min(1).optional(),
   }),
   z.object({
@@ -120,6 +121,7 @@ export const EvidenceFactSchema = z.discriminatedUnion("type", [
     command: z.string().min(1),
     commandId: CommandIdSchema,
     exitCode: z.number().int(),
+    commandFailed: CommandFailedSchema,
     isDestructive: z.boolean(),
     sourceCallId: z.string().min(1).optional(),
   }),
@@ -134,20 +136,42 @@ export type EvidenceFact = z.infer<typeof EvidenceFactSchema>;
 
 export type EvidenceFactType = EvidenceFact["type"];
 
-/** A test run failed when a test failed, when it lists a failure, or when its command exited with an error. */
-export function testRunFailed(run: {
-  failed: number;
-  failures: readonly unknown[];
-  exitCode?: number | undefined;
-}): boolean {
-  return run.failed > 0 || run.failures.length > 0 || (run.exitCode ?? 0) > 0;
+interface CommandEnd {
+  exitCode?: number | null | undefined;
+  commandFailed?: true | undefined;
 }
+
+/** A command failed when the agent program reports that it did, or when it ended with a known code other than 0. */
+export function commandEndedInFailure(end: CommandEnd): boolean {
+  return end.commandFailed === true || (end.exitCode ?? 0) > 0;
+}
+
+/** A test run failed when a test failed, when it lists a failure, or when its command failed. */
+export function testRunFailed(run: CommandEnd & { failed: number; failures: readonly unknown[] }): boolean {
+  return run.failed > 0 || run.failures.length > 0 || commandEndedInFailure(run);
+}
+
+type TestRunResult = Parameters<typeof testRunFailed>[0] & { passed: number };
 
 /**
  * What a test run showed. "skipped" means that it ran no test: such a run proves nothing and
  * leaves an earlier failure standing. Every reader of a test_result decides with this function.
  */
-export function testRunOutcome(run: Parameters<typeof testRunFailed>[0] & { passed: number }): "passed" | "failed" | "skipped" {
+export function testRunOutcome(run: TestRunResult): "passed" | "failed" | "skipped" {
   if (testRunFailed(run)) return "failed";
   return run.passed > 0 ? "passed" : "skipped";
+}
+
+/** The run failed before it reported any test, for example because its configuration does not load. How many tests fail is not known. */
+export function testRunStopped(run: TestRunResult & { skipped: number }): boolean {
+  return testRunFailed(run) && run.passed + run.failed + run.skipped + run.failures.length === 0;
+}
+
+/**
+ * Whether a later run takes the place of the last result of the same command. A run that ran no test never does. One that
+ * failed before it reported any test shows that a pass no longer holds, but not which of the failing tests it knows still fail.
+ */
+export function replacesTestRun<T extends TestRunResult & { skipped: number }>(run: T, last: T): boolean {
+  if (testRunOutcome(run) === "skipped") return false;
+  return !testRunStopped(run) || !testRunFailed(last) || testRunStopped(last);
 }

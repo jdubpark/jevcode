@@ -220,7 +220,7 @@ type NormalizedAgentEvent =
   | { type: "tool_started"; sessionId: string; callId?: string; tool: string; input: string; ts: string }
   | { type: "tool_completed"; sessionId: string; callId?: string; tool: string; output: string; ts: string }
   | { type: "command_started"; sessionId: string; callId?: string; command: string; commandId?: string; ts: string }
-  | { type: "command_completed"; sessionId: string; callId?: string; command: string; commandId?: string; exitCode: number; stdout: string; stderr: string; ts: string }
+  | { type: "command_completed"; sessionId: string; callId?: string; command: string; commandId?: string; exitCode: number; commandFailed?: true; stdout: string; stderr: string; ts: string }
   | { type: "file_read"; sessionId: string; path: string; ts: string }
   | { type: "file_changed"; sessionId: string; callId?: string; path: string; ts: string }            // claim; evidence engine confirms
   | { type: "approval_requested"; sessionId: string; callId?: string; command: string; commandId?: string; rationale: string; ts: string }
@@ -254,10 +254,12 @@ type EvidenceFact =
       added: { name: string; version: string }[]; removed: { name: string; version: string }[]; ts: string }
   | { type: "test_result"; repoId: string; sessionId: string; runner: string; command: string; commandId?: string;
       passed: number; failed: number; skipped: number; failures: TestFailure[];
+      exitCode?: number;                  // optional; the command's exit code when known
+      commandFailed?: true;               // the agent program reported the command as failed
       sourceCallId?: string;              // optional; callId of the agent command that produced it
       ts: string }
   | { type: "command_executed"; repoId: string; sessionId: string; command: string; commandId?: string; exitCode: number;
-      isDestructive: boolean;
+      commandFailed?: true; isDestructive: boolean;
       sourceCallId?: string;              // optional
       ts: string }
   | { type: "revert_detected"; repoId: string; sessionId: string; files: string[]; ts: string };
@@ -437,7 +439,8 @@ Node types: `Task`, `ChangeUnit`, `File`, `Symbol`, `Dependency`, `Decision`, `V
 ### 6.3 Validation / Failure extraction
 
 - `test_result` facts → `Validation` rows keyed by `runner+commandId+ts` (`command` in place of a missing id), plus `Failure` rows per failing test.
-- A run is failed, passed or skipped (`testRunOutcome` in contracts), and storage, clustering and the trace viewer use that one rule. It failed when a test failed, when it lists a failure, or when its command exited with a known non-zero code. It is skipped when it ran no test. A skipped run reaches no unit, so it neither clears a failure nor validates anything.
+- A run is failed, passed or skipped (`testRunOutcome` in contracts), and storage, clustering and the trace viewer use that one rule. It failed when a test failed, when it lists a failure, or when its command failed: the agent program reported it as failed (`commandFailed`), or it exited with a known non-zero code. Either wins over counts that pass. It is skipped when it ran no test. A skipped run reaches no unit, so it neither clears a failure nor validates anything.
+- A test command that failed without printing a result is a failed run that reported no test (`testRunStopped`), for example because its configuration does not load. It takes the place of an earlier pass of the command, and never of failing tests that an earlier run named (`replacesTestRun`). No number of failing tests is stored or shown for it.
 - Run attachment works per idle bucket and compares 500ms batch windows, not sequence numbers, so reordering facts within a bucket changes nothing (§6.1). Runs are taken in window order, and every run in a window is decided from earlier windows only.
   - Every run that ran a test, passing or failing, reaches the units with a file changed in its range. Failing runs are scoped the same way as passing ones.
   - If the run's command (the trimmed command string) already ran earlier in the bucket, the range is the windows after the previous run of any command, up to and including the run's own window.
@@ -459,7 +462,7 @@ Node types: `Task`, `ChangeUnit`, `File`, `Symbol`, `Dependency`, `Decision`, `V
 | FileWatcher | chokidar on repo root | `file_changed` | 300ms debounce, ignores `.git`, `node_modules` and what Git ignores (untracked files that match an ignore rule are not opened or reported), does not follow links, drop policy merges same-file |
 | SymbolCollector (worker) | tree-sitter parse of changed files | `symbol_delta` | vs. base parse snapshot, signature hash identity |
 | DependencyCollector | `package.json` (+ `pnpm-lock.yaml`/`yarn.lock`/`package-lock.json` for resolution) | `dependency_change` | lockfile-only changes → still emit, guardrail suppresses UI |
-| TestCollector | PTY + command log parsing (vitest/jest/pytest/go test formats) | `test_result` | regex suite v0, runner registry for extension; adds up every summary of every runner in the output (`runner` lists them), reads `pnpm -r` output per package, counts a suite that cannot load as one failure; the summary decides the counts, and a heading never raises them; the raw output gives the counts only, and the failures are read from it after each package's whole output is redacted; `go test` without `-v` lists no passed test, so a passed package counts as one; `exitCode` = the call's exit code when known; `sourceCallId` = the agent call's `callId` |
+| TestCollector | PTY + command log parsing (vitest/jest/pytest/go test formats) | `test_result` | regex suite v0, runner registry for extension; adds up every summary of every runner in the output (`runner` lists them), reads `pnpm -r` output per package, counts a suite that cannot load as one failure; the summary decides the counts, and a heading never raises them; the raw output gives the counts only, and the failures are read from it after each package's whole output is redacted; `go test` without `-v` lists no passed test, so a passed package counts as one; `exitCode` = the call's exit code when known, and `commandFailed` when the agent program reported the call as failed; a test command that failed without a result gives a fact with every count at zero, where a test command is one that the trace viewer's `commandKind` knows or one that gave a result earlier in the session; `sourceCallId` = the agent call's `callId` |
 | CommandCollector | PTY log | `command_executed` | destructive classifier (§8.3.1); `sourceCallId` = the agent call's `callId` |
 | RevertDetector | reflog entries added during the session | `revert_detected` | A reset, or a checkout of a commit, that left commits behind. Lists the files of those commits that are gone from the folder. One fact per entry |
 
@@ -582,7 +585,7 @@ Drilldown chain is enforced by compiler output, not by user navigation: `ChangeO
 ### 9.6 SurfaceManager (stability engine)
 
 - Surfaces have ids = `changeunit:<id>` | `decision:<id>` | `validation:<ts>` | `timeline` | `terminal` | `completion` (the completion summary surface emitted when the agent finishes).
-- The completion summary shows each test command's last run once, and a failure card for each run that still fails, with that run's own runner, command and exit code. A failure stands until its own command passes (§6.3), and the number of failing tests is the number that run reported, also when it named fewer. When a different test command passed later, the card says so in words. An earlier run of the same command is history: it stays in the trace and is not counted. The trace viewer uses the same rule: a run that is still going, was cut off or left no result replaces nothing.
+- The completion summary shows each test command's last run once, and a failure card for each run that still fails, with that run's own runner, command and exit code. A failure stands until its own command passes (§6.3), and the number of failing tests is the number that run reported, also when it named fewer. When a different test command passed later, the card says so in words. A run that failed without a failing test is counted on its own, and its card says whether it reported any test. An earlier run of the same command is history: it stays in the trace and is not counted. The trace viewer uses the same rule: a run that is still going, was cut off or left no result replaces nothing.
 - Accept changes stores a `changes_accepted {changeUnitIds}` telemetry row and nothing else. The summary says how many change units are accepted. One that changes after that is not accepted any more.
 - Rules:
   - Minimum lifetime 8s.
@@ -618,7 +621,7 @@ interface StartSessionInput {
 
 Codex adapter responsibilities: PTY lifecycle, JSONL parse (or transcript normalization fallback), event mapping (spike artifact), approval flow, interrupt/resume, and exit handling. Plus auth error surfacing (missing login → surface actionable FailureAnalysis instead of silent hang).
 
-Each Codex process (`exec` or `exec resume`) is one turn: the adapter mints a `turnId` (`turn_<32 hex>`) and stamps it on every event of that process. Call events carry `callId = ${turnId}:${item.id}`, shared by a call's start and completion, and `reasoning` items map to `agent_reasoning`. Interrupt, steer and stop emit `agent_interrupted` instead of `agent_failed` (§3.1). A missing Codex exit code is stored as `-1` and means unknown.
+Each Codex process (`exec` or `exec resume`) is one turn: the adapter mints a `turnId` (`turn_<32 hex>`) and stamps it on every event of that process. Call events carry `callId = ${turnId}:${item.id}`, shared by a call's start and completion, and `reasoning` items map to `agent_reasoning`. Interrupt, steer and stop emit `agent_interrupted` instead of `agent_failed` (§3.1). A missing Codex exit code is stored as `-1` and means unknown. An item with status `failed` sets `commandFailed`, whatever its exit code.
 
 ## 11. Storage (`packages/storage`)
 

@@ -1,5 +1,6 @@
 import {
   matchDestructive,
+  testRunStopped,
   type EvidenceFact,
   type TraceRow,
   type ValidationResult,
@@ -67,9 +68,11 @@ function foldCallFact(state: FoldState, turn: TurnDraft, ctx: RowContext, fact: 
   if (step.seqs[0] !== ctx.seq) addRowToStep(state, step, ctx, true);
   else step.evidenceSeqs.push(ctx.seq);
   state.evidence.stepByEvidenceSeq.set(ctx.seq, step);
+  if (fact.commandFailed && step.command !== undefined) step.command.commandFailed = true;
   if (fact.type !== "test_result") return;
   state.capabilities.add("test_results");
-  step.tests = {
+  if (testRunStopped(fact) && step.command !== undefined) step.command.testsStopped = true;
+  else step.tests = {
     runner: fact.runner,
     passed: fact.passed,
     // Results stored before 2026-12-30 can list failures and still count none.
