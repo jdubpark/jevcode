@@ -228,8 +228,8 @@ describe("PipelineRuntime collects evidence for the agent's turns only", () => {
     const session = await mockSession(root, git("rev-parse", "HEAD"));
     const shown = async () => {
       await session.runtime.showExactDiff("sess-1", ["src/a.ts"]);
-      const spec = session.db.listUiSnapshots("sess-1").find((snapshot) => snapshot.surfaceId.startsWith("diff"))?.spec as { elements: Record<string, { props: { diff: string } }> };
-      const diff = Object.values(spec.elements)[0]?.props.diff ?? "";
+      const spec = session.db.listUiSnapshots("sess-1").find((snapshot) => snapshot.surfaceId.startsWith("diff"))?.spec;
+      const diff = Object.values(spec?.elements ?? {}).map((element) => String(element.props?.["diff"] ?? "")).join("");
       const count = (side: "+" | "-") => diff.split("\n").filter((line) => line.startsWith(side) && !line.startsWith(side.repeat(3))).length;
       const rows = session.db.listEvents("sess-1", { limit: 1_000 }).filter((row) => isTraceRowType(row.type))
         .map(({ seq, type, ts, payloadJson }) => ({ seq, type, ts, payload: JSON.parse(payloadJson) as unknown }) as TraceRow);
