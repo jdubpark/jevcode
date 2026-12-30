@@ -2,6 +2,7 @@ import { mkdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import { clean, replaceFile } from "./io.js";
+import { withLock } from "./lock.js";
 
 /** Whether automatic briefs work at all. One file for every checkout, because a broken provider fails them all. */
 const HealthSchema = z.object({
@@ -23,20 +24,22 @@ async function readHealth(directory: string): Promise<Health> {
   catch { return { version: 1, failures: 0, since: null, lastError: null, lastSuccess: null }; }
 }
 
-async function saveHealth(directory: string, health: Health): Promise<void> {
+/** Runs in different checkouts end at the same time, and each counts from what the last one wrote. */
+async function updateHealth(directory: string, change: (health: Health) => Health): Promise<void> {
   await mkdir(directory, { recursive: true, mode: 0o700 });
-  await replaceFile(healthPath(directory), JSON.stringify(health));
+  await withLock(`${healthPath(directory)}.lock`, async () => {
+    await replaceFile(healthPath(directory), JSON.stringify(change(await readHealth(directory))));
+  });
 }
 
 export async function recordSuccess(directory: string, now: Date): Promise<void> {
-  await saveHealth(directory, { version: 1, failures: 0, since: null, lastError: null, lastSuccess: now.toISOString() });
+  await updateHealth(directory, () => ({ version: 1, failures: 0, since: null, lastError: null, lastSuccess: now.toISOString() }));
 }
 
 /** A checkout that moved and a cancelled run say nothing about the provider or the settings. */
 export async function recordFailure(directory: string, error: string, now: Date): Promise<void> {
   if (/changed during|cancelled/.test(error)) return;
-  const health = await readHealth(directory);
-  await saveHealth(directory, { ...health, failures: health.failures + 1, since: health.since ?? now.toISOString(), lastError: clean(error).slice(0, 400) });
+  await updateHealth(directory, (health) => ({ ...health, failures: health.failures + 1, since: health.since ?? now.toISOString(), lastError: clean(error).slice(0, 400) }));
 }
 
 const minute = (iso: string): string => `${iso.slice(0, 16).replace("T", " ")} UTC`;

@@ -138,3 +138,12 @@ export function testRunFailed(run: {
 }): boolean {
   return run.failed > 0 || run.failures.length > 0 || (run.exitCode ?? 0) > 0;
 }
+
+/**
+ * What a test run showed. "skipped" means that it ran no test: such a run proves nothing and
+ * leaves an earlier failure standing. Every reader of a test_result decides with this function.
+ */
+export function testRunOutcome(run: Parameters<typeof testRunFailed>[0] & { passed: number }): "passed" | "failed" | "skipped" {
+  if (testRunFailed(run)) return "failed";
+  return run.passed > 0 ? "passed" : "skipped";
+}

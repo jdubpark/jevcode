@@ -3,6 +3,7 @@ import {
   EvidenceFactSchema,
   NormalizedAgentEventSchema,
   SemanticEventSchema,
+  testRunOutcome,
   type ChangeCategory,
   type ChangeUnit,
   type Decision,
@@ -527,7 +528,8 @@ function fileScope(fact: EvidenceFact): string | null {
     case "revert_detected":
       return fact.files.join("\u0000");
     case "test_result":
-      return `${fact.runner}\u0000${fact.command}`;
+      // A run that ran no test must not replace the result of one that did.
+      return testRunOutcome(fact) === "skipped" ? null : `${fact.runner}\u0000${fact.command}`;
     case "command_executed":
       return null;
   }

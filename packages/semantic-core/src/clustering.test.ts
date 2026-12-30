@@ -485,6 +485,20 @@ describe("clustering: validation and failure attachment", () => {
     const fix = seq({ fact: hunk("src/price.ts", tsOf(0, 20)), factId: "fix", seq: 3, batchId: 40 });
     expect(statuses([edit, red(0, 2), fix, green(0, 4, "pnpm test:other")])).toMatchObject({ "src/price.ts": "validated" });
   });
+
+  it("does not let a run that ran no test clear a failure or validate a unit", () => {
+    const edit = seq({ fact: hunk("src/price.ts", tsOf(0, 0)), factId: "edit", seq: 1, batchId: 0 });
+    const red = seq({ fact: testResult(tsOf(0, 10), { failed: 1 }), factId: "red", seq: 2, batchId: 20 });
+    const fix = seq({ fact: hunk("src/price.ts", tsOf(0, 20)), factId: "fix", seq: 3, batchId: 40 });
+    const skipped = seq({ fact: testResult(tsOf(0, 30), { skipped: 1 }), factId: "skipped", seq: 4, batchId: 60 });
+    const green = seq({ fact: testResult(tsOf(0, 40), { passed: 1 }), factId: "green", seq: 5, batchId: 80 });
+    const status = (...facts: SequencedFact[]) => run(facts).units.map((unit) => unit.status);
+
+    expect(status(edit, skipped)).toEqual(["detected"]);
+    expect(status(edit, red, skipped)).toEqual(["failed"]);
+    expect(status(edit, red, fix, skipped)).toEqual(["failed"]);
+    expect(status(edit, red, fix, skipped, green)).toEqual(["validated"]);
+  });
 });
 
 describe("clustering: passing-run attachment (SPEC 6.3)", () => {

@@ -32,8 +32,9 @@ DeepSeek alone; `--runner codex` keeps the original Codex runner (`exec`,
 `--ignore-user-config`, `--ephemeral`, `--sandbox read-only`, `--output-schema`).
 `--model` and `--variant` override the selected runner's model. The model time
 limit is 600 seconds, configurable with `--timeout`; schema repairs, fallback
-writers and evidence repairs share that budget. Cancellation and timeout
-terminate the process group. Raw agent transcripts are not printed.
+writers and evidence repairs share that budget, and so does the scan for links
+before each OpenCode attempt. Cancellation and timeout terminate the process
+group. Raw agent transcripts are not printed.
 
 `--base` is an exact commit-to-working-tree comparison. Resolve a merge base
 yourself if that is the desired scope. The default is HEAD: only uncommitted
@@ -132,8 +133,8 @@ to `auto.log` in the state directory. Each run takes the cheapest exit
 available:
 
 1. Skip with no model call when HEAD, `git status` and the size and mtime of
-   dirty paths match the last check, and the session transcript grew by less
-   than 2 KiB since then. Small turns add up across checks.
+   dirty paths match the last check, no other brief was stored since, and the
+   session transcript grew by less than 2 KiB. Small turns add up across checks.
 2. Skip with no model call when the source matches the last brief, the last
    brief is younger than the debounce window and the change is small, or the
    previous automatic run failed within that window. A run that failed because
@@ -155,7 +156,9 @@ available:
    the claim check covers the merged brief. The checkout is polled every 15
    seconds while the writer runs. When something moved, the freshness check runs,
    and the writer is stopped only when HEAD or collected source changed. Staging
-   files, a database or a lockfile does not stop it.
+   files, a database or a lockfile does not stop it. The same check runs once
+   more after the claim check, right before the brief is saved. A run that was
+   cancelled, or that lost its lock, saves nothing.
 
 The configured base moves with every push, pull or rebase. That alone does not
 force a run: the debounce and the gate decide as usual, and the ledger says that
@@ -176,7 +179,9 @@ One run per checkout holds a lock. The lock file is linked into place fully
 written and records its owner's PID and the owner's own expiry, refreshed at
 each pass (the writer timeout plus five minutes); a lock whose owner is gone,
 that expired, or that is unreadable is reclaimed, since PIDs are reused after a
-crash or reboot. A trigger that arrives meanwhile leaves a marker, and the
+crash or reboot. Only one of the runs that find a stale lock can replace it, and
+a run whose lock was taken over stops its writer. A trigger that arrives
+meanwhile leaves a marker, and the
 active run re-checks once before it exits, without the debounce. A marker left
 during that re-check stays for the next run. A missing transcript counts as no
 activity. Writer processes run
@@ -200,7 +205,9 @@ exclude rules are used. Every field is optional:
 `base` is `merge-base` (the merge base with the upstream default branch, or HEAD on
 the default branch itself), `head` (uncommitted work only), or a revision.
 `jevcode show` prints the latest brief below one line that says how old it is and
-how many source files changed since. `jevcode status` prints global settings,
+how many source files changed since. The brief records the state of the checkout
+it was written for, so a manual brief never inherits the "up to date" mark of an
+automatic one. `jevcode status` prints global settings,
 tuning and recent decisions, the writer tokens of all checkouts in the last day
 and week, and whether the API key is visible. Neither command calls a model.
 
@@ -210,7 +217,9 @@ failed in a row, counted over all checkouts), `since`, `lastError` and
 `lastSuccess`. From three failures in a row, `jevcode show` and `jevcode status`
 start with a warning and the last error. One successful brief clears it. Skips, a
 checkout that moved during the run and a cancelled run do not count. A wrapper
-that starts the hook can read this file to show the same warning.
+that starts the hook can read this file to show the same warning. Runs in
+different checkouts take turns to update it (`health.json.lock`), so each failure
+counts.
 
 Automatic runs read the session transcript's tail, not its beginning, so a long
 live session contributes its recent activity.
@@ -378,8 +387,8 @@ not the last human review; it does not advance the Git diff base or retain old
 source text. `--no-state` disables reads and writes. `--state-dir` overrides the
 directory and must be outside the target repository. Delete that repository's
 checkpoint to reset its history. Atomic writes and a per-checkout lock prevent
-partially written or older reports replacing newer state. A stale `.lock` after
-a machine crash must be removed after confirming no run is active.
+partially written or older reports replacing newer state. A `.lock` file left by
+a crash names its owner and expiry, and the next run replaces it.
 
 The collector reuses `codebase-map` and `evidence-engine` for layout, import
 resolution and redaction. JavaScript/TypeScript have static import edges;

@@ -959,6 +959,8 @@ export function clusterSession(input: SessionInput): SemanticProjection {
 
   const runsByBucket = new Map<number, TestRun[]>();
   for (const testRun of runs.values()) {
+    // A run that ran no test reaches no unit: it proves nothing and clears no failure.
+    if (testRun.validation.status === "skipped") continue;
     const bucketRuns = runsByBucket.get(testRun.bucketIndex) ?? [];
     bucketRuns.push(testRun);
     runsByBucket.set(testRun.bucketIndex, bucketRuns);

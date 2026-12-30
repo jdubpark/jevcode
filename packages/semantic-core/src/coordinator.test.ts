@@ -43,6 +43,14 @@ describe("mergeSameFileFacts", () => {
     ];
     expect(mergeSameFileFacts(entries)).toHaveLength(2);
   });
+
+  it("keeps a failed run beside a later run of the command that ran no test", () => {
+    const entries: SequencedFact[] = [
+      { fact: testResult(tsOf(0), { failed: 1 }), factId: "f1", seq: 1, batchId: 0 },
+      { fact: testResult(tsOf(0), { skipped: 1 }), factId: "f2", seq: 2, batchId: 0 },
+    ];
+    expect(mergeSameFileFacts(entries)).toEqual(entries);
+  });
 });
 
 describe("PipelineCoordinator batching", () => {

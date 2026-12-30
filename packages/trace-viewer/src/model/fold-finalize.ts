@@ -1,4 +1,4 @@
-import type { AgentState } from "@jevcode/contracts";
+import { testRunOutcome, type AgentState } from "@jevcode/contracts";
 
 import { isTurnClosed, missingEvidence, noiseOf, ownsRunOutcome, problemsOf } from "./classify.js";
 import { buildChapter } from "./fold-chapters.js";
@@ -66,12 +66,14 @@ export interface FinalizeOptions {
 
 function settledStatus(draft: StepDraft): StepStatus {
   if (draft.command === undefined) return draft.status;
-  if (draft.tests !== undefined && draft.tests.failed > 0) return "failed";
   const exitCode = draft.command.exitCode;
+  if (draft.tests !== undefined) {
+    const outcome = testRunOutcome({ ...draft.tests, exitCode: exitCode ?? undefined });
+    return outcome === "failed" ? "failed" : outcome === "passed" ? "ok" : "unknown";
+  }
   if (exitCode !== null && exitCode > 0) return "failed";
-  if (exitCode === 0) return "ok";
-  // exit -1 (Codex gave none) or no exit code: known only through a clean test result.
-  return draft.tests !== undefined && draft.tests.passed > 0 ? "ok" : "unknown";
+  // exit -1 (Codex gave none) or no exit code: not known.
+  return exitCode === 0 ? "ok" : "unknown";
 }
 
 function headlineOf(draft: StepDraft): string {

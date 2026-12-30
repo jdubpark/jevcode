@@ -6,7 +6,7 @@ import path from "node:path";
 import { isSecretName } from "@jevcode/codebase-map";
 import { listRepoFiles } from "@jevcode/codebase-map/node";
 import { isSecretPath } from "@jevcode/evidence-engine/redactor";
-import { CANCELLED, type Writer, type WriterUsage } from "./brief.js";
+import { CANCELLED, TIMED_OUT, type Writer, type WriterUsage } from "./brief.js";
 import type { AutoConfig } from "./config.js";
 import { NESTED_ENV } from "./io.js";
 import { BRIEF_JSON_SCHEMA } from "./report.js";
@@ -66,7 +66,7 @@ function runProcess(options: ProcessOptions): Promise<void> {
       // group escalation before reporting cancellation, even after leader exit.
       killed = setTimeout(() => { kill("SIGKILL"); escalated = true; finish(); }, 2_000);
     };
-    const timer = setTimeout(() => stop("Briefing timed out; no successful checkpoint was saved."), options.timeoutMs);
+    const timer = setTimeout(() => stop(TIMED_OUT), options.timeoutMs);
     const abort = () => stop(CANCELLED);
     options.signal?.addEventListener("abort", abort, { once: true });
     if (options.onStdout) child.stdout?.on("data", options.onStdout);
@@ -124,21 +124,32 @@ export const READ_RULES: ReadRules = Object.fromEntries([
   ...SECRET_NAMES.flatMap((name) => [name, name.toUpperCase()]).flatMap((name) => [[name, "deny"], [name.startsWith("*") ? name : `*/${name}`, "deny"]]),
 ]);
 
+/** Files checked at the same time: a large checkout has 100,000 of them. */
+const LINK_CHECKS = 64;
+
 /**
  * OpenCode checks the path a model asks for, not where it leads. Deny each link in the checkout
  * that leaves it or ends at a secret file, as evidence collection does.
  */
-export async function linkRules(repo: string): Promise<ReadRules> {
+async function linkRules(repo: string, signal: AbortSignal): Promise<ReadRules> {
   const root = await realpath(repo);
-  const rules: ReadRules = {};
-  for (const file of await listRepoFiles(root)) {
+  const denied = async (file: string): Promise<boolean> => {
     const absolute = path.join(root, file);
-    if (!(await lstat(absolute).then((info) => info.isSymbolicLink(), () => false))) continue;
+    if (!(await lstat(absolute).then((info) => info.isSymbolicLink(), () => false))) return false;
     const target = path.relative(root, await realpath(absolute).catch(() => path.dirname(root)));
-    if (target !== ".." && !target.startsWith(`..${path.sep}`) && !isSecretPath(target) && !isSecretName(target)) continue;
-    // JavaScript moves an all-digit key in front of the "*" rule, where it has no effect.
-    const name = /^\d+$/.test(file) ? `${file.slice(0, -1)}?` : file;
-    for (const pattern of [name, `*/${name}`, `${name}/*`, `*/${name}/*`]) rules[pattern] = "deny";
+    return target === ".." || target.startsWith(`..${path.sep}`) || isSecretPath(target) || isSecretName(target);
+  };
+  const rules: ReadRules = {};
+  const files = await listRepoFiles(root, signal);
+  for (let from = 0; from < files.length; from += LINK_CHECKS) {
+    signal.throwIfAborted();
+    const batch = files.slice(from, from + LINK_CHECKS);
+    const results = await Promise.all(batch.map(denied));
+    for (const file of batch.filter((_, index) => results[index])) {
+      // JavaScript moves an all-digit key in front of the "*" rule, where it has no effect.
+      const name = /^\d+$/.test(file) ? `${file.slice(0, -1)}?` : file;
+      for (const pattern of [name, `*/${name}`, `${name}/*`, `*/${name}/*`]) rules[pattern] = "deny";
+    }
   }
   return rules;
 }
@@ -317,11 +328,18 @@ export function openCodeRunArgs(options: { repo: string; model: string; variant?
 
 /** Muse Spark and DeepSeek run through OpenCode with only the supplied read-only agent config. */
 export async function runOpenCode(options: OpenCodeOptions): Promise<{ value: unknown; usage: WriterUsage | null }> {
+  const timeoutMs = options.timeoutMs ?? 600_000;
+  const deadline = Date.now() + timeoutMs;
+  const expired = AbortSignal.timeout(timeoutMs);
+  const signal = options.signal ? AbortSignal.any([options.signal, expired]) : expired;
   const temporary = await mkdtemp(path.join(tmpdir(), "jevcode-opencode-"));
   try {
-    const env = childEnvironment(openCodeEnvironment(temporary, await linkRules(options.repo)));
+    const links = await linkRules(options.repo, signal).catch((error: unknown) => {
+      throw signal.aborted ? new Error(options.signal?.aborted ? CANCELLED : TIMED_OUT) : error;
+    });
+    const env = childEnvironment(openCodeEnvironment(temporary, links));
     const command = resolveOpenCodeCommand(env);
-    const major = await detectOpenCodeMajor(command, env, options.signal);
+    const major = await detectOpenCodeMajor(command, env, signal);
     // run appends piped stdin to the message, so the full assignment never touches argv or disk.
     const args = openCodeRunArgs({ repo: options.repo, model: options.model, variant: options.variant, major });
     const chunks: Buffer[] = [];
@@ -330,7 +348,7 @@ export async function runOpenCode(options: OpenCodeOptions): Promise<{ value: un
     // A stopped, failed or unusable run still used the tokens of the steps it finished.
     const spent = (error: unknown): never => { throw Object.assign(error as Error, { usage: events().usage }); };
     await runProcess({
-      command, args, cwd: options.repo, input: options.prompt, timeoutMs: options.timeoutMs ?? 600_000, signal: options.signal,
+      command, args, cwd: options.repo, input: options.prompt, timeoutMs: deadline - Date.now(), signal: options.signal,
       env,
       onStdout: (chunk) => { bytes += chunk.length; if (bytes <= 32 * 1024 * 1024) chunks.push(chunk); },
       exitMessage: (code) => `OpenCode exited with code ${String(code)} for ${options.model}. Check opencode auth and the model name; no checkpoint was saved.`,

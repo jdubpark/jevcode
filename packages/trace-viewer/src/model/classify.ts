@@ -1,3 +1,5 @@
+import { testRunOutcome } from "@jevcode/contracts";
+
 import { normalizeCommand } from "./format.js";
 import { clampMeta, READ_TOOL, severityRank } from "./registry.js";
 import {
@@ -14,6 +16,11 @@ import {
 
 function isRun(step: Step): boolean {
   return step.kind === "command" || step.kind === "test" || step.kind === "check";
+}
+
+/** The run ran no test, so it says nothing about an earlier result. */
+export function ranNoTest(step: Step): boolean {
+  return step.tests !== undefined && testRunOutcome({ ...step.tests, exitCode: step.command?.exitCode ?? undefined }) === "skipped";
 }
 
 /** Equal, or one path ends with the other at a segment boundary (a runner may report absolute paths). */
