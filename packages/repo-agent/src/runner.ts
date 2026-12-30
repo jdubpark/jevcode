@@ -3,6 +3,7 @@ import { accessSync, constants, statSync } from "node:fs";
 import { lstat, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
+import type { Writable } from "node:stream";
 import { isSecretName } from "@jevcode/codebase-map";
 import { listRepoFiles } from "@jevcode/codebase-map/node";
 import { isSecretPath } from "@jevcode/evidence-engine/redactor";
@@ -38,10 +39,20 @@ function childEnvironment(extra: Record<string, string> = {}): NodeJS.ProcessEnv
   return { ...env, [NESTED_ENV]: "1", ...extra };
 }
 
-/** Runs one provider process in its own group; cancellation and timeout terminate every descendant. */
+/**
+ * Starts the provider in the place of this shell, beside a watcher in the same process group. Only this process holds
+ * the other end of the watcher's pipe, so the group is killed when this process ends in any way: a brief that nobody
+ * can store any more is not written. A line on the pipe sends the watcher away.
+ */
+const WATCHED = `{ trap '' TERM; read -r _ || kill -KILL 0; } <&3 >/dev/null 2>&1 & exec "$@" 3<&-`;
+
+/** Runs one provider process in its own group; cancellation, timeout and the end of this process terminate every descendant. */
 function runProcess(options: ProcessOptions): Promise<void> {
   return new Promise<void>((resolve, reject) => {
-    const child = spawn(options.command, options.args, { cwd: options.cwd, env: options.env, stdio: ["pipe", options.onStdout ? "pipe" : "ignore", "pipe"], detached: process.platform !== "win32" });
+    const posix = process.platform !== "win32";
+    const [command, args] = posix ? ["/bin/sh", ["-c", WATCHED, "sh", options.command, ...options.args]] : [options.command, options.args];
+    const child = spawn(command, args, { cwd: options.cwd, env: options.env, stdio: ["pipe", options.onStdout ? "pipe" : "ignore", "pipe", "pipe"], detached: posix });
+    const watcher = child.stdio?.[3] as Writable | undefined;
     let reason: string | null = null;
     let killed: ReturnType<typeof setTimeout> | undefined;
     let closed = false;
@@ -52,6 +63,8 @@ function runProcess(options: ProcessOptions): Promise<void> {
       clearTimeout(timer);
       options.signal?.removeEventListener("abort", abort);
       if (reason) reject(new Error(reason));
+      // How the shell reports a command that it cannot find.
+      else if (posix && exitCode === 127) reject(new Error(options.missingMessage));
       else if (exitCode !== 0) reject(new Error(options.exitMessage(exitCode)));
       else resolve();
     };
@@ -59,7 +72,7 @@ function runProcess(options: ProcessOptions): Promise<void> {
       if (reason) return;
       reason = message;
       const kill = (signal: NodeJS.Signals) => {
-        try { if (child.pid && process.platform !== "win32") process.kill(-child.pid, signal); else child.kill(signal); } catch { /* already exited */ }
+        try { if (child.pid && posix) process.kill(-child.pid, signal); else child.kill(signal); } catch { /* already exited */ }
       };
       kill("SIGTERM");
       // A leader can close its pipes while a descendant ignores TERM. Always finish
@@ -74,6 +87,8 @@ function runProcess(options: ProcessOptions): Promise<void> {
     child.stderr?.on("data", () => {});
     child.stdin?.on("error", () => {});
     child.on("error", () => { reason = options.missingMessage; });
+    watcher?.on("error", () => {});
+    child.on("exit", () => watcher?.end("\n"));
     child.on("close", (code) => {
       closed = true;
       exitCode = code;

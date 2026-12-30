@@ -209,23 +209,27 @@ async function main(): Promise<void> {
   };
   const spent = nothingSpent();
   let result: Awaited<ReturnType<typeof generateBrief>>;
-  let checkpoint: Checkpoint;
   try {
     result = await generateBrief({
       context, prompt, writers, deadline: started + timeout * 1000, signal: abort.signal,
       judge: values["no-verify"] ? null : jevFromEnv(), verifyThreshold: tuning?.verifyThreshold ?? 0.35, spent, log,
     });
-    checkpoint = await checkpointOf(context, result.brief);
+    const checkpoint = await checkpointOf(context, result.brief);
     // The claim check ran after the last freshness check.
-    await assertContextUnchanged(context);
-    if (abort.signal.aborted) throw new Error(CANCELLED);
+    const last = async (): Promise<Checkpoint> => {
+      await assertContextUnchanged(context);
+      if (abort.signal.aborted) throw new Error(CANCELLED);
+      return checkpoint;
+    };
+    await last();
+    await write(values.format === "json" ? JSON.stringify(envelope(checkpoint), null, 2) + "\n" : renderCheckpoint(checkpoint));
+    // Printed first: a brief that cannot be stored is still worth reading.
+    if (!values["no-state"]) await saveCheckpoint(stateDir, context.repo, last);
   } catch (error) {
     await record({ error: error instanceof Error && error.name !== "ZodError" ? clean(error.message).slice(0, 500) : "invalid report", writer: spent.writer, model: spent.model, attempts: spent.attempts, writerUsage: foldWriterUsage(spent.usage) }).catch(() => {});
     throw error;
   } finally { process.removeListener("SIGINT", cancel); process.removeListener("SIGTERM", cancel); }
-  await write(values.format === "json" ? JSON.stringify(envelope(checkpoint), null, 2) + "\n" : renderCheckpoint(checkpoint));
   if (!values["no-state"]) {
-    await saveCheckpoint(stateDir, checkpoint);
     await recordSuccess(stateDir, new Date());
     await record({ ok: true, writer: result.writer, model: result.model, attempts: result.attempts, writerUsage: foldWriterUsage(result.writerUsage), jevUsage: result.jevUsage, churn: churn(previous?.brief ?? null, result.brief), weakClaims: result.weakClaims, removedClaims: result.removedClaims, unsupportedAtDefault: result.unsupportedAtDefault, removed: result.removed });
   }

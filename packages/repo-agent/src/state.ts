@@ -130,16 +130,21 @@ export async function inheritCheckpoint(directory: string, context: RepoContext,
   };
 }
 
-/** Atomic, per-worktree state; concurrent or older runs cannot overwrite a newer checkpoint, and an inherited one replaces none. */
-export async function saveCheckpoint(directory: string, checkpoint: Checkpoint): Promise<void> {
+/**
+ * Atomic, per-worktree state; concurrent or older runs cannot overwrite a newer checkpoint, and an inherited one
+ * replaces none. `last` makes the last checks and returns what to store, or throws. It runs when nothing but the
+ * write is left to wait for.
+ */
+export async function saveCheckpoint(directory: string, repo: string, last: () => Promise<Checkpoint>): Promise<void> {
   await mkdir(directory, { recursive: true, mode: 0o700 });
-  const target = statePath(directory, checkpoint.repo);
+  const target = statePath(directory, repo);
   await withLock(target + ".lock", async () => {
-    const previous = await readCheckpoint(directory, checkpoint.repo);
+    const previous = await readCheckpoint(directory, repo);
+    const checkpoint = await last();
     if (previous && (checkpoint.inheritedFrom !== undefined || previous.generatedAt > checkpoint.generatedAt)) return;
-    await replaceFile(renderedPath(directory, checkpoint.repo), `Written ${checkpoint.generatedAt}. This is a copy; \`jevcode show\` says how current the brief is.\n\n${renderCheckpoint(checkpoint)}`);
+    await replaceFile(renderedPath(directory, repo), `Written ${checkpoint.generatedAt}. This is a copy; \`jevcode show\` says how current the brief is.\n\n${renderCheckpoint(checkpoint)}`);
     await replaceFile(target, JSON.stringify(checkpoint));
     // Without this pointer the brief is still complete; only a later worktree loses its head start.
-    if (checkpoint.inheritedFrom === undefined) await familyPath(directory, checkpoint.repo).then((file) => replaceFile(file, JSON.stringify({ repo: checkpoint.repo }))).catch(() => {});
+    if (checkpoint.inheritedFrom === undefined) await familyPath(directory, repo).then((file) => replaceFile(file, JSON.stringify({ repo }))).catch(() => {});
   });
 }

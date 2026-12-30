@@ -199,7 +199,7 @@ describe("repository briefing boundary", () => {
     await symlink(root, path.join(state, "alias-to-source"));
     await expect(resolveStateDirectory(path.join(state, "alias-to-source/checkpoints"), root)).rejects.toThrow("outside the target");
     await rm(path.join(state, "alias-to-source"));
-    await saveCheckpoint(state, await checkpointOf(context, valid));
+    await saveCheckpoint(state, root, () => checkpointOf(context, valid));
     const saved = (await readCheckpoint(state, root))!;
     expect(saved.brief.summary).toBe(valid.summary);
     expect(await readCheckpoint(state, root + "-different-worktree")).toBeNull();
@@ -210,8 +210,8 @@ describe("repository briefing boundary", () => {
     // A previous run's removal disclosure is not handed back as an open question.
     const noted = { ...saved, brief: { ...saved.brief, unknowns: ["Is caching intended?", "2 generated entries were removed from changes because the cited evidence did not support them."] } };
     expect(previousContext(noted, since)).toMatchObject({ unknowns: ["Is caching intended?"] });
-    // The checkpoint, its readable copy and the pointer for other worktrees; no temporary file or lock stays behind.
-    expect((await readdir(state)).map((file) => file.replace(/^[0-9a-f]{40}/, "")).sort()).toEqual([".family.json", ".json", ".md"]);
+    // The checkpoint, its readable copy and the pointer for other worktrees; no temporary file stays behind.
+    expect((await readdir(state)).map((file) => file.replace(/^[0-9a-f]{40}/, "")).filter((file) => file !== ".json.lock").sort()).toEqual([".family.json", ".json", ".md"]);
   });
 
   it("honors an explicit commit base and rejects changes outside the final report's citations", async () => {
@@ -524,10 +524,71 @@ setInterval(() => {}, 1000);
     expect((await settled)?.stdout).toContain("failed: Briefing cancelled");
     expect(() => process.kill(pid, 0)).toThrow();
     expect(await readdir(path.join(outside, "tmp"))).toEqual([]);
-    expect((await readdir(state)).filter((file) => file.endsWith(".lock"))).toEqual([]);
     const ledger = (await readFile(path.join(state, (await readdir(state)).find((file) => file.endsWith(".ledger.jsonl"))!), "utf8")).trim().split("\n").map((line) => JSON.parse(line));
     expect(ledger.at(-1)).toMatchObject({ kind: "run", ok: false, attempts: 1, writer: "muse", writerUsage: { input: 700, output: 30 } });
   }, 30_000);
+
+  it.runIf(process.platform === "darwin")("leaves a checkout to a run that is suspended, and ends the writer with a run that is killed", async () => {
+    const root = await fixture();
+    await writeFile(path.join(root, "src/auth/policy.ts"), "export const allowed = () => true;\n");
+    const outside = await mkdtemp(path.join(tmpdir(), "jevcode-owner-"));
+    temporary.push(outside);
+    const [state, writers, go] = ["state", "writers", "go"].map((name) => path.join(outside, name)) as [string, string, string];
+    for (const dir of ["bin", "config"]) await mkdir(path.join(outside, dir));
+    // Notes that it started, and answers once the test says so.
+    await writeFile(path.join(outside, "bin/opencode"), `#!/usr/bin/env node
+if (process.argv.includes('--version')) { console.log('opencode v2.5.1'); process.exit(0); }
+const fs = require('node:fs');
+fs.appendFileSync(${JSON.stringify(writers)}, process.pid + '\\n');
+process.on('SIGTERM', () => {});
+setInterval(() => {
+  if (!fs.existsSync(${JSON.stringify(go)})) return;
+  console.log(JSON.stringify({ type: 'text', part: { text: ${JSON.stringify(JSON.stringify(report()))} } }));
+  process.exit(0);
+}, 20);
+`, { mode: 0o700 });
+    const env = { ...process.env, PATH: `${path.join(outside, "bin")}${path.delimiter}${originalPath ?? ""}`, XDG_CONFIG_HOME: path.join(outside, "config"), JEV_API_KEY: "", TYPESAFE_API_KEY: "" };
+    const cli = new URL("../dist/cli.js", import.meta.url).pathname;
+    const start = () => {
+      const running = exec(process.execPath, [cli, "auto", "--trigger", "host", "--repo", root, "--state-dir", state, "--no-verify"], { env });
+      return { child: running.child, output: running.then(({ stdout }) => stdout, (error: { stdout: string }) => error.stdout) };
+    };
+    const until = async (condition: () => Promise<boolean>) => {
+      for (let attempt = 0; attempt < 400; attempt += 1) {
+        if (await condition()) return;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      throw new Error("The awaited state did not come.");
+    };
+    const started = async () => (await readFile(writers, "utf8").catch(() => "")).split("\n").filter(Boolean).map(Number);
+
+    const both = [start(), start()];
+    const loser = await Promise.race(both.map(async (run, index) => { await run.output; return index; }));
+    expect(await both[loser]!.output).toContain("coalesced: another automatic brief is running");
+    const owner = both[1 - loser]!;
+    await until(async () => (await started()).length === 1);
+    owner.child.kill("SIGSTOP");
+    // What the file says is no longer a claim. A lease would have ended by now.
+    for (const file of (await readdir(state)).filter((name) => name.endsWith(".auto.lock"))) {
+      await writeFile(path.join(state, file), JSON.stringify({ pid: owner.child.pid, token: "expired", expiresAt: 1 }));
+    }
+    expect(await start().output).toContain("coalesced: another automatic brief is running");
+    owner.child.kill("SIGCONT");
+    await writeFile(go, "");
+    expect(await owner.output).toContain("run: full brief written by muse");
+    expect(await started()).toHaveLength(1);
+
+    await rm(go);
+    await writeFile(path.join(root, "src/auth/policy.ts"), "export const allowed = () => null;\n");
+    await rm(path.join(state, (await readdir(state)).find((name) => /^[0-9a-f]{40}\.json$/.test(name))!));
+    const killed = start();
+    await until(async () => (await started()).length === 2);
+    killed.child.kill("SIGKILL");
+    const orphan = (await started())[1]!;
+    await until(async () => { try { process.kill(orphan, 0); return false; } catch { return true; } });
+    await writeFile(go, "");
+    expect(await start().output).toContain("run: full brief written by muse");
+  }, 60_000);
 
   it("opens status and show with the warning when briefs keep failing, also for invalid settings", async () => {
     const root = await fixture();

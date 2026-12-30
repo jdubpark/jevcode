@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, mkdir, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -15,6 +15,7 @@ import { heuristicGate, jevGate, type GateSignals, type JevQuestion, type JevTra
 import { calibrate, churn, DEFAULT_TUNING, readLedger, readTuning, type LedgerEntry } from "./learning.js";
 import { buildPrompt } from "./prompt.js";
 import { BriefSchema, renderBrief, validateBrief, type Brief } from "./report.js";
+import { acquireLock, withLock } from "./lock.js";
 import { checkpointOf, readCheckpoint, saveCheckpoint } from "./state.js";
 
 const exec = promisify(execFile);
@@ -48,6 +49,12 @@ function brief(overrides: Partial<Brief> = {}): Brief {
     diagrams: [{ title: "Request path", kind: "system", mermaid: "flowchart LR\n  API --> Policy", citations: [{ source: "src/api/index.ts", line: 1 }] }],
     ...overrides,
   });
+}
+
+/** Puts another owner's lock file in the place of the one that a run holds. */
+async function takeOver(lock: string): Promise<void> {
+  await writeFile(`${lock}.new`, JSON.stringify({ pid: process.pid, token: "new owner", expiresAt: Date.now() + 60_000 }));
+  await rename(`${lock}.new`, lock);
 }
 
 /** A scripted writer that records every prompt it receives. */
@@ -393,10 +400,9 @@ describe("automatic refresh", () => {
     try { expect(await auto(root, state, {})).toMatchObject({ action: "skip", reason: "inside a briefing run" }); }
     finally { delete process.env.JEVCODE_BRIEFING; }
 
-    const lock = path.join(state, hash(root) + ".auto.lock");
-    await writeFile(lock, JSON.stringify({ pid: process.pid, token: "live", expiresAt: Date.now() + 60_000 }));
+    const running = (await acquireLock(path.join(state, hash(root) + ".auto.lock"), 60_000))!;
     expect(await auto(root, state, {})).toMatchObject({ action: "coalesced" });
-    await rm(lock);
+    await running.release();
     expect(await auto(root, state, { config: { ...config, enabled: false } })).toMatchObject({ action: "disabled", reason: "automatic briefs are disabled globally" });
   });
 
@@ -549,7 +555,6 @@ describe("automatic refresh", () => {
     };
     expect(await auto(root, state, { writers: [waiting], signal: stop.signal, now: later(0) })).toMatchObject({ action: "failed", reason: expect.stringContaining("cancelled") });
     expect((await readLedger(state, root)).at(-1)).toMatchObject({ kind: "run", ok: false, error: expect.stringContaining("cancelled") });
-    await expect(readFile(path.join(state, hash(root) + ".auto.lock"), "utf8")).rejects.toThrow();
     expect(await auto(root, state, { now: later(1) })).toMatchObject({ action: "run" });
   }, 30_000);
 
@@ -566,11 +571,10 @@ describe("automatic refresh", () => {
   });
 
   it("publishes nothing when the run is cancelled, its source changes or its lock is taken over during the claim check", async () => {
-    const newOwner = JSON.stringify({ pid: process.pid, token: "new owner", expiresAt: Date.now() + 60_000 });
     const events: [string, (at: { root: string; lock: string; stop: AbortController }) => unknown][] = [
       ["cancelled", ({ stop }) => stop.abort()],
       ["Source changed during review", ({ root }) => writeFile(path.join(root, "src/auth/policy.ts"), "export const allowed = () => null;\n")],
-      ["another run took over", ({ lock }) => writeFile(lock, newOwner)],
+      ["another run took over", ({ lock }) => takeOver(lock)],
     ];
     for (const [reason, happen] of events) {
       const root = await fixture();
@@ -593,11 +597,10 @@ describe("automatic refresh", () => {
       expect((await readdir(state)).filter((file) => /snapshot|\.md$/.test(file))).toEqual([]);
       expect((await readLedger(state, root)).at(-1)).toMatchObject({ kind: "run", ok: false, error: expect.stringContaining(reason) });
       expect(await healthWarning(state)).toContain("3 runs in a row");
-      expect(await readFile(lock, "utf8").catch(() => null)).toBe(reason === "another run took over" ? newOwner : null);
     }
   }, 30_000);
 
-  it("reclaims stale or unreadable locks and serializes concurrent triggers", async () => {
+  it("ignores the lock files of an older version and serializes concurrent triggers", async () => {
     const root = await fixture();
     const state = await scratch("jevcode-auto-state-");
     await writeFile(path.join(root, "src/auth/policy.ts"), "export const allowed = () => true;\n");
@@ -607,7 +610,6 @@ describe("automatic refresh", () => {
     expect(await auto(root, state, { now: later(0) })).toMatchObject({ action: "run" });
     await writeFile(lock, "12345");
     expect(await auto(root, state, { now: later(1) })).toMatchObject({ action: "skip" });
-    await expect(readFile(lock, "utf8")).rejects.toThrow();
 
     await writeFile(path.join(root, "README.md"), "# Example\n\nRewritten.\n");
     const slow: Writer = { id: "muse", model: "m", run: async () => { await new Promise((resolve) => setTimeout(resolve, 300)); return { value: brief(), usage: null }; } };
@@ -621,7 +623,6 @@ describe("automatic refresh", () => {
     // The coalesced trigger may land before or after the run decision; the run then re-checks and finds nothing new.
     expect(tail.slice(0, 2).sort()).toEqual(["coalesced", "run"]);
     expect(tail.slice(2)).toEqual(["run", "skip"]);
-    await expect(readFile(lock, "utf8")).rejects.toThrow();
   });
 
   it("serves every host repository, measures sliding activity from the last record seen, and rebuilds for another base", async () => {
@@ -683,7 +684,7 @@ describe("automatic refresh", () => {
     await auto(root, state, { now: later(0) });
     const readme = await readFile(path.join(root, "README.md"), "utf8");
     await writeFile(path.join(root, "README.md"), "# Example\n\nTried another design.\n");
-    await saveCheckpoint(state, await checkpointOf(await collectRepository({ repo: root }), brief()));
+    await saveCheckpoint(state, root, async () => checkpointOf(await collectRepository({ repo: root }), brief()));
     // README.md is clean again, so the cheap key equals the one of the automatic brief.
     await writeFile(path.join(root, "README.md"), readme);
     expect(await described(state, root)).toContain("; 1 source file changed since.");
@@ -816,7 +817,7 @@ describe("automatic refresh", () => {
     const events: [string | null, (at: { target: string; lock: string; stop: AbortController }) => unknown][] = [
       ["cancelled", ({ stop }) => stop.abort()],
       ["Source changed during review", ({ target }) => writeFile(path.join(target, "src/auth/policy.ts"), "export const allowed = () => null;\n")],
-      ["another run took over", ({ lock }) => writeFile(lock, JSON.stringify({ pid: process.pid, token: "new owner", expiresAt: Date.now() + 60_000 }))],
+      ["another run took over", ({ lock }) => takeOver(lock)],
       [null, () => {}],
     ];
     for (const [reason, happen] of events) {
@@ -854,6 +855,28 @@ describe("automatic refresh", () => {
     expect(await auto(root, state, { judge: judge({ worthwhile: 0.9 }), now: later(60) })).toMatchObject({ action: "run" });
   }, 30_000);
 
+  it("makes the last checks after it has waited for the stored brief", async () => {
+    const events: [string, (at: { root: string; stop: AbortController }) => unknown][] = [
+      ["cancelled", ({ stop }) => stop.abort()],
+      ["Source changed during review", ({ root }) => writeFile(path.join(root, "src/auth/policy.ts"), "export const allowed = () => null;\n")],
+    ];
+    for (const [reason, happen] of events) {
+      const root = await fixture();
+      const state = await scratch("jevcode-auto-state-");
+      await writeFile(path.join(root, "src/auth/policy.ts"), "export const allowed = () => true;\n");
+      const stop = new AbortController();
+      let running: Promise<unknown> = Promise.resolve();
+      await withLock(path.join(state, hash(root) + ".json.lock"), async () => {
+        running = auto(root, state, { signal: stop.signal, now: later(0) });
+        // Without a claim check the run needs far less than this to reach the lock.
+        await new Promise((resolve) => setTimeout(resolve, 3_000));
+        await happen({ root, stop });
+      });
+      expect(await running).toMatchObject({ action: "failed", reason: expect.stringContaining(reason) });
+      expect(await readCheckpoint(state, root)).toBeNull();
+    }
+  }, 30_000);
+
   it("never answers a request for a base with a brief over another or an unknown one", async () => {
     const root = await fixture();
     const state = await scratch("jevcode-auto-state-");
@@ -865,8 +888,7 @@ describe("automatic refresh", () => {
     await commit(root, "open policy");
     await auto(root, state, { base: parent, now: later(0) });
     // Another run holds the lock, so each request gets what is stored.
-    const lock = path.join(state, hash(root) + ".auto.lock");
-    await writeFile(lock, JSON.stringify({ pid: process.pid, token: "live", expiresAt: Date.now() + 60_000 }));
+    const running = (await acquireLock(path.join(state, hash(root) + ".auto.lock"), 60_000))!;
     expect(await ask("HEAD~1")).toMatchObject({ decision: { action: "coalesced" }, brief: { summary: brief().summary } });
     expect(await ask("HEAD")).toMatchObject({ decision: { action: "coalesced" }, brief: null });
     await expect(ask("missing")).rejects.toMatchObject({ stderr: expect.stringContaining("Check the repository and revision") });
@@ -875,7 +897,7 @@ describe("automatic refresh", () => {
     const { base: _base, ...unknown } = JSON.parse(await readFile(file, "utf8"));
     await writeFile(file, JSON.stringify(unknown));
     expect(await ask("HEAD~1")).toMatchObject({ brief: null });
-    await rm(lock);
+    await running.release();
     expect(await auto(root, state, { base: parent, now: later(1) })).toMatchObject({ action: "run" });
     expect((await readCheckpoint(state, root))?.base).toBe(parent);
   }, 30_000);
