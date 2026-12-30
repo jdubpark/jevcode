@@ -1,5 +1,7 @@
 import { z } from "zod";
 
+import { CommandIdSchema } from "./agent-events.js";
+
 export const SymbolKindSchema = z.enum([
   "function",
   "class",
@@ -103,6 +105,7 @@ export const EvidenceFactSchema = z.discriminatedUnion("type", [
     ...factBase,
     runner: z.string().min(1),
     command: z.string().min(1),
+    commandId: CommandIdSchema,
     passed: z.number().int().nonnegative(),
     failed: z.number().int().nonnegative(),
     skipped: z.number().int().nonnegative(),
@@ -115,6 +118,7 @@ export const EvidenceFactSchema = z.discriminatedUnion("type", [
     type: z.literal("command_executed"),
     ...factBase,
     command: z.string().min(1),
+    commandId: CommandIdSchema,
     exitCode: z.number().int(),
     isDestructive: z.boolean(),
     sourceCallId: z.string().min(1).optional(),

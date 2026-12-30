@@ -17,7 +17,7 @@ import { symbolId } from "@jevcode/contracts/node";
 import { deterministicCategory, isTestPath } from "./categories.js";
 import { hashId } from "./ids.js";
 import type { FailureRecord } from "./persistence.js";
-import { extractTestResult, runsFailedTest } from "./validation.js";
+import { extractTestResult } from "./validation.js";
 
 export interface SequencedFact {
   fact: EvidenceFact;
@@ -38,17 +38,10 @@ interface TestRun {
   bucketIndex: number;
   /** The fact's 500ms batch window. */
   window: number;
-  /** Tells a command's first run in its bucket from a repeat: the trimmed command. */
+  /** Which command it ran: the command's id, or its text for a fact stored without one. */
   command: string;
   failed: boolean;
   hosts: string[];
-}
-
-/** What is left of a failed run. */
-interface StandingRun {
-  failures: FailureRecord[];
-  /** The run failed in a way it did not name, so only its own command can clear it. */
-  unnamed: boolean;
 }
 
 export interface SessionInput {
@@ -727,7 +720,7 @@ export function clusterSession(input: SessionInput): SemanticProjection {
           entry,
           bucketIndex: index,
           window: entry.batchId,
-          command: validation.command.trim(),
+          command: fact.commandId ?? validation.command.trim(),
           failed: validation.status === "failed",
           hosts: [],
         });
@@ -972,19 +965,10 @@ export function clusterSession(input: SessionInput): SemanticProjection {
     bucketRuns.push(testRun);
     runsByBucket.set(testRun.bucketIndex, bucketRuns);
   }
-  // Per unit with a run: what still stands of each failed command. This decides the unit's
-  // status below. A failure stands until its command passes, or until a later run passes the
-  // failing test file by name. An edit changes nothing.
-  const standingFailures = new Map<string, Map<string, StandingRun>>();
-  /** What still stands of a failed command after a passing run. Null when nothing does. */
-  const standingAfter = (passing: TestRun, command: string, standing: StandingRun): StandingRun | null => {
-    if (passing.command === command) return null;
-    const left = standing.failures.filter((failure) => !runsFailedTest(passing.command, failure, command));
-    return left.length === 0 && !standing.unnamed ? null : { ...standing, failures: left };
-  };
-  const clears = (passing: TestRun, id: string): boolean =>
-    [...(standingFailures.get(id) ?? [])].some(([command, standing]) =>
-      (standingAfter(passing, command, standing)?.failures.length ?? -1) < standing.failures.length);
+  // Per unit with a run: the commands whose last run failed. This decides the unit's status
+  // below. Only the same command clears a failure, once it passes: another command may run
+  // fewer tests, or none of the failed ones. An edit changes nothing.
+  const failedCommands = new Map<string, Set<string>>();
   for (const [bucketIndex, bucketRuns] of runsByBucket) {
     const windowFiles = bucketWindowFiles.get(bucketIndex) ?? new Map<number, Set<string>>();
     const runsByWindow = new Map<number, TestRun[]>();
@@ -1027,7 +1011,7 @@ export function clusterSession(input: SessionInput): SemanticProjection {
         // A failing rerun with no edit since the previous run still reaches the latest batch, so a red run is never orphaned.
         return unitsTouching(changed.size > 0 ? changed : filesBetween(latestBatchStart(testRun), testRun.window));
       }
-      return unitsTouching(changed, (id) => clears(testRun, id));
+      return unitsTouching(changed, (id) => failedCommands.get(id)?.has(testRun.command) ?? false);
     };
     for (const window of [...runsByWindow.keys()].sort((a, b) => a - b)) {
       const inWindow = runsByWindow.get(window) ?? [];
@@ -1036,22 +1020,10 @@ export function clusterSession(input: SessionInput): SemanticProjection {
       for (const testRun of [...inWindow].sort((a, b) => Number(a.failed) - Number(b.failed))) {
         const failed = failuresByRun.get(testRun.validation.id) ?? [];
         for (const id of new Set([...testRun.hosts, ...failed.flatMap((failure) => failureHosts.get(failure.id) ?? [])])) {
-          const standing = standingFailures.get(id) ?? new Map<string, StandingRun>();
-          standingFailures.set(id, standing);
-          if (testRun.failed) {
-            // A unit that the run reached through its changes answers for the whole run, another one for its own tests.
-            const reached = testRun.hosts.includes(id);
-            standing.set(testRun.command, {
-              failures: reached ? failed : failed.filter((failure) => failureHosts.get(failure.id)?.includes(id)),
-              unnamed: reached && (failed.length === 0 || testRun.validation.failed !== failed.length),
-            });
-            continue;
-          }
-          for (const [command, run] of [...standing]) {
-            const left = standingAfter(testRun, command, run);
-            if (left === null) standing.delete(command);
-            else standing.set(command, left);
-          }
+          const commands = failedCommands.get(id) ?? new Set<string>();
+          failedCommands.set(id, commands);
+          if (testRun.failed) commands.add(testRun.command);
+          else commands.delete(testRun.command);
         }
       }
     }
@@ -1102,7 +1074,7 @@ export function clusterSession(input: SessionInput): SemanticProjection {
     for (const failure of failures) {
       if (failureHosts.get(failure.id)?.includes(draft.id)) attachedValidations.add(failure.validationId);
     }
-    const standing = standingFailures.get(draft.id);
+    const failed = failedCommands.get(draft.id);
     let status: ChangeUnit["status"] = "detected";
     const filesSuperseded = draft.files.some((file) => supersedeMarkers.has(file));
     const filesReverted = draft.files.some((file) => revertMarkers.has(file));
@@ -1110,8 +1082,8 @@ export function clusterSession(input: SessionInput): SemanticProjection {
       status = "superseded";
     } else if (filesReverted) {
       status = "reverted";
-    } else if (standing !== undefined) {
-      status = standing.size > 0 ? "failed" : "validated";
+    } else if (failed !== undefined) {
+      status = failed.size > 0 ? "failed" : "validated";
     }
     const interfacesChanged: InterfaceChange[] = [];
     for (const name of draft.symbolOrder) {

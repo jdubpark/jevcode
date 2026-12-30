@@ -13,6 +13,11 @@ const call = {
   callId: z.string().min(1).optional(),
 };
 
+// The runtime gives each distinct command of a session its own id, from the command as the agent ran it. Two commands
+// can read the same once their secrets are redacted, so only the id says whether they are the same command. Rows from
+// versions before it have none.
+export const CommandIdSchema = z.string().min(1).optional();
+
 export const AgentInterruptReasonSchema = z.enum(["interrupt", "steer", "stop"]);
 
 export type AgentInterruptReason = z.infer<typeof AgentInterruptReasonSchema>;
@@ -50,12 +55,14 @@ export const NormalizedAgentEventSchema = z.discriminatedUnion("type", [
     ...eventBase,
     ...call,
     command: z.string().min(1),
+    commandId: CommandIdSchema,
   }),
   z.object({
     type: z.literal("command_completed"),
     ...eventBase,
     ...call,
     command: z.string().min(1),
+    commandId: CommandIdSchema,
     exitCode: z.number().int(),
     stdout: z.string(),
     stderr: z.string(),
@@ -78,11 +85,13 @@ export const NormalizedAgentEventSchema = z.discriminatedUnion("type", [
     type: z.literal("test_started"),
     ...eventBase,
     command: z.string().min(1),
+    commandId: CommandIdSchema,
   }),
   z.object({
     type: z.literal("test_completed"),
     ...eventBase,
     command: z.string().min(1),
+    commandId: CommandIdSchema,
     exitCode: z.number().int(),
   }),
   z.object({ type: z.literal("agent_waiting"), ...eventBase }),

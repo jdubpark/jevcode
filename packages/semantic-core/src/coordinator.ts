@@ -529,7 +529,7 @@ function fileScope(fact: EvidenceFact): string | null {
       return fact.files.join("\u0000");
     case "test_result":
       // A run that ran no test must not replace the result of one that did.
-      return testRunOutcome(fact) === "skipped" ? null : `${fact.runner}\u0000${fact.command}`;
+      return testRunOutcome(fact) === "skipped" ? null : `${fact.runner}\u0000${fact.commandId ?? fact.command}`;
     case "command_executed":
       return null;
   }
