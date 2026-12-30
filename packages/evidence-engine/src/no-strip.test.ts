@@ -23,19 +23,20 @@ function expectNoStrip(fact: EvidenceFact | null): void {
 const GIT_RESPONSES: Record<string, string> = {
   "rev-parse --verify -q HEAD": "HEAD\n",
   [STATUS_ARGS.join(" ")]: " M src/app.ts\0",
-  "diff HEAD -- src/app.ts": [
-    "diff --git a/src/app.ts b/src/app.ts",
-    "--- a/src/app.ts",
-    "+++ b/src/app.ts",
-    "@@ -1 +1 @@",
-    "-export const port = 3000;",
-    "+export const port = 8080;",
-    "",
-  ].join("\n"),
-  "diff --numstat HEAD -- src/app.ts": "1\t1\tsrc/app.ts",
 };
 
-const fakeGit: GitExec = async (args) => GIT_RESPONSES[args.join(" ")] ?? "";
+// The counts of every tracked file, then the patches.
+const TRACKED = `1\t1\tsrc/app.ts\0\0${[
+  "diff --git a/src/app.ts b/src/app.ts",
+  "--- a/src/app.ts",
+  "+++ b/src/app.ts",
+  "@@ -1 +1 @@",
+  "-export const port = 3000;",
+  "+export const port = 8080;",
+  "",
+].join("\n")}`;
+
+const fakeGit: GitExec = async (args) => args.includes("--numstat") ? TRACKED : GIT_RESPONSES[args.join(" ")] ?? "";
 
 describe("collector facts survive EvidenceFactSchema.parse unchanged", () => {
   it("detects a field the schema does not declare (control)", () => {
