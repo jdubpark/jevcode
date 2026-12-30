@@ -108,6 +108,14 @@ export class SurfaceManager {
     }
 
     const existing = this.findSurface(input.id);
+    if (input.pinned === true) {
+      // A surface proposed as pinned is the proposer's to keep (an open decision): it is shown beside the others at
+      // once. It does not wait in the one pending slot, where a later proposal would replace it, and it evicts nothing.
+      if (existing !== undefined) return this.updateExisting(existing, input, importance, now);
+      this.insertGenerative(input, importance, now, undefined);
+      this.emit();
+      return { status: "applied", surfaceId: input.id, slot: "generative" };
+    }
     if (existing !== undefined) {
       // Interaction lock and pinning apply to high-importance same-id swaps
       // too: a pinned or actively-viewed surface keeps its spec until the

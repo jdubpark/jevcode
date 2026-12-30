@@ -10,7 +10,7 @@ import type {
   TestMatrixProps,
 } from "@jevcode/contracts";
 
-import { registry, setActionDispatcher } from "./index.js";
+import { CatalogSurface, registry, setActionDispatcher } from "./index.js";
 import { ChangeOverview } from "./components/ChangeOverview.js";
 import { CodeDiff } from "./components/CodeDiff.js";
 import { Decision } from "./components/Decision.js";
@@ -157,6 +157,29 @@ describe("Decision", () => {
     expect(
       screen.getByTestId("choose-explicit_link").getAttribute("aria-pressed"),
     ).toBe("true");
+  });
+
+  it("takes the selection back and says why when the answer is refused", async () => {
+    setActionDispatcher(async () => {
+      throw new Error("This session's agent is no longer running.");
+    });
+    render(<CatalogSurface spec={{ root: "root", elements: { root: { type: "Decision", props, children: [] } } }} />);
+    fireEvent.click(screen.getByTestId("choose-explicit_link"));
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toBe("This session's agent is no longer running."));
+    expect(screen.getByTestId("choose-explicit_link").getAttribute("aria-pressed")).toBe("false");
+    expect(screen.getByTestId("choose-explicit_link").textContent).toBe("Choose");
+  });
+
+  it("offers no answer buttons on a read-only surface", () => {
+    const calls: string[] = [];
+    setActionDispatcher((action) => {
+      calls.push(action);
+    });
+    render(
+      <CatalogSurface readOnly spec={{ root: "root", elements: { root: { type: "Decision", props, children: [] } } }} />,
+    );
+    expect(screen.getByTestId("decision").textContent).toContain("Require explicit linking");
+    expect(screen.getByTestId("decision").querySelectorAll("button")).toHaveLength(0);
   });
 
   it("emits delegate_decision with the decision id", async () => {
