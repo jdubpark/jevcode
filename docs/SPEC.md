@@ -573,6 +573,7 @@ Drilldown chain is enforced by compiler output, not by user navigation: `ChangeO
 ### 9.6 SurfaceManager (stability engine)
 
 - Surfaces have ids = `changeunit:<id>` | `decision:<id>` | `validation:<ts>` | `timeline` | `terminal` | `completion` (the completion summary surface emitted when the agent finishes).
+- The completion summary shows each test command's last run once, and a failure card for each run that still fails, with that run's own runner, command and exit code. A failure stands until its command passes, or until every change unit with the failing file is `validated` by a later run (§6). An earlier run of the same command is history: it stays in the trace and is not counted.
 - Rules:
   - Minimum lifetime 8s.
   - No replacement while the pointer is inside the workspace or within 2s of the last interaction.

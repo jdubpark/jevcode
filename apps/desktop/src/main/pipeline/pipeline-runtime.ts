@@ -1432,8 +1432,6 @@ export class PipelineRuntime {
     return {
       sessionId: session.sessionId,
       facts: session.facts,
-      validations: snapshot.validations,
-      failures: snapshot.failures,
       decisions: snapshot.decisions,
       semanticEvents: snapshot.events,
       graphNodes: snapshot.graphNodes,
