@@ -52,6 +52,7 @@ function stubRuntime(resumable = true): { runtime: PipelineRuntime; calls: StubC
     get: (_target, prop: string) => {
       // Whether the runtime still holds the session's agent: a plain answer, not a recorded call.
       if (prop === "isResumable") return () => resumable;
+      if (prop === "liveView") return () => ({ resumable });
       return (...args: unknown[]) => {
         calls.push({ method: prop, args });
         return Promise.resolve(true);

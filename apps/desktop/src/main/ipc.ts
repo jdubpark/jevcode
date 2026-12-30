@@ -202,8 +202,7 @@ export function registerIpcHandlers(deps: IpcDeps): IpcSessionControl {
     }
   }
 
-  const sessionView = (sessionId: string) =>
-    buildSessionState(deps.db, sessionId, { resumable: deps.runtime.isResumable(sessionId) });
+  const sessionView = (sessionId: string) => buildSessionState(deps.db, sessionId, deps.runtime.liveView(sessionId));
 
   function emitSessionState(sessionId: string): void {
     sendToRenderer(MainToRendererChannels.sessionState, sessionView(sessionId));

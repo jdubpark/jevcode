@@ -335,10 +335,12 @@ export const SecretsViewSchema = z.object({ canSave: z.boolean(), fileUnreadable
 
 /**
  * Desktop-side extension of the contracts session:state payload. baselineMissing: Git could not be read before a turn
- * of the agent, so the person's own earlier edits may be among the changes shown.
+ * of the agent, so the person's own earlier edits may be among the changes shown. finishing: the agent has ended its
+ * turn and its last edits are still being read; the state turns completed or failed once they are.
  */
 export const SessionStatePayloadSchema = ContractSessionStatePayloadSchema.extend({
   baselineMissing: z.boolean().optional(),
+  finishing: z.boolean().optional(),
 });
 
 export type SessionStatePayload = z.infer<typeof SessionStatePayloadSchema>;

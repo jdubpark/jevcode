@@ -158,7 +158,7 @@ describe("PipelineRuntime stores no secret that the agent, a command or a record
 });
 
 /** A mock session in the repository. The agent makes its edits in `onStart`, the moment it runs. */
-async function mockSession(root: string, baseCommit: string, onStart: () => void = () => {}) {
+async function mockSession(root: string, baseCommit: string, onStart: () => void = () => {}, onCompleted: () => void = () => {}) {
   const db = openDb({ dbPath: path.join(root, ".git", "test.db") });
   db.upsertRepository({ id: "repo-1", path: root, gitRoot: root, branch: "main", baseCommit });
   db.createSession({ id: "sess-1", repoId: "repo-1", prompt: "demo" });
@@ -170,6 +170,7 @@ async function mockSession(root: string, baseCommit: string, onStart: () => void
       pushed.push(payload);
       if (channel === "session:state") states.push(payload as Record<string, unknown>);
       if (channel === "agent:event" && (payload as { type: string }).type === "agent_started") onStart();
+      if (channel === "agent:state" && (payload as { state: string }).state === "completed") onCompleted();
     },
     jevClient: new DegradeClient(),
     log: () => {},
@@ -183,6 +184,8 @@ async function mockSession(root: string, baseCommit: string, onStart: () => void
   return {
     db, runtime, states, pushed,
     changed: () => filesOf(facts(), "git_hunk").sort(),
+    state: () => db.getSession("sess-1")?.state,
+    agentCompletes: () => runtime.ingestRecord("sess-1", { type: "agent_completed", sessionId: "sess-1", ts: new Date().toISOString() }),
     completeTurn: async () => {
       runtime.ingestRecord("sess-1", { type: "agent_completed", sessionId: "sess-1", ts: new Date().toISOString() });
       await runtime.syncAll();
@@ -259,6 +262,55 @@ describe("PipelineRuntime collects evidence for the agent's turns only", () => {
     } finally {
       await session.close();
     }
+  }, 40_000);
+});
+
+describe("PipelineRuntime announces the end of a turn once its last evidence is read", () => {
+  it("is finishing until then, so an edit made on the announcement is not the agent's", async () => {
+    const { root, git, write } = repository({ "README.md": "1\n" });
+    const session = await mockSession(root, git("rev-parse", "HEAD"), undefined, () => write("src/person.ts", "1\n"));
+    try {
+      write("src/agent.ts", "1\n");
+      session.agentCompletes();
+      expect(session.state()).toBe("running");
+      expect(session.states.at(-1)).toMatchObject({ state: "running", finishing: true });
+      await vi.waitFor(() => expect(session.states.at(-1)?.["state"]).toBe("completed"), { timeout: 10_000 });
+      expect(session.states.at(-1)).not.toHaveProperty("finishing");
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      await session.runtime.syncAll();
+      expect(session.changed()).toEqual(["src/agent.ts"]);
+    } finally {
+      await session.close();
+    }
+  }, 40_000);
+
+  it("keeps the end when the session is stopped or the app quits meanwhile, and drops it when the next message runs", async () => {
+    const { root, git } = repository({ "README.md": "1\n" });
+    const session = await mockSession(root, git("rev-parse", "HEAD"));
+    const started = () =>
+      session.runtime.ingestRecord("sess-1", { type: "agent_started", sessionId: "sess-1", prompt: "next", ts: new Date().toISOString() });
+    try {
+      session.agentCompletes();
+      started();
+      expect(session.states.at(-1)).toMatchObject({ state: "running" });
+      expect(session.states.at(-1)).not.toHaveProperty("finishing");
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      expect(session.state()).toBe("running");
+
+      session.agentCompletes();
+      await session.runtime.stopSession("sess-1", { teardown: false });
+      expect(session.state()).toBe("completed");
+      expect(session.db.listAgentEvents("sess-1").some((event) => event.type === "agent_interrupted")).toBe(false);
+    } finally {
+      await session.close();
+    }
+
+    const other = repository({ "README.md": "1\n" });
+    const quitting = await mockSession(other.root, other.git("rev-parse", "HEAD"));
+    quitting.agentCompletes();
+    quitting.runtime.shutdown();
+    expect(quitting.state()).toBe("completed");
+    quitting.db.close();
   }, 40_000);
 });
 
