@@ -172,6 +172,13 @@ export class PipelineRuntime {
     return this.sessions.has(sessionId);
   }
 
+  /** The open decisions of every session held here: the ones an answer can still reach (the app badge). */
+  openDecisionTotal(): number {
+    let total = 0;
+    for (const session of this.sessions.values()) total += session.openDecisions.size;
+    return total;
+  }
+
   /**
    * Whether Continue, Resume or a decision answer can still reach this session's agent. False for a session the
    * runtime does not hold (it ended in an earlier app run or its repository was closed; the thread id lives only in
