@@ -158,7 +158,7 @@ describe("PipelineRuntime stores no secret that the agent, a command or a record
 });
 
 /** A mock session in the repository. The agent makes its edits in `onStart`, the moment it runs. */
-async function mockSession(root: string, baseCommit: string, onStart: () => void = () => {}, onCompleted: () => void = () => {}) {
+async function mockSession(root: string, baseCommit: string, onStart: () => void = () => {}, onEnd: () => void = () => {}) {
   const db = openDb({ dbPath: path.join(root, ".git", "test.db") });
   db.upsertRepository({ id: "repo-1", path: root, gitRoot: root, branch: "main", baseCommit });
   db.createSession({ id: "sess-1", repoId: "repo-1", prompt: "demo" });
@@ -170,7 +170,7 @@ async function mockSession(root: string, baseCommit: string, onStart: () => void
       pushed.push(payload);
       if (channel === "session:state") states.push(payload as Record<string, unknown>);
       if (channel === "agent:event" && (payload as { type: string }).type === "agent_started") onStart();
-      if (channel === "agent:state" && (payload as { state: string }).state === "completed") onCompleted();
+      if (channel === "agent:state" && ["completed", "paused"].includes((payload as { state: string }).state)) onEnd();
     },
     jevClient: new DegradeClient(),
     log: () => {},
@@ -186,6 +186,8 @@ async function mockSession(root: string, baseCommit: string, onStart: () => void
     changed: () => filesOf(facts(), "git_hunk").sort(),
     state: () => db.getSession("sess-1")?.state,
     agentCompletes: () => runtime.ingestRecord("sess-1", { type: "agent_completed", sessionId: "sess-1", ts: new Date().toISOString() }),
+    // What Codex reports once its process has stopped after a Pause.
+    agentPauses: () => runtime.ingestRecord("sess-1", { type: "agent_interrupted", reason: "interrupt", sessionId: "sess-1", ts: new Date().toISOString() }),
     completeTurn: async () => {
       runtime.ingestRecord("sess-1", { type: "agent_completed", sessionId: "sess-1", ts: new Date().toISOString() });
       await runtime.syncAll();
@@ -196,6 +198,8 @@ async function mockSession(root: string, baseCommit: string, onStart: () => void
     },
   };
 }
+
+type MockSession = Awaited<ReturnType<typeof mockSession>>;
 
 describe("PipelineRuntime collects evidence for the agent's turns only", () => {
   it("reads the last edits of a turn, ignores the person's edits after it, and starts the next turn afresh", async () => {
@@ -266,15 +270,19 @@ describe("PipelineRuntime collects evidence for the agent's turns only", () => {
 });
 
 describe("PipelineRuntime announces the end of a turn once its last evidence is read", () => {
-  it("is finishing until then, so an edit made on the announcement is not the agent's", async () => {
+  it.each([
+    ["the agent completes", "completed", (session: MockSession) => session.agentCompletes()],
+    ["Codex reports that it stopped for a Pause", "paused", (session: MockSession) => session.agentPauses()],
+    ["the person pauses an agent that reports nothing", "paused", (session: MockSession) => void session.runtime.interrupt("sess-1")],
+  ])("is finishing until then, so an edit made on the announcement is not the agent's: %s", async (_name, end, stop) => {
     const { root, git, write } = repository({ "README.md": "1\n" });
     const session = await mockSession(root, git("rev-parse", "HEAD"), undefined, () => write("src/person.ts", "1\n"));
     try {
       write("src/agent.ts", "1\n");
-      session.agentCompletes();
+      stop(session);
+      await vi.waitFor(() => expect(session.states.at(-1)).toMatchObject({ state: "running", finishing: true }), { timeout: 10_000, interval: 1 });
       expect(session.state()).toBe("running");
-      expect(session.states.at(-1)).toMatchObject({ state: "running", finishing: true });
-      await vi.waitFor(() => expect(session.states.at(-1)?.["state"]).toBe("completed"), { timeout: 10_000 });
+      await vi.waitFor(() => expect(session.states.at(-1)?.["state"]).toBe(end), { timeout: 10_000 });
       expect(session.states.at(-1)).not.toHaveProperty("finishing");
       await new Promise((resolve) => setTimeout(resolve, 600));
       await session.runtime.syncAll();
@@ -311,6 +319,15 @@ describe("PipelineRuntime announces the end of a turn once its last evidence is 
     quitting.runtime.shutdown();
     expect(quitting.state()).toBe("completed");
     quitting.db.close();
+
+    // A session that is being paused is stored as paused, so it can still go on.
+    const third = repository({ "README.md": "1\n" });
+    const pausing = await mockSession(third.root, third.git("rev-parse", "HEAD"));
+    pausing.agentPauses();
+    pausing.runtime.shutdown();
+    expect(pausing.db.getSession("sess-1")).toMatchObject({ state: "paused", endedAt: null });
+    expect(pausing.db.getSession("sess-1")?.executionClaimTs).not.toBeNull();
+    pausing.db.close();
   }, 40_000);
 });
 

@@ -140,8 +140,17 @@ function withCommandId(record: IngestibleRecord, ids: Map<string, string>): Inge
   return { ...record, commandId };
 }
 
-/** How an agent ends a turn by itself. */
-type TurnEnd = "completed" | "failed";
+/** How a turn ends. A paused session can go on. */
+type TurnEnd = "completed" | "failed" | "paused";
+
+/**
+ * What the end of a turn makes of its session. An open decision keeps it waiting after a completed turn (null). After
+ * any other end the agent is gone, and the answer starts it again.
+ */
+function endOfSession(state: AgentState, turn: TurnEnd): TurnEnd | null {
+  if (state !== "waiting_decision") return turn;
+  return turn === "completed" ? null : "paused";
+}
 
 interface ActiveSession {
   sessionId: string;
@@ -170,9 +179,8 @@ interface ActiveSession {
   openDecisions: Set<string>;
   emittedValidationIds: Set<string>;
   agentState: AgentState;
-  /** The agent has ended its turn and its last edits are being read. The end is announced once they are (`done`). */
+  /** The agent has stopped and its last edits are being read. The end of the turn is announced once they are (`done`). */
   finishing: { state: TurnEnd; done: Promise<void> } | null;
-  interruptedForDecision: boolean;
   threadId: string | null;
   evidence: EvidenceSession | null;
   /** A turn started without a baseline, so the person's earlier edits may be shown as the agent's. */
@@ -274,7 +282,6 @@ export class PipelineRuntime {
       emittedValidationIds: new Set(),
       agentState: "starting",
       finishing: null,
-      interruptedForDecision: false,
       threadId: null,
       evidence: null,
       baselineMissing: false,
@@ -561,7 +568,6 @@ export class PipelineRuntime {
         ) {
           void session.adapter?.interrupt();
           session.agentState = "waiting_decision";
-          session.interruptedForDecision = true;
           this.opts.db.setSessionState(sessionId, "waiting_decision");
           this.emitAgentState(session);
         }
@@ -628,7 +634,8 @@ export class PipelineRuntime {
   shutdown(): void {
     for (const session of this.sessions.values()) {
       if (session.finishing !== null) {
-        this.storeEnd(session, session.finishing.state);
+        const end = endOfSession(session.agentState, session.finishing.state);
+        if (end !== null) this.storeEnd(session, end);
         session.finishing = null;
       }
       session.stopping = true;
@@ -670,10 +677,11 @@ export class PipelineRuntime {
     if (session === undefined) return;
     if (session.finishing !== null) await within(session.finishing.done, LAST_READ_WAIT_MS);
     if (session.finishing !== null) this.endTurn(session, session.finishing.state);
-    // D10: stopping a live session pauses it (resumable). Record why before
-    // `stopping` makes ingestRecord drop records.
-    const pausing =
-      session.agentState !== "completed" && session.agentState !== "failed";
+    // A session that already failed or completed keeps that state. D10: stopping
+    // a live one pauses it (resumable). Record why before `stopping` makes
+    // ingestRecord drop records.
+    const end = session.agentState === "completed" || session.agentState === "failed" ? session.agentState : "paused";
+    const pausing = end === "paused";
     const keep = pausing && opts.teardown === false && session.launched;
     session.draining = true;
     if (pausing) {
@@ -700,19 +708,7 @@ export class PipelineRuntime {
     } else {
       this.sessions.delete(sessionId);
     }
-    if (pausing) {
-      // Paused, not ended: endedAt stays unset and the execution claim is
-      // kept, so the boot sweep keeps the session resumable for 24 h.
-      session.agentState = "paused";
-      this.opts.db.setSessionState(sessionId, "paused");
-    } else {
-      // A session that already failed or completed keeps that state.
-      this.opts.db.setSessionState(sessionId, session.agentState);
-      this.opts.db.setSessionEnded(sessionId);
-      this.opts.db.setExecutionClaim(sessionId, null);
-    }
-    this.emitAgentState(session);
-    this.emitSessionState(sessionId);
+    this.endSession(session, end);
     this.log(`session ${sessionId} stopped (state ${session.agentState})`);
   }
 
@@ -731,12 +727,14 @@ export class PipelineRuntime {
   async interrupt(sessionId: string): Promise<void> {
     const session = this.requireSession(sessionId);
     // The agent has ended by itself: nothing is left to pause.
-    if (session.finishing !== null) return;
+    const ended = (): boolean =>
+      session.finishing !== null || session.agentState === "completed" || session.agentState === "failed";
+    if (ended()) return;
     await session.adapter?.interrupt();
-    session.agentState = "paused";
-    this.opts.db.setSessionState(sessionId, "paused");
-    this.emitAgentState(session);
-    this.emitSessionState(sessionId);
+    // Codex reports the interruption (agent_interrupted) once it has stopped, and that ends the turn.
+    if (ended() || (session.adapterKind === "codex" && session.turnLive)) return;
+    this.finishTurn(session, "paused");
+    await session.finishing?.done;
   }
 
   async resume(sessionId: string): Promise<void> {
@@ -770,7 +768,6 @@ export class PipelineRuntime {
       if (session.adapterKind === "codex" && !session.turnLive) {
         throw new IpcError("SESSION_NOT_RUNNING", SESSION_ENDED_MESSAGE);
       }
-      session.interruptedForDecision = false;
       this.beginTurn(session);
     });
     this.emitSessionState(sessionId);
@@ -1065,15 +1062,10 @@ export class PipelineRuntime {
         this.finishTurn(session, "failed");
         break;
       case "agent_interrupted":
-        // D10: interrupt and stop pause the session; it is never failed or
-        // ended. A steer relaunches the agent at once, so the state stays.
-        if (event.reason !== "steer") this.turnEnded(session);
-        if (event.reason !== "steer" && session.agentState !== "paused") {
-          session.agentState = "paused";
-          this.opts.db.setSessionState(session.sessionId, "paused");
-          this.emitAgentState(session);
-          this.emitSessionState(session.sessionId);
-        }
+        // D10: an interrupt pauses the session; it is never failed or ended.
+        // A steer relaunches the agent at once, so the state stays, and
+        // stopSession pauses the session it stops by itself.
+        if (event.reason !== "steer" && !session.draining) this.finishTurn(session, "paused");
         break;
       default:
         break;
@@ -1087,12 +1079,7 @@ export class PipelineRuntime {
     // The process of a turn that has ended already.
     if (session.finishing !== null) return;
     if (session.agentState === "waiting_decision") {
-      this.turnEnded(session);
-      session.agentState = "paused";
-      session.interruptedForDecision = true;
-      this.opts.db.setSessionState(session.sessionId, "paused");
-      this.emitAgentState(session);
-      this.emitSessionState(session.sessionId);
+      this.finishTurn(session, "paused");
       return;
     }
     if (code === 0 && session.agentState === "running") {
@@ -1128,9 +1115,9 @@ export class PipelineRuntime {
   }
 
   /**
-   * The agent ended its turn. The end is announced only after its last edits are read and collecting has stopped, so
-   * nothing the person changes from then on is taken for the agent's. Until then the session is finishing, unless the
-   * agent goes straight on with a queued message.
+   * The agent ended its turn or was interrupted. The end is announced only after its last edits are read and
+   * collecting has stopped, so nothing the person changes from then on is taken for the agent's. Until then the
+   * session is finishing, unless the agent goes straight on with a queued message.
    */
   private finishTurn(session: ActiveSession, state: TurnEnd): void {
     // A completed turn ends any run of failed resumes, so the resume budget starts over.
@@ -1140,7 +1127,7 @@ export class PipelineRuntime {
       return;
     }
     const last = this.turnEnded(session);
-    if (last === null || session.agentState === "waiting_decision") {
+    if (last === null || endOfSession(session.agentState, state) === null) {
       this.endTurn(session, state);
       return;
     }
@@ -1156,18 +1143,13 @@ export class PipelineRuntime {
 
   private endTurn(session: ActiveSession, state: TurnEnd): void {
     session.finishing = null;
-    if (session.agentState === "waiting_decision") {
-      // The open decision keeps the session waiting after a completed turn. After a failed one the agent is gone.
-      if (state === "failed") {
-        session.agentState = "paused";
-        this.opts.db.setSessionState(session.sessionId, "paused");
-        this.emitAgentState(session);
-      }
+    const end = endOfSession(session.agentState, state);
+    if (end === null) {
       this.emitSessionState(session.sessionId);
       return;
     }
-    this.endSession(session, state);
-    if (state === "completed") void this.syncSession(session, { completing: true });
+    this.endSession(session, end);
+    if (end === "completed") void this.syncSession(session, { completing: true });
   }
 
   private endSession(session: ActiveSession, state: TurnEnd): void {
@@ -1179,6 +1161,9 @@ export class PipelineRuntime {
   private storeEnd(session: ActiveSession, state: TurnEnd): void {
     session.agentState = state;
     this.opts.db.setSessionState(session.sessionId, state);
+    // Paused, not ended: endedAt stays unset and the execution claim is kept, so the boot sweep keeps the session
+    // resumable for 24 h.
+    if (state === "paused") return;
     this.opts.db.setSessionEnded(session.sessionId);
     this.opts.db.setExecutionClaim(session.sessionId, null);
   }
@@ -1280,7 +1265,6 @@ export class PipelineRuntime {
     if (session.agentState !== "waiting_decision") return;
     this.refreshThreadId(session);
     session.agentState = "running";
-    session.interruptedForDecision = false;
     this.opts.db.setSessionState(session.sessionId, "running");
     this.emitAgentState(session);
   }
@@ -1621,7 +1605,6 @@ export class PipelineRuntime {
           void session.adapter?.interrupt();
           interrupted = true;
           session.agentState = "waiting_decision";
-          session.interruptedForDecision = true;
           this.opts.db.setSessionState(session.sessionId, "waiting_decision");
           this.emitAgentState(session);
         }

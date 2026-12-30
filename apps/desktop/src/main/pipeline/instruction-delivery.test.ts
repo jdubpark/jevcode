@@ -164,6 +164,25 @@ describe("a queued follow-up, from the inbox to the agent", () => {
   }, 30_000);
 });
 
+it("Pause waits for Codex to stop, and Resume then runs what waits", async () => {
+  const { db, runtime, router, prompts, start, state } = setup();
+  try {
+    await start();
+    await router.admit("sess_1", { id: "i1", sessionId: "sess_1", mode: "queue", text: "add a changelog" });
+    await runtime.interrupt("sess_1");
+    // Codex is still running: it has only been asked to stop.
+    expect(db.getSession("sess_1")?.state).toBe("running");
+    await state("paused");
+    expect(db.listAgentEvents("sess_1").at(-1)).toMatchObject({ type: "agent_interrupted", reason: "interrupt" });
+    expect(db.getSession("sess_1")).toMatchObject({ endedAt: null });
+    await runtime.resume("sess_1");
+    expect(prompts()).toEqual(["build it", "add a changelog"]);
+  } finally {
+    await runtime.stopSession("sess_1");
+    db.close();
+  }
+}, 30_000);
+
 it("a first launch that fails records no turn, and the draft can be sent again", async () => {
   const { db, runtime, prompts, start, state } = setup();
   const spawn = vi.spyOn(pty, "spawn").mockImplementationOnce(() => {
