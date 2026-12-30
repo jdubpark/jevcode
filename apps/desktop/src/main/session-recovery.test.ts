@@ -38,6 +38,19 @@ function addSession(
   db.setExecutionClaim(id, claim);
 }
 
+describe("queued instructions at boot", () => {
+  it("flags one that ran although it is still stored as waiting", () => {
+    const db = createDb();
+    addSession(db, "sess_q", "completed", null);
+    db.upsertInstruction({ sessionId: "sess_q", instructionId: "i1", mode: "queue", text: "add a changelog" });
+    const later = new Date(Date.now() + 1000).toISOString();
+    db.appendAgentEvent("sess_q", { type: "agent_started", sessionId: "sess_q", prompt: "add a changelog", ts: later });
+    sweepStaleSessions(db, new Date());
+    expect(db.getInstruction("sess_q", "i1")?.status).toBe("launching");
+    db.close();
+  });
+});
+
 const NOW = Date.parse("2026-09-19T12:00:00.000Z");
 
 function freshClaim(): string {

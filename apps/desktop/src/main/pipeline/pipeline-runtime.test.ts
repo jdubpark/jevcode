@@ -1226,6 +1226,32 @@ describe("PipelineRuntime honest lifecycle (D10)", () => {
       .flatMap((event) => (event.type === "agent_message" ? [event.text] : []));
   }
 
+  it("closing a repository stops its background sessions and one that is still starting", async () => {
+    const { db, runtime } = await startScripted("close-repo", []);
+    try {
+      const repoPath = db.listRecentRepositories()[0]!.path;
+      const start = (sessionId: string, repoId: string): Promise<void> => {
+        db.createSession({ id: sessionId, repoId, prompt: "demo" });
+        return runtime.startSession({
+          sessionId, repoId, repoPath, prompt: "demo", agentMode: "mock",
+          mockScript: { sessionId, repoPath, cwd: repoPath, prompt: "demo", entries: [] },
+        });
+      };
+      db.upsertRepository({ id: "repo-other", path: "/other", gitRoot: "/other", branch: "test", baseCommit: "test" });
+      await start("sess-other", "repo-other");
+      const starting = start("sess-starting", "repo-lifecycle");
+      await runtime.stopRepoSessions("repo-lifecycle");
+      await starting;
+
+      expect(runtime.activeSessions).toEqual(["sess-other"]);
+      expect(db.listAgentEvents("sess-starting").map((event) => event.type)).toEqual(["agent_interrupted"]);
+      expect(db.getSession("sess-starting")?.state).toBe("paused");
+    } finally {
+      await runtime.stopSession("sess-other");
+      db.close();
+    }
+  }, 30_000);
+
   it("a stop without teardown keeps the session registered, and resume relaunches the agent", async () => {
     const { db, runtime, sessionId } = await startScripted("stop-resume", []);
     try {
@@ -1530,6 +1556,95 @@ describe("PipelineRuntime repo file hook (console-explainer M-6)", () => {
       await runtime.stopSession(sessionId);
       db.close();
     }
+  });
+});
+
+describe("PipelineRuntime completion review", () => {
+  type Run = { command: string; runner: string; exitCode?: number; passed: number; failing?: string[] } | { edits: string };
+
+  /** The review of a turn made of these test runs and edits, one second apart. */
+  async function reviewOf(steps: Run[]) {
+    const dir = path.join(repoRoot, "apps/desktop/.test-tmp/completion-review");
+    rmSync(dir, { recursive: true, force: true });
+    mkdirSync(dir, { recursive: true });
+    const db = createTempDb(dir);
+    db.upsertRepository({ id: "repo-cr", path: dir, gitRoot: dir, branch: "test", baseCommit: "test" });
+    db.createSession({ id: "sess-cr", repoId: "repo-cr", prompt: "demo" });
+    const runtime = new PipelineRuntime({ db, emit: () => {}, evidence: false, jevClient: new DegradeClient(), log: () => {} });
+    const base = { repoId: "repo-cr", sessionId: "sess-cr" };
+    const at = (index: number) => new Date(Date.UTC(2026, 9, 2, 10, 0, index)).toISOString();
+    try {
+      await runtime.startSession({ sessionId: "sess-cr", repoId: "repo-cr", repoPath: dir, prompt: "demo", agentMode: "replay" });
+      for (const [index, step] of steps.entries()) {
+        runtime.ingestRecord(
+          "sess-cr",
+          "edits" in step
+            ? { type: "git_hunk", ...base, file: step.edits, added: 1, removed: 0, isFormattingOnly: false, isConfigOnly: false, isLockfile: false, ts: at(index) }
+            : {
+                type: "test_result", ...base, runner: step.runner, command: step.command, passed: step.passed, skipped: 0,
+                failed: step.failing?.length ?? 0,
+                failures: (step.failing ?? []).map((file) => ({ file, testName: `works in ${file}`, message: "boom" })),
+                ...(step.exitCode !== undefined ? { exitCode: step.exitCode } : {}),
+                ts: at(index),
+              },
+        );
+      }
+      runtime.ingestRecord("sess-cr", { type: "agent_completed", sessionId: "sess-cr", ts: at(steps.length) });
+      await runtime.syncAll();
+      const snapshot = db.listUiSnapshots("sess-cr").find((entry) => entry.surfaceId === "completion");
+      const spec = snapshot?.spec as { root: string; elements: Record<string, { type: string; props: Record<string, unknown> }> };
+      const root = spec.elements[spec.root]?.props as { summary: string; rows: { name: string; status: string }[] };
+      return {
+        summary: root.summary,
+        rows: root.rows.map((row) => `${row.name}: ${row.status}`),
+        failures: Object.values(spec.elements).filter((element) => element.type === "FailureAnalysis").map((element) => element.props),
+      };
+    } finally {
+      await runtime.stopSession("sess-cr");
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  it("reports no failure once the same command passes", async () => {
+    const review = await reviewOf([
+      { command: "pytest -q", runner: "pytest", exitCode: 1, passed: 3, failing: ["tests/test_a.py"] },
+      { edits: "src/a.py" },
+      { command: "pytest -q", runner: "pytest", exitCode: 0, passed: 4 },
+    ]);
+    expect(review.failures).toEqual([]);
+    expect(review.summary).toContain("0 failing test(s)");
+    expect(review.rows).toEqual(["pytest -q: passed"]);
+  });
+
+  it("reports a failure that stands once, with the runner, command and exit code of its last run", async () => {
+    const review = await reviewOf([
+      { command: "pytest -q", runner: "pytest", exitCode: 1, passed: 3, failing: ["tests/test_a.py", "tests/test_b.py"] },
+      { edits: "src/a.py" },
+      { command: "pytest -q", runner: "pytest", exitCode: 2, passed: 4, failing: ["tests/test_b.py"] },
+      { command: "pnpm test", runner: "jest", exitCode: 0, passed: 9 },
+    ]);
+    expect(review.failures).toMatchObject([
+      { runner: "pytest", command: "pytest -q", exitCode: 2, failures: [{ file: "tests/test_b.py" }] },
+    ]);
+    expect(review.summary).toContain("1 failing test(s)");
+    expect(review.rows).toEqual(["pnpm test: passed", "pytest -q: failed"]);
+  });
+
+  it("agrees with the change unit when a narrower run passes after the failing file was fixed", async () => {
+    const review = await reviewOf([
+      { command: "pytest -q", runner: "pytest", exitCode: 1, passed: 3, failing: ["tests/test_a.py"] },
+      { edits: "tests/test_a.py" },
+      { command: "pytest tests/test_a.py", runner: "pytest", exitCode: 0, passed: 1 },
+    ]);
+    expect(review.failures).toEqual([]);
+    expect(review.summary).toContain("0 failing test(s)");
+  });
+
+  it("reports a run that failed without naming a test", async () => {
+    const review = await reviewOf([{ command: "pytest -q", runner: "pytest", exitCode: 4, passed: 3 }]);
+    expect(review.failures).toMatchObject([{ runner: "pytest", command: "pytest -q", exitCode: 4, failures: [] }]);
+    expect(review.rows).toEqual(["pytest -q: failed"]);
   });
 });
 

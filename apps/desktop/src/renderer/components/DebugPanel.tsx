@@ -426,7 +426,7 @@ function InstructionsTab({ sessionId }: { sessionId: string | undefined }) {
             <td>{instruction.id}</td>
             <td>{instruction.mode}</td>
             <td>{instruction.createdAt}</td>
-            <td>{instruction.text}</td>
+            <td>{instruction.mayHaveRun ? `(may have run) ${instruction.text}` : instruction.text}</td>
             <td>
               <button
                 type="button"

@@ -1,7 +1,6 @@
 import {
   JsonRenderSpecSchema,
   RepoOpenedPayloadSchema,
-  SessionStatePayloadSchema,
   UiSpecPatchPayloadSchema,
   UiSpecPayloadSchema,
 } from "@jevcode/contracts";
@@ -9,7 +8,7 @@ import type { z } from "zod";
 
 export type RepoOpenedPayload = z.infer<typeof RepoOpenedPayloadSchema>;
 
-export type SessionStatePayload = z.infer<typeof SessionStatePayloadSchema>;
+export type { SessionStatePayload } from "../shared/local-channels.js";
 
 export type UiSpecPayload = z.infer<typeof UiSpecPayloadSchema>;
 

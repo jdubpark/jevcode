@@ -33,18 +33,26 @@ export interface InstructionRouterDeps {
   log?: (message: string) => void;
 }
 
-export interface PendingInstructionView {
-  id: string;
-  mode: "queue" | "steer";
-  text: string;
-  createdAt: string;
+/** Tells the window which of the session's instructions wait, and which may have run when the app stopped. */
+export function emitInstructionState(db: JevcodeDb, emit: EmitFn, sessionId: string): void {
+  emit(MainToRendererChannels.agentInstructionState, {
+    sessionId,
+    pending: db.listOpenInstructions(sessionId).map((record) => ({
+      id: record.instructionId,
+      mode: record.mode,
+      text: record.text,
+      createdAt: record.createdAt,
+      ...(record.status === "launching" ? { mayHaveRun: true } : {}),
+    })),
+  });
 }
 
 /**
  * Durable instruction admission routing. Every instruction is first persisted
  * to the storage inbox (idempotent by (sessionId, instructionId)) and only
- * then offered to the deliverer. Inbox state is the source of truth: a
- * deliverer that restarts mid-delivery can re-read the pending list on boot.
+ * then offered to the deliverer. The inbox alone says which instructions still
+ * have to run: only a pending row is offered, and the agent adapter claims the
+ * row before it launches the process that runs it.
  */
 export class InstructionRouter {
   private readonly db: JevcodeDb;
@@ -104,25 +112,16 @@ export class InstructionRouter {
     this.emitState(sessionId);
   }
 
-  emitState(sessionId: string): void {
-    const pending: PendingInstructionView[] = this.db
-      .listPendingInstructions(sessionId)
-      .map((record) => ({
-        id: record.instructionId,
-        mode: record.mode,
-        text: record.text,
-        createdAt: record.createdAt,
-      }));
-    this.emit(MainToRendererChannels.agentInstructionState, {
-      sessionId,
-      pending,
-    });
+  private emitState(sessionId: string): void {
+    emitInstructionState(this.db, this.emit, sessionId);
   }
 
   private async attemptDelivery(
     sessionId: string,
     instruction: AgentInstruction,
   ): Promise<void> {
+    // Read again for each offer: it can be delivered or cancelled while an earlier one is offered.
+    if (this.db.getInstruction(sessionId, instruction.id)?.status !== "pending") return;
     try {
       const result = await this.deliverer.deliver(instruction);
       if (result === "delivered") {

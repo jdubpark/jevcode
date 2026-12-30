@@ -1,12 +1,12 @@
 import { nowIso } from "@jevcode/contracts";
 import type { AgentState } from "@jevcode/contracts";
-import { SessionStatePayloadSchema } from "@jevcode/contracts";
 import type { JevcodeDb } from "@jevcode/storage";
-import type { z } from "zod";
 
 import { IpcError } from "../shared/errors.js";
+import type { SessionStatePayload } from "../shared/local-channels.js";
 
-export type SessionStatePayload = z.infer<typeof SessionStatePayloadSchema>;
+/** The telemetry row that says a turn started without a baseline (EvidenceSession.begin). */
+export const BASELINE_MISSING = "evidence_baseline_missing";
 
 /** What only the running app knows about a session; the rest of its state is read from the database. */
 export interface LiveSessionView {
@@ -19,6 +19,8 @@ export interface LiveSessionView {
    * (final review B M-3: 32 ms per listChangeUnits at 2,937 units).
    */
   changeUnitCount?: number;
+  /** Whether a turn of the session started without a baseline, when the caller knows. Otherwise the database says. */
+  baselineMissing?: boolean;
 }
 
 export function buildSessionState(
@@ -40,6 +42,7 @@ export function buildSessionState(
     decisionCount: db.getDecisionCount(sessionId),
     openDecisionCount: db.getOpenDecisionCount(sessionId),
     resumable: live.resumable,
+    ...((live.baselineMissing ?? db.hasTelemetry(sessionId, BASELINE_MISSING)) ? { baselineMissing: true } : {}),
     ...(live.agentThreadId !== undefined && live.agentThreadId !== null
       ? { agentThreadId: live.agentThreadId }
       : {}),
@@ -47,19 +50,14 @@ export function buildSessionState(
   };
 }
 
-/** Stores the task on the repository's draft session. The task's start time is now, not when the repo was opened. */
-export function startSession(
-  db: JevcodeDb,
-  repoId: string,
-  prompt: string,
-  activeSessionId: string,
-): void {
-  const session = db.getSession(activeSessionId);
-  if (!session || session.repoId !== repoId) {
-    throw new IpcError(
-      "NO_ACTIVE_SESSION",
-      `active session ${activeSessionId} does not belong to repo ${repoId}`,
-    );
+/**
+ * Stores the task on a draft session, which makes it a started one: a second start of the same draft is refused. The
+ * task's start time is now, not when the repo was opened.
+ */
+export function startSession(db: JevcodeDb, sessionId: string, prompt: string): void {
+  const session = db.getSession(sessionId);
+  if (session?.prompt !== "" || session.state !== "starting") {
+    throw new IpcError("NO_ACTIVE_SESSION", `session ${sessionId} already has a task. Open a new task instead.`);
   }
   db.setSessionPrompt(session.id, prompt);
   db.setSessionState(session.id, "starting");

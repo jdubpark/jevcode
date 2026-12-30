@@ -235,6 +235,71 @@ describe("CodexAdapter instruction delivery semantics", () => {
     expect(resumeEvents(events).filter((e) => e.text.includes("original")).length).toBe(1);
   });
 
+  it("runs a queued instruction once when it is offered again after it was delivered", async () => {
+    const adapter = createAdapter();
+    const { events, exited } = collect(adapter);
+    const session = await adapter.startSession(sessionInput());
+    const offer = () =>
+      adapter.sendInstruction({ id: "again-1", sessionId: session.sessionId, text: "add a changelog", mode: "queue" });
+
+    expect(await offer()).toBe("queued");
+    expect(await offer()).toBe("queued");
+    await exited;
+    await waitFor(() => resumeEvents(events).length === 1, 5000, "relayed");
+
+    expect(await offer()).toBe("delivered");
+    expect(adapter.pendingInstructions()).toEqual([]);
+    expect(events.filter((e) => e.type === "agent_message" && e.role === "user").length).toBe(1);
+  });
+
+  it("claims an instruction before the process that runs it starts, and skips one that is no longer to run", async () => {
+    const log: string[] = [];
+    const adapter = new CodexAdapter({
+      binPath: FAKE_BIN,
+      delivery: {
+        claim: (id) => {
+          log.push(`claim ${id}`);
+          return id !== "cancelled";
+        },
+        delivered: (id) => void log.push(`delivered ${id}`),
+        release: (id) => void log.push(`release ${id}`),
+      },
+    });
+    openAdapters.push(adapter);
+    const { events } = collect(adapter);
+    adapter.onEvent((e) => {
+      if (e.type === "agent_started") log.push(`start ${e.prompt}`);
+    });
+    const session = await adapter.startSession(sessionInput());
+    await adapter.sendInstruction({ id: "cancelled", sessionId: session.sessionId, text: "never", mode: "queue" });
+    await adapter.sendInstruction({ id: "kept", sessionId: session.sessionId, text: "do it", mode: "queue" });
+    await waitFor(() => resumeEvents(events).length === 1, 5000, "relayed");
+
+    expect(log).toEqual(["start add a function", "claim cancelled", "claim kept", "start do it", "delivered kept"]);
+    expect(
+      await adapter.sendInstruction({ id: "cancelled", sessionId: session.sessionId, text: "never", mode: "steer" }),
+    ).toBe("declined");
+    expect(adapter.pendingInstructions()).toEqual([]);
+  });
+
+  it("resume() runs the queued instruction when the finished process has not exited yet", async () => {
+    const adapter = createAdapter();
+    const { events } = collect(adapter);
+    const session = await adapter.startSession(sessionInput());
+    // The fake reports completion 600 ms before it exits.
+    await waitFor(() => events.some((e) => e.type === "agent_completed"), 5000, "first turn completed");
+
+    await adapter.sendInstruction({ id: "late-1", sessionId: session.sessionId, text: "one more thing", mode: "queue" });
+    await adapter.resume();
+
+    await waitFor(
+      () => resumeEvents(events).some((e) => e.text.includes("one more thing")),
+      5000,
+      "follow-up runs",
+    );
+    expect(adapter.pendingInstructions()).toEqual([]);
+  });
+
   it("cancels a pending queued instruction", async () => {
     const adapter = createAdapter();
     const { exited } = collect(adapter);

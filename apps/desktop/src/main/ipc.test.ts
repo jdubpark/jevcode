@@ -110,6 +110,14 @@ function seedRepoAndSession(): { db: JevcodeDb; state: AppState } {
   return { db, state };
 }
 
+/** The repository is open on its draft session: the task box. */
+function seedDraft(): { db: JevcodeDb; state: AppState } {
+  const seeded = seedRepoAndSession();
+  seeded.state.session = seeded.db.createSession({ id: "sess_draft", repoId: "repo_a" });
+  seeded.state.info = { gitRoot: "/a", branch: "main", baseCommit: "abc" };
+  return seeded;
+}
+
 describe("session:stop / repo:close teardown wiring (D10 resumable stop)", () => {
   it("session:stop parks the session (teardown: false) so resume can relaunch it", async () => {
     const { db, state } = seedRepoAndSession();
@@ -125,7 +133,7 @@ describe("session:stop / repo:close teardown wiring (D10 resumable stop)", () =>
     db.close();
   });
 
-  it("repo:close keeps the default full teardown", async () => {
+  it("repo:close stops every session of the repository", async () => {
     const { db, state } = seedRepoAndSession();
     const { runtime, calls } = stubRuntime();
     const handlers = registerAndCapture(makeDeps(db, runtime, state));
@@ -134,8 +142,7 @@ describe("session:stop / repo:close teardown wiring (D10 resumable stop)", () =>
 
     await close!(TRUSTED_EVENT, { repoId: "repo_a" });
 
-    const stopCall = calls.find((call) => call.method === "stopSession");
-    expect(stopCall?.args).toEqual(["sess_a"]);
+    expect(calls).toEqual([{ method: "stopRepoSessions", args: ["repo_a"] }]);
     db.close();
   });
 });
@@ -274,13 +281,12 @@ describe("explainer wiring (console-explainer M-6)", () => {
   });
 
   it("session:start tells the explainer which session started in which repo", async () => {
-    const { db, state } = seedRepoAndSession();
-    state.info = { gitRoot: "/a", branch: "main", baseCommit: "abc" };
+    const { db, state } = seedDraft();
     const { runtime } = stubRuntime();
     const { registry, calls } = explainerSpy();
     const handlers = registerAndCapture({ ...makeDeps(db, runtime, state), explainer: registry });
-    await handlers.get(RendererToMainChannels.sessionStart)!(TRUSTED_EVENT, { repoId: "repo_a", prompt: "go" });
-    expect(calls).toEqual(["session /a sess_a"]);
+    await handlers.get(RendererToMainChannels.sessionStart)!(TRUSTED_EVENT, { repoId: "repo_a", sessionId: "sess_draft", prompt: "go" });
+    expect(calls).toEqual(["session /a sess_draft"]);
     db.close();
   });
 
@@ -320,7 +326,7 @@ describe("explainer wiring (console-explainer M-6)", () => {
       const handlers = registerAndCapture({ ...makeDeps(db, runtime, state), explainer: explainerSpy().registry });
       await handlers.get(RendererToMainLocalChannels.sessionSwitch)!(TRUSTED_EVENT, { sessionId: "sess_b" });
       expect(send).toHaveBeenCalledWith(
-        "session:state",
+        "session:selected",
         expect.objectContaining({ sessionId: "sess_b", state: "completed", changeUnitCount: 2, decisionCount: 1 }),
       );
       expect(listUnits).not.toHaveBeenCalled();
@@ -364,8 +370,7 @@ describe("explainer wiring (console-explainer M-6)", () => {
   });
 
   it("logs a throwing explainer and still starts the session and closes the repo (spec §6.6)", async () => {
-    const { db, state } = seedRepoAndSession();
-    state.info = { gitRoot: "/a", branch: "main", baseCommit: "abc" };
+    const { db, state } = seedDraft();
     const { runtime, calls } = stubRuntime();
     const log = vi.fn();
     const boom = (): never => {
@@ -375,10 +380,10 @@ describe("explainer wiring (console-explainer M-6)", () => {
     const handlers = registerAndCapture({ ...makeDeps(db, runtime, state), log, explainer: registry });
 
     await expect(
-      handlers.get(RendererToMainChannels.sessionStart)!(TRUSTED_EVENT, { repoId: "repo_a", prompt: "go" }),
+      handlers.get(RendererToMainChannels.sessionStart)!(TRUSTED_EVENT, { repoId: "repo_a", sessionId: "sess_draft", prompt: "go" }),
     ).resolves.toBeNull();
     expect(calls.map((call) => call.method)).toContain("startSession");
-    expect(state.session?.id).toBe("sess_a");
+    expect(state.session?.id).toBe("sess_draft");
     expect(log).toHaveBeenCalledWith("explainer sessionStarted failed: stage exploded");
 
     await expect(handlers.get(RendererToMainChannels.repoClose)!(TRUSTED_EVENT, { repoId: "repo_a" })).resolves.toBeNull();
@@ -507,8 +512,8 @@ describe("narrator setting and Inspect log (N-4, spec E15 and §6.3)", () => {
   });
 });
 
-/** The session:state payloads main pushed to a stand-in main window while `run` ran. */
-async function sessionStatesDuring(run: () => Promise<void>): Promise<Record<string, unknown>[]> {
+/** The session:selected payloads main pushed to a stand-in main window while `run` ran. */
+async function selectionsDuring(run: () => Promise<void>): Promise<Record<string, unknown>[]> {
   const send = vi.fn();
   setMainWindow({ isDestroyed: () => false, webContents: { send } } as unknown as Parameters<typeof setMainWindow>[0]);
   try {
@@ -516,18 +521,18 @@ async function sessionStatesDuring(run: () => Promise<void>): Promise<Record<str
   } finally {
     setMainWindow(null);
   }
-  return send.mock.calls.filter(([channel]) => channel === "session:state").map(([, payload]) => payload as Record<string, unknown>);
+  return send.mock.calls.filter(([channel]) => channel === "session:selected").map(([, payload]) => payload as Record<string, unknown>);
 }
 
 describe("a session whose agent is gone (reopened after a restart, or out of resumes)", () => {
-  it("session:state says the session cannot be continued, with its task and its real times", async () => {
+  it("session:selected says the session cannot be continued, with its task and its real times", async () => {
     const { db, state } = seedRepoAndSession();
     db.createSession({ id: "sess_old", repoId: "repo_a", prompt: "add rate limiting" });
     db.setSessionPrompt("sess_old", "add rate limiting", "2026-10-01T10:00:00.000Z");
     db.setSessionState("sess_old", "completed");
     db.setSessionEnded("sess_old", "2026-10-01T10:12:00.000Z");
     const handlers = registerAndCapture(makeDeps(db, stubRuntime(false).runtime, state));
-    const states = await sessionStatesDuring(async () => {
+    const states = await selectionsDuring(async () => {
       await handlers.get(RendererToMainLocalChannels.sessionSwitch)!(TRUSTED_EVENT, { sessionId: "sess_old" });
     });
     expect(states).toEqual([
@@ -568,6 +573,19 @@ describe("a session whose agent is gone (reopened after a restart, or out of res
   });
 });
 
+/** A repository with one commit, in a temporary folder. */
+function tempRepository(): string {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "jevcode-ipc-repo-"));
+  const git = (...args: string[]): void => {
+    execFileSync("git", ["-c", "user.email=test@jevcode.local", "-c", "user.name=test", ...args], { cwd: dir });
+  };
+  git("init", "-q");
+  writeFileSync(path.join(dir, "README.md"), "# demo\n");
+  git("add", "-A");
+  git("commit", "-q", "-m", "init");
+  return dir;
+}
+
 describe("the window and main act on the same session", () => {
   it("an action reaches the session the window names, not the one main last opened", async () => {
     const { db, state } = seedRepoAndSession();
@@ -591,20 +609,13 @@ describe("the window and main act on the same session", () => {
   });
 
   it("opening the repository that is already open keeps the session on screen; New task shows the draft", async () => {
-    const dir = mkdtempSync(path.join(os.tmpdir(), "jevcode-ipc-reopen-"));
-    const git = (...args: string[]): void => {
-      execFileSync("git", ["-c", "user.email=test@jevcode.local", "-c", "user.name=test", ...args], { cwd: dir });
-    };
-    git("init", "-q");
-    writeFileSync(path.join(dir, "README.md"), "# demo\n");
-    git("add", "-A");
-    git("commit", "-q", "-m", "init");
+    const dir = tempRepository();
     const db = openDb({ dbPath: ":memory:" });
     const state = createAppState();
     const handlers = registerAndCapture(makeDeps(db, stubRuntime().runtime, state));
     const open = handlers.get(RendererToMainChannels.repoOpen)!;
     try {
-      const opened = await sessionStatesDuring(async () => {
+      const opened = await selectionsDuring(async () => {
         await open(TRUSTED_EVENT, { path: dir });
       });
       const draftId = state.session!.id;
@@ -614,13 +625,13 @@ describe("the window and main act on the same session", () => {
       db.setSessionPrompt(draftId, "add rate limiting");
       db.setSessionState(draftId, "running");
 
-      const reopened = await sessionStatesDuring(async () => {
+      const reopened = await selectionsDuring(async () => {
         await open(TRUSTED_EVENT, { path: dir });
       });
       expect(state.session?.id).toBe(draftId);
       expect(reopened.map((payload) => payload.sessionId)).toEqual([draftId]);
 
-      const fresh = await sessionStatesDuring(async () => {
+      const fresh = await selectionsDuring(async () => {
         await handlers.get(RendererToMainLocalChannels.sessionNew)!(TRUSTED_EVENT, { repoId: state.repo!.id });
       });
       expect(state.session?.id).not.toBe(draftId);
@@ -629,6 +640,82 @@ describe("the window and main act on the same session", () => {
       db.close();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("session:start acts on the draft it names and never selects", () => {
+  it.each(["switch", "close"] as const)("a slow start leaves the later %s in place", async (choice) => {
+    const { db, state } = seedDraft();
+    let finish = (): void => {};
+    const { runtime } = stubRuntime();
+    const slow = new Proxy(runtime, {
+      get: (target, prop) =>
+        prop === "startSession" ? () => new Promise<void>((resolve) => (finish = resolve)) : Reflect.get(target, prop),
+    });
+    const handlers = registerAndCapture(makeDeps(db, slow, state));
+    const starting = handlers.get(RendererToMainChannels.sessionStart)!(TRUSTED_EVENT, {
+      repoId: "repo_a", sessionId: "sess_draft", prompt: "go",
+    });
+    if (choice === "switch") {
+      await handlers.get(RendererToMainLocalChannels.sessionSwitch)!(TRUSTED_EVENT, { sessionId: "sess_a" });
+    } else {
+      await handlers.get(RendererToMainChannels.repoClose)!(TRUSTED_EVENT, { repoId: "repo_a" });
+    }
+    finish();
+    await starting;
+    expect(state.session?.id).toBe(choice === "switch" ? "sess_a" : undefined);
+    db.close();
+  });
+
+  it("a repository that is still being read does not replace one chosen later", async () => {
+    const dir = tempRepository();
+    const { db, state } = seedDraft();
+    const handlers = registerAndCapture(makeDeps(db, stubRuntime().runtime, state));
+    const opening = handlers.get(RendererToMainChannels.repoOpen)!(TRUSTED_EVENT, { path: dir });
+    await handlers.get(RendererToMainLocalChannels.sessionSwitch)!(TRUSTED_EVENT, { sessionId: "sess_a" });
+    await opening;
+    expect(state.repo?.id).toBe("repo_a");
+    expect(state.session?.id).toBe("sess_a");
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("starts the named draft while another session is on screen, and only once", async () => {
+    const { db, state } = seedDraft();
+    state.session = db.getSession("sess_a")!;
+    const { runtime, calls } = stubRuntime();
+    const handlers = registerAndCapture(makeDeps(db, runtime, state));
+    const start = handlers.get(RendererToMainChannels.sessionStart)!;
+    const request = { repoId: "repo_a", sessionId: "sess_draft", prompt: "go" };
+    await start(TRUSTED_EVENT, request);
+    await expect(Promise.resolve(start(TRUSTED_EVENT, { ...request, prompt: "again" }))).rejects.toThrow();
+    expect(calls.filter((call) => call.method === "startSession").map((call) => call.args[0])).toEqual([
+      expect.objectContaining({ sessionId: "sess_draft", prompt: "go" }),
+    ]);
+    expect(db.getSession("sess_a")?.prompt).toBe("demo");
+    db.close();
+  });
+
+  it("a start that failed can be tried again while its task box is shown, and is a failed session after that", async () => {
+    const { db, state } = seedDraft();
+    const { runtime } = stubRuntime();
+    const failing = new Proxy(runtime, {
+      get: (target, prop) => {
+        if (prop === "hasSession") return () => false;
+        return prop === "startSession" ? () => Promise.reject(new Error("no agent")) : Reflect.get(target, prop);
+      },
+    });
+    const handlers = registerAndCapture(makeDeps(db, failing, state));
+    const start = (): Promise<unknown> =>
+      Promise.resolve(
+        handlers.get(RendererToMainChannels.sessionStart)!(TRUSTED_EVENT, { repoId: "repo_a", sessionId: "sess_draft", prompt: "go" }),
+      );
+    await expect(start()).rejects.toThrow(/no agent/);
+    expect(db.findDraftSession("repo_a")?.id).toBe("sess_draft");
+    state.session = db.getSession("sess_a")!;
+    await expect(start()).rejects.toThrow(/no agent/);
+    expect(db.getSession("sess_draft")).toMatchObject({ prompt: "go", state: "failed" });
+    db.close();
   });
 });
 

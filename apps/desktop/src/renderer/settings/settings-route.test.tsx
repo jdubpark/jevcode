@@ -115,7 +115,7 @@ describe("Settings route", () => {
     });
     const { row, workspace } = await openSettingsWith(() => {
       bridge.emit("repo:opened", repoA);
-      bridge.emit("session:state", sessionState("sess_a", 0));
+      bridge.emit("session:selected", sessionState("sess_a", 0));
     });
     const settingsHeading = () => screen.queryByRole("heading", { level: 1, name: "Settings" });
 
@@ -124,7 +124,7 @@ describe("Settings route", () => {
     expect(settingsHeading()).toBeTruthy();
     expect(workspace.hidden).toBe(true);
 
-    act(() => bridge.emit("session:state", sessionState("sess_b", 0)));
+    act(() => bridge.emit("session:selected", sessionState("sess_b", 0)));
     await waitFor(() => expect(settingsHeading()).toBeNull());
     expect(workspace.hidden).toBe(false);
     // The person clicked in the sidebar; focus does not jump to the Settings row.

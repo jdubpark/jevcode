@@ -202,20 +202,25 @@ export function registerIpcHandlers(deps: IpcDeps): IpcSessionControl {
     }
   }
 
+  const sessionView = (sessionId: string) =>
+    buildSessionState(deps.db, sessionId, { resumable: deps.runtime.isResumable(sessionId) });
+
   function emitSessionState(sessionId: string): void {
-    sendToRenderer(
-      MainToRendererChannels.sessionState,
-      buildSessionState(deps.db, sessionId, { resumable: deps.runtime.isResumable(sessionId) }),
-    );
+    sendToRenderer(MainToRendererChannels.sessionState, sessionView(sessionId));
   }
 
-  /** Makes the session the one main acts on and tells the window, so both always name the same session. */
+  // Counts the person's choices of what to show. A repository that is still being read when a later choice is made
+  // does not come forward.
+  let choices = 0;
+
+  /** The only place that selects a session: main acts on it and the window shows it, so both name the same one. */
   function showSession(session: SessionRecord): void {
+    choices += 1;
     deps.state.session = session;
     // Lane 07 fix I-2: the session explainer runs the sync it kept while this session was not open.
     const repoRoot = deps.state.repo?.gitRoot;
     if (repoRoot !== undefined) toExplainer("sessionSwitched", (explainer) => explainer.sessionSwitched(repoRoot));
-    emitSessionState(session.id);
+    sendToRenderer(MainToRendererLocalChannels.sessionSelected, sessionView(session.id));
     void deps.instructionRouter.reloadPending(session.id);
   }
 
@@ -224,7 +229,12 @@ export function registerIpcHandlers(deps: IpcDeps): IpcSessionControl {
    * the draft session comes forward only for another repository, or when asked for (New task).
    */
   async function openRepo(path: string, showDraft: boolean): Promise<RepoOpenedPayload> {
+    const choice = ++choices;
     const { repo, session: draft, info } = await openRepoByPath(deps.db, path);
+    if (choice !== choices) {
+      emitRecentRepos(deps.db);
+      return repoOpenedPayload(repo);
+    }
     const shown = deps.state.repo?.id === repo.id ? deps.state.session : null;
     deps.state.repo = repo;
     deps.state.info = info;
@@ -260,15 +270,14 @@ export function registerIpcHandlers(deps: IpcDeps): IpcSessionControl {
         `repo ${repoId} is not the open repo`,
       );
     }
-    const activeSessionId = deps.state.session?.id;
-    if (activeSessionId !== undefined && deps.runtime.hasSession(activeSessionId)) {
-      await deps.runtime.stopSession(activeSessionId);
-    }
+    // Closed before the agents are waited for, so a repository opened meanwhile stays open.
+    choices += 1;
     const closedRoot = deps.state.repo?.gitRoot;
-    if (closedRoot !== undefined) toExplainer("repoClosed", (explainer) => explainer.repoClosed(closedRoot));
     deps.state.repo = null;
     deps.state.info = null;
     deps.state.session = null;
+    if (closedRoot !== undefined) toExplainer("repoClosed", (explainer) => explainer.repoClosed(closedRoot));
+    await deps.runtime.stopRepoSessions(repoId);
     return null;
   });
 
@@ -372,30 +381,44 @@ export function registerIpcHandlers(deps: IpcDeps): IpcSessionControl {
     return deps.checkKey(apiKey);
   });
 
-  handle(RendererToMainChannels.sessionStart, async ({ repoId, prompt, model, reasoningEffort, approvalMode }) => {
-    const active = deps.state.session;
-    if (!active) {
-      throw new IpcError("NO_ACTIVE_SESSION", "no open repo session");
-    }
+  handle(RendererToMainChannels.sessionStart, async ({ repoId, sessionId, prompt, model, reasoningEffort, approvalMode }) => {
+    assertSessionInOpenRepo(deps.db, sessionId, deps.state.repo?.id);
     const info = deps.state.info;
     if (!info) {
       throw new IpcError("NO_ACTIVE_SESSION", "no open repo info");
     }
-    startSession(deps.db, repoId, prompt, active.id);
-    await deps.runtime.startSession({
-      sessionId: active.id,
-      repoId,
-      repoPath: info.gitRoot,
-      prompt,
-      baseCommit: info.baseCommit,
-      model,
-      reasoningEffort,
-      approvalMode,
-    });
-    toExplainer("sessionStarted", (explainer) => explainer.sessionStarted(info.gitRoot, active.id));
-    deps.state.session = deps.db.getSession(active.id) ?? null;
-    emitSessionState(active.id);
-    await deps.instructionRouter.reloadPending(active.id);
+    startSession(deps.db, sessionId, prompt);
+    // The person may choose another session or repository during this wait, so nothing below selects one.
+    const shown = (): boolean => deps.state.session?.id === sessionId;
+    try {
+      await deps.runtime.startSession({
+        sessionId,
+        repoId,
+        repoPath: info.gitRoot,
+        prompt,
+        baseCommit: info.baseCommit,
+        model,
+        reasoningEffort,
+        approvalMode,
+      });
+    } catch (error) {
+      if (shown()) {
+        // The task box is still on screen with its text: the session is a draft again and can be started again.
+        deps.db.setSessionPrompt(sessionId, "");
+      } else {
+        deps.db.setSessionState(sessionId, "failed");
+        deps.db.setSessionEnded(sessionId);
+        emitSessionState(sessionId);
+      }
+      throw error;
+    }
+    // Not when its repository was closed during the start: that would open the closed one's codebase map again.
+    if (deps.runtime.hasSession(sessionId)) {
+      toExplainer("sessionStarted", (explainer) => explainer.sessionStarted(info.gitRoot, sessionId));
+    }
+    if (shown()) deps.state.session = deps.db.getSession(sessionId) ?? null;
+    emitSessionState(sessionId);
+    await deps.instructionRouter.reloadPending(sessionId);
     return null;
   });
 

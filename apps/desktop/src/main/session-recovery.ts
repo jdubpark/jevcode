@@ -27,7 +27,8 @@ const SWEEP_STATES: readonly AgentState[] = [
  * while their execution claim is fresh (< 24h) and are failed when the claim
  * is missing or stale. A kept session can be read but not continued: the
  * codex thread id lives only in the running app's memory (SPEC §3.1), so the
- * window offers a new task instead of Resume.
+ * window offers a new task instead of Resume. Queued instructions that an
+ * earlier version left waiting although they ran are flagged as well.
  */
 export function sweepStaleSessions(
   db: JevcodeDb,
@@ -37,6 +38,7 @@ export function sweepStaleSessions(
   if (Number.isNaN(nowMs)) {
     throw new TypeError(`sweepStaleSessions: invalid now value ${String(now)}`);
   }
+  db.flagInstructionsThatRan();
   const swept: SweptSession[] = [];
   for (const session of db.listSessionsByStates([...SWEEP_STATES])) {
     let reason: SweptSession["reason"] | null = null;

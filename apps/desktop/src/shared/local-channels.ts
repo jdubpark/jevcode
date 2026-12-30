@@ -1,9 +1,12 @@
 import { z } from "zod";
 
 import {
+  AgentInstructionStatePayloadSchema as ContractInstructionStatePayloadSchema,
   AgentStateSchema,
   EVENT_TYPES,
+  MainToRendererChannels,
   RendererToMainChannels,
+  SessionStatePayloadSchema as ContractSessionStatePayloadSchema,
   TRACE_LIST_SESSIONS_MAX,
   TRACE_PAYLOADS_MAX,
   TRACE_ROWS_PAGE_MAX,
@@ -45,6 +48,11 @@ export const RendererToMainLocalChannels = {
 export const MainToRendererLocalChannels = {
   recentRepos: "repo:recentRepos",
   repoSessions: "repo:sessions",
+  /**
+   * The session the window shows from now on: sent only when the person chooses one (opens a repository, a session or
+   * a new task, or clicks a notification). session:state reports what a session is doing and never selects it.
+   */
+  sessionSelected: "session:selected",
   debugTelemetry: "debug:telemetry",
   preferencesUpdated: "preferences:updated",
   composerPrefill: "composer:prefill",
@@ -76,12 +84,14 @@ export const SessionNewPayloadSchema = z.object({
   repoId: z.string().min(1),
 });
 
-// Desktop-side extension of the contracts session:start payload: carries the
-// model and approval mode through to the adapter's StartSessionInput. This
+// Desktop-side extension of the contracts session:start payload: names the draft
+// session to start (the one whose task box was used), and carries the model and
+// approval mode through to the adapter's StartSessionInput. This
 // entry overrides the contracts schema in the toMain registry (spread after
 // `rendererToMainPayloads`), so the extra fields survive zod validation.
 export const SessionStartPayloadSchema = z.object({
   repoId: z.string().min(1),
+  sessionId: z.string().min(1),
   prompt: z.string(),
   agentId: z.literal("codex").optional(),
   model: z.string().optional(),
@@ -323,6 +333,28 @@ export const KeyStatusSchema = z
   .strict();
 export const SecretsViewSchema = z.object({ canSave: z.boolean(), fileUnreadable: z.boolean(), keys: z.array(KeyStatusSchema) }).strict();
 
+/**
+ * Desktop-side extension of the contracts session:state payload. baselineMissing: Git could not be read before a turn
+ * of the agent, so the person's own earlier edits may be among the changes shown.
+ */
+export const SessionStatePayloadSchema = ContractSessionStatePayloadSchema.extend({
+  baselineMissing: z.boolean().optional(),
+});
+
+export type SessionStatePayload = z.infer<typeof SessionStatePayloadSchema>;
+
+/**
+ * Desktop-side extension of the contracts agent:instructionState payload. mayHaveRun: the app stopped while it was
+ * sending this one, so nothing sends it again by itself and the person decides.
+ */
+export const AgentInstructionStatePayloadSchema = ContractInstructionStatePayloadSchema.extend({
+  pending: z.array(
+    ContractInstructionStatePayloadSchema.shape.pending.element.extend({ mayHaveRun: z.boolean().optional() }),
+  ),
+});
+
+export type AgentInstructionStatePayload = z.infer<typeof AgentInstructionStatePayloadSchema>;
+
 export const localToMain = {
   [RendererToMainChannels.sessionStart]: SessionStartPayloadSchema,
   [RendererToMainLocalChannels.repoBrowse]: RepoBrowsePayloadSchema,
@@ -353,8 +385,11 @@ export const localToMain = {
 } as const;
 
 export const localFromMain = {
+  [MainToRendererChannels.agentInstructionState]: AgentInstructionStatePayloadSchema,
+  [MainToRendererChannels.sessionState]: SessionStatePayloadSchema,
   [MainToRendererLocalChannels.recentRepos]: RecentReposPayloadSchema,
   [MainToRendererLocalChannels.repoSessions]: RepoSessionsPayloadSchema,
+  [MainToRendererLocalChannels.sessionSelected]: SessionStatePayloadSchema,
   [MainToRendererLocalChannels.debugTelemetry]: DebugTelemetryPayloadSchema,
   [MainToRendererLocalChannels.preferencesUpdated]:
     PreferencesUpdatedPayloadSchema,

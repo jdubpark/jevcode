@@ -20,10 +20,10 @@ import type {
   AnswerDecisionParams,
   DelegateDecisionParams,
 } from "@jevcode/contracts";
-import { CodexAdapter } from "@jevcode/agent-codex";
+import { CodexAdapter, type InstructionDelivery } from "@jevcode/agent-codex";
 import type { CodingAgentAdapter } from "@jevcode/agent-core";
 import { InMemorySink } from "@jevcode/evidence-engine";
-import type { InstructionDeliveryResult } from "./instruction-router.js";
+import { emitInstructionState, type InstructionDeliveryResult } from "./instruction-router.js";
 import { createJevClient } from "@jevcode/jev-router";
 import type { JevClient } from "@jevcode/jev-router";
 import { PipelineCoordinator } from "@jevcode/semantic-core";
@@ -32,10 +32,11 @@ import { createTelemetryEvent } from "@jevcode/telemetry";
 import type { TelemetryEventInput } from "@jevcode/telemetry";
 
 import { IpcError } from "../../shared/errors.js";
-import { buildSessionState } from "../session-service.js";
+import { BASELINE_MISSING, buildSessionState } from "../session-service.js";
 import {
   createEvidenceSession,
   gitDiffFiles,
+  within,
   type EvidenceSession,
 } from "./evidence-runtime.js";
 import { chooseAgentMode } from "./agent-mode.js";
@@ -115,8 +116,8 @@ function createSlicer(main: MainSlicer, isStopped: () => boolean, beforeYield: (
 }
 
 const RESUME_BUDGET = 3;
-/** The longest time that reading the repository can hold back the start of an agent. */
-const BASELINE_WAIT_MS = 10_000;
+/** The longest time that reading the agent's last edits can hold back a stop. */
+const LAST_READ_WAIT_MS = 5_000;
 
 /** What the window shows when it asks a session's agent for something the agent can no longer do. */
 export const SESSION_ENDED_MESSAGE =
@@ -129,6 +130,10 @@ interface ActiveSession {
   prompt: string;
   adapter: CodingAgentAdapter | null;
   adapterKind: "codex" | "mock" | "none";
+  /** The agent was started, so there is a task that a later resume can continue. */
+  launched: boolean;
+  /** The agent runs a turn: from its start until it completes, fails, is interrupted or exits. */
+  turnLive: boolean;
   coordinator: PipelineCoordinator;
   /** The coordinator's stores: the session state counts the change units the unit store already holds (PL-3). */
   stores: PipelineStores;
@@ -142,10 +147,14 @@ interface ActiveSession {
   interruptedForDecision: boolean;
   threadId: string | null;
   evidence: EvidenceSession | null;
+  /** A turn started without a baseline, so the person's earlier edits may be shown as the agent's. */
+  baselineMissing: boolean;
   syncTimer: ReturnType<typeof setTimeout> | null;
   syncChain: Promise<void>;
   ingestFailures: number;
   stopping: boolean;
+  // While stopping: the agent's last edits are still read, so evidence is still taken.
+  draining: boolean;
   // Stopped with `teardown: false`: registered but inert (`stopping` set,
   // evidence paused) until unpark() runs.
   parked: boolean;
@@ -203,9 +212,59 @@ export class PipelineRuntime {
         `session ${sessionId} is already running`,
       );
     }
-    const mode = this.resolveAgentMode(input.agentMode ?? this.opts.agentMode);
     const stores = this.buildStores(sessionId);
+    const session: ActiveSession = {
+      sessionId,
+      repoId: input.repoId,
+      repoPath: input.repoPath,
+      prompt: input.prompt,
+      adapter: null,
+      adapterKind: "none",
+      launched: false,
+      turnLive: false,
+      coordinator: new PipelineCoordinator({ stores, onRebuildError: (error) => this.log(`pipeline rebuild failed (retried on the next sync): ${String(error)}`) }),
+      stores,
+      client: this.opts.jevClient ?? this.opts.createJevClient?.() ?? createJevClient(),
+      facts: [],
+      unitState: new Map(),
+      surfaces: new Map(),
+      openDecisions: new Set(),
+      emittedValidationIds: new Set(),
+      agentState: "starting",
+      interruptedForDecision: false,
+      threadId: null,
+      evidence: null,
+      baselineMissing: false,
+      syncTimer: null,
+      syncChain: Promise.resolve(),
+      ingestFailures: 0,
+      stopping: false,
+      draining: false,
+      parked: false,
+      pinned: new Set(),
+      dismissed: new Set(),
+      playbackLabels: input.playbackLabels ?? null,
+    };
+    // Held from here on, so that closing the repository also stops a session that is still starting.
+    this.sessions.set(sessionId, session);
+    try {
+      await this.launch(session, input);
+    } catch (error) {
+      if (session.stopping) return;
+      // No agent runs: let go of the session, so that it collects nothing and can be started again.
+      session.stopping = true;
+      if (session.syncTimer !== null) clearTimeout(session.syncTimer);
+      this.sessions.delete(sessionId);
+      await session.evidence?.stop();
+      this.opts.db.setExecutionClaim(sessionId, null);
+      throw error;
+    }
+  }
 
+  /** Picks the agent and its model, notes the state of the repository, then starts the agent. */
+  private async launch(session: ActiveSession, input: SessionStartOptions): Promise<void> {
+    const sessionId = session.sessionId;
+    const mode = this.resolveAgentMode(input.agentMode ?? this.opts.agentMode);
     let adapter: CodingAgentAdapter | null = null;
     let adapterKind: ActiveSession["adapterKind"] = "none";
 
@@ -224,7 +283,7 @@ export class PipelineRuntime {
     }
 
     if (mode === "codex" || mode === "auto") {
-      const codex = new CodexAdapter({ sessionId: input.sessionId });
+      const codex = new CodexAdapter({ sessionId, delivery: this.instructionDelivery(sessionId) });
       const detection = await codex.detect();
       if (detection.available) {
         adapter = codex;
@@ -280,35 +339,10 @@ export class PipelineRuntime {
       modelSelection = resolution.selection;
     }
 
-    const session: ActiveSession = {
-      sessionId,
-      repoId: input.repoId,
-      repoPath: input.repoPath,
-      prompt: input.prompt,
-      adapter,
-      adapterKind,
-      coordinator: new PipelineCoordinator({ stores, onRebuildError: (error) => this.log(`pipeline rebuild failed (retried on the next sync): ${String(error)}`) }),
-      stores,
-      client: this.opts.jevClient ?? this.opts.createJevClient?.() ?? createJevClient(),
-      facts: [],
-      unitState: new Map(),
-      surfaces: new Map(),
-      openDecisions: new Set(),
-      emittedValidationIds: new Set(),
-      agentState: "starting",
-      interruptedForDecision: false,
-      threadId: null,
-      evidence: null,
-      syncTimer: null,
-      syncChain: Promise.resolve(),
-      ingestFailures: 0,
-      stopping: false,
-      parked: false,
-      pinned: new Set(),
-      dismissed: new Set(),
-      playbackLabels: input.playbackLabels ?? null,
-    };
-    this.sessions.set(sessionId, session);
+    // Stopped, or its repository closed, during the waits above.
+    if (session.stopping) return;
+    session.adapter = adapter;
+    session.adapterKind = adapterKind;
     this.log(
       `session ${sessionId} started (agent: ${adapterKind}${
         startModel !== undefined ? `, model: ${startModel}` : ""
@@ -330,21 +364,17 @@ export class PipelineRuntime {
       });
     }
 
-    let baseline: Promise<void> = Promise.resolve();
     if (this.opts.evidence !== false && adapterKind !== "none") {
-      const evidence = createEvidenceSession({
+      session.evidence = createEvidenceSession({
         repoId: input.repoId,
         sessionId,
         repoPath: input.repoPath,
+        baseCommit: input.baseCommit,
         sink: new InMemorySink(false),
         onFact: (fact) => {
           this.ingestRecord(sessionId, fact);
         },
         log: (message) => this.log(message),
-      });
-      session.evidence = evidence;
-      baseline = evidence.start().catch((error: unknown) => {
-        this.log(`evidence start failed: ${String(error)}`);
       });
     }
 
@@ -357,9 +387,7 @@ export class PipelineRuntime {
 
     this.ensureSessionRow(sessionId, input);
     this.opts.db.setSessionState(sessionId, "starting");
-    // The agent starts once the user's own edits are noted, or its first edits would
-    // be taken for theirs. A slow repository holds it back for a few seconds at most.
-    await Promise.race([baseline, new Promise((resolve) => setTimeout(resolve, BASELINE_WAIT_MS).unref())]);
+    await this.beginCollecting(session);
     if (session.stopping) return;
     await adapter?.startSession({
       repoPath: input.repoPath,
@@ -370,7 +398,21 @@ export class PipelineRuntime {
       approvalMode: input.approvalMode,
       env: {},
     });
+    session.launched = true;
     this.emitAgentState(session);
+  }
+
+  /** The inbox decides whether an instruction still runs, and learns of each launch before anything can offer it again. */
+  private instructionDelivery(sessionId: string): InstructionDelivery {
+    const { db, emit } = this.opts;
+    return {
+      claim: (id) => db.claimInstruction(sessionId, id),
+      release: (id) => db.releaseInstruction(sessionId, id),
+      delivered: (id) => {
+        db.markInstructionDelivered(sessionId, id);
+        emitInstructionState(db, emit, sessionId);
+      },
+    };
   }
 
   getIngestFailures(sessionId: string): number {
@@ -383,7 +425,8 @@ export class PipelineRuntime {
 
   ingestRecord(sessionId: string, record: IngestibleRecord): void {
     const session = this.sessions.get(sessionId);
-    if (session === undefined || session.stopping) return;
+    if (session === undefined) return;
+    if (session.stopping && !(session.draining && EvidenceFactSchema.safeParse(record).success)) return;
     try {
       this.ingestRecordUnsafe(session, record);
     } catch (error) {
@@ -515,6 +558,7 @@ export class PipelineRuntime {
   shutdown(): void {
     for (const session of this.sessions.values()) {
       session.stopping = true;
+      session.draining = false;
       if (session.syncTimer !== null) {
         clearTimeout(session.syncTimer);
         session.syncTimer = null;
@@ -538,9 +582,11 @@ export class PipelineRuntime {
    * runtime records `agent_interrupted {reason: "stop"}`, stores `paused` and
    * keeps the execution claim. With `teardown: false` (the user's Stop) a
    * paused session stays registered with its adapter, which keeps the Codex
-   * thread id, so `resume()` can relaunch it; its evidence collection pauses
-   * until then. `teardown: true`, the default (repo close, the replay CLI and
-   * soak), releases the session as before.
+   * thread id, so `resume()` can relaunch it. Either way the agent's last
+   * edits are read before collecting ends. `teardown: true`, the default (repo
+   * close, the replay CLI and soak), releases the session as before. A session
+   * stopped before its agent started has nothing to resume, so it is always
+   * released.
    */
   async stopSession(
     sessionId: string,
@@ -552,7 +598,8 @@ export class PipelineRuntime {
     // `stopping` makes ingestRecord drop records.
     const pausing =
       session.agentState !== "completed" && session.agentState !== "failed";
-    const keep = pausing && opts.teardown === false;
+    const keep = pausing && opts.teardown === false && session.launched;
+    session.draining = true;
     if (pausing) {
       this.ingestRecord(sessionId, {
         type: "agent_interrupted",
@@ -566,10 +613,12 @@ export class PipelineRuntime {
       clearTimeout(session.syncTimer);
       session.syncTimer = null;
     }
-    // Paused rather than left polling: `stopping` drops facts, and the git
-    // collector would never re-emit a diff it saw while stopped.
-    await session.evidence?.stop();
-    await session.adapter?.stop();
+    session.turnLive = false;
+    try {
+      await session.adapter?.stop();
+    } finally {
+      await this.readUntilStop(session);
+    }
     if (keep) {
       session.parked = true;
     } else {
@@ -589,6 +638,18 @@ export class PipelineRuntime {
     this.emitAgentState(session);
     this.emitSessionState(sessionId);
     this.log(`session ${sessionId} stopped (state ${session.agentState})`);
+  }
+
+  /** The repository is closed: every session of it stops, also those that run in the background or are still starting. */
+  async stopRepoSessions(repoId: string): Promise<void> {
+    const own = [...this.sessions.values()].filter((session) => session.repoId === repoId);
+    await Promise.all(
+      own.map((session) =>
+        this.stopSession(session.sessionId).catch((error: unknown) => {
+          this.log(`session ${session.sessionId}: stop failed while its repository closed: ${String(error)}`);
+        }),
+      ),
+    );
   }
 
   async interrupt(sessionId: string): Promise<void> {
@@ -630,11 +691,15 @@ export class PipelineRuntime {
       this.emitSessionState(sessionId);
       return;
     }
-    this.unpark(session);
-    this.refreshThreadId(session);
-    await session.adapter?.resume();
-    session.interruptedForDecision = false;
-    this.beginTurn(session);
+    await this.relaunch(session, async () => {
+      await session.adapter?.resume();
+      // The Codex adapter reports each start of its agent. Without one there is no thread to continue.
+      if (session.adapterKind === "codex" && !session.turnLive) {
+        throw new IpcError("SESSION_NOT_RUNNING", SESSION_ENDED_MESSAGE);
+      }
+      session.interruptedForDecision = false;
+      this.beginTurn(session);
+    });
     this.emitSessionState(sessionId);
   }
 
@@ -643,11 +708,17 @@ export class PipelineRuntime {
     instruction: AgentInstruction,
   ): Promise<InstructionDeliveryResult> {
     const session = this.requireSession(sessionId);
+    const adapter = session.adapter;
+    if (adapter === null) return "declined";
+    const send = async (): Promise<InstructionDeliveryResult> => {
+      const result: unknown = await adapter.sendInstruction(instruction);
+      return typeof result === "string" ? (result as InstructionDeliveryResult) : "delivered";
+    };
+    // A steer starts the agent again at once. A queued instruction waits for the end of the turn or a resume.
+    if (instruction.mode === "steer") return this.relaunch(session, send);
     this.unpark(session);
     this.refreshThreadId(session);
-    if (session.adapter === null) return "declined";
-    const result: unknown = await session.adapter.sendInstruction(instruction);
-    return typeof result === "string" ? (result as InstructionDeliveryResult) : "delivered";
+    return send();
   }
 
   async pendingInstructionIds(sessionId: string): Promise<string[]> {
@@ -696,9 +767,7 @@ export class PipelineRuntime {
       evidence: params.evidence ?? decision.evidence,
       instruction: buildDecisionInstruction(decision, params.decision),
     };
-    this.unpark(session);
-    this.refreshThreadId(session);
-    await session.adapter?.sendDecision(structured);
+    await this.relaunch(session, async () => session.adapter?.sendDecision(structured));
     // ts: when the status changed (R4); readers fall back to the row ts.
     const answered: Decision = {
       ...decision,
@@ -739,8 +808,7 @@ export class PipelineRuntime {
       instruction:
         "The developer delegated this decision to you. Choose the option you judge best and continue.",
     };
-    this.unpark(session);
-    await session.adapter?.sendDecision(structured);
+    await this.relaunch(session, async () => session.adapter?.sendDecision(structured));
     const delegated: Decision = {
       ...decision,
       status: "delegated",
@@ -920,6 +988,7 @@ export class PipelineRuntime {
   ): void {
     switch (event.type) {
       case "agent_started":
+        this.turnStarted(session);
         // Every agent launch starts a turn: the first one, a steer's relaunch and the relay of a queued message
         // after a completed turn. An open decision keeps the session waiting until it is answered.
         if (session.agentState !== "waiting_decision" && session.agentState !== "running") {
@@ -928,12 +997,14 @@ export class PipelineRuntime {
         }
         break;
       case "agent_completed":
+        this.turnEnded(session);
         if (session.agentState !== "waiting_decision") {
           this.refreshThreadId(session);
           this.completeTurn(session);
         }
         break;
       case "agent_failed":
+        this.turnEnded(session);
         if (session.agentState === "waiting_decision") {
           session.agentState = "paused";
           this.opts.db.setSessionState(session.sessionId, "paused");
@@ -950,6 +1021,7 @@ export class PipelineRuntime {
       case "agent_interrupted":
         // D10: interrupt and stop pause the session; it is never failed or
         // ended. A steer relaunches the agent at once, so the state stays.
+        if (event.reason !== "steer") this.turnEnded(session);
         if (event.reason !== "steer" && session.agentState !== "paused") {
           session.agentState = "paused";
           this.opts.db.setSessionState(session.sessionId, "paused");
@@ -965,6 +1037,7 @@ export class PipelineRuntime {
   private handleAgentExit(session: ActiveSession, code: number): void {
     if (session.stopping) return;
     this.log(`session ${session.sessionId} agent exited with code ${code}`);
+    this.turnEnded(session);
     this.refreshThreadId(session);
     if (session.agentState === "waiting_decision") {
       session.agentState = "paused";
@@ -1001,6 +1074,7 @@ export class PipelineRuntime {
    * boot sweep fails a session that still holds one).
    */
   private beginTurn(session: ActiveSession): void {
+    this.turnStarted(session);
     session.agentState = "running";
     this.opts.db.setSessionState(session.sessionId, "running");
     this.opts.db.clearSessionEnded(session.sessionId);
@@ -1020,21 +1094,80 @@ export class PipelineRuntime {
     void this.syncSession(session, { completing: true });
   }
 
+  /** The adapter's agent runs. One that goes straight on with a queued message is still being watched. */
+  private turnStarted(session: ActiveSession): void {
+    session.turnLive = true;
+    session.evidence?.carryOn();
+  }
+
+  /** The turn is over: its last edits are read now, and collecting stops. The next pass waits for them. */
+  private turnEnded(session: ActiveSession): void {
+    if (!session.turnLive || session.stopping) return;
+    session.turnLive = false;
+    const last = this.readLastEvidence(session);
+    session.syncChain = session.syncChain.then(() => last);
+  }
+
+  private async readLastEvidence(session: ActiveSession): Promise<void> {
+    const evidence = session.evidence;
+    if (evidence === null || !evidence.collecting) return;
+    try {
+      await evidence.collect();
+      if (!session.turnLive && !session.stopping) await evidence.stop();
+    } catch (error) {
+      this.log(`session ${session.sessionId}: reading the last evidence failed: ${String(error)}`);
+    }
+  }
+
+  /** A stop: what the agent changed until now becomes evidence and reaches the change units, then collecting ends. */
+  private async readUntilStop(session: ActiveSession): Promise<void> {
+    const evidence = session.evidence;
+    if (evidence?.collecting === true) {
+      try {
+        await within(evidence.collect(), LAST_READ_WAIT_MS);
+        await evidence.stop();
+        session.coordinator.flush();
+      } catch (error) {
+        this.log(`session ${session.sessionId}: reading the last evidence failed: ${String(error)}`);
+      }
+    }
+    session.draining = false;
+  }
+
+  /** Before the agent starts a turn: the changes that exist now are noted as the person's. */
+  private async beginCollecting(session: ActiveSession): Promise<void> {
+    const evidence = session.evidence;
+    if (evidence === null || (await evidence.begin()) || session.stopping || session.baselineMissing) return;
+    session.baselineMissing = true;
+    this.opts.db.appendTelemetry(BASELINE_MISSING, {}, session.sessionId);
+    this.log(`session ${session.sessionId}: git could not be read before the turn; every change is reported`);
+    this.emitSessionState(session.sessionId);
+  }
+
   /**
-   * Ends a paused stop (`stopSession` with `teardown: false`) before the
-   * agent may run again: records are ingested again and evidence collection
-   * restarts, so the git collector reports what changed while stopped. Every
-   * call that can relaunch the agent or send it a user message (resume, an
-   * instruction, a decision answer or delegation) runs this first; otherwise
-   * a relaunched agent's events would be dropped.
+   * Every call that can start the agent again goes through here (resume, a steer, a decision's answer or
+   * delegation): the session records again after a stop, and evidence is collected from before the start. When the
+   * call starts no turn, collecting ends again.
    */
+  private async relaunch<T>(session: ActiveSession, call: () => Promise<T>): Promise<T> {
+    this.unpark(session);
+    await this.beginCollecting(session);
+    if (session.stopping) {
+      throw new IpcError("SESSION_NOT_RUNNING", "The session was stopped before this reached the agent. Try again.");
+    }
+    this.refreshThreadId(session);
+    try {
+      return await call();
+    } finally {
+      if (!session.turnLive && !session.stopping) await session.evidence?.stop();
+    }
+  }
+
+  /** Ends a paused stop (`stopSession` with `teardown: false`): records are taken again. */
   private unpark(session: ActiveSession): void {
     if (!session.parked) return;
     session.parked = false;
     session.stopping = false;
-    void session.evidence?.start().catch((error: unknown) => {
-      this.log(`evidence restart failed: ${String(error)}`);
-    });
   }
 
   private refreshThreadId(session: ActiveSession): void {
@@ -1299,8 +1432,6 @@ export class PipelineRuntime {
     return {
       sessionId: session.sessionId,
       facts: session.facts,
-      validations: snapshot.validations,
-      failures: snapshot.failures,
       decisions: snapshot.decisions,
       semanticEvents: snapshot.events,
       graphNodes: snapshot.graphNodes,
@@ -1530,6 +1661,7 @@ export class PipelineRuntime {
         buildSessionState(this.opts.db, sessionId, {
           resumable: this.isResumable(sessionId),
           agentThreadId: session?.threadId ?? null,
+          baselineMissing: session?.baselineMissing,
           changeUnitCount,
         }),
       );

@@ -147,7 +147,11 @@ export interface SessionRecord {
   resumeAttempts: number;
 }
 
-export type InstructionStatus = "pending" | "delivered" | "cancelled";
+/**
+ * pending: waits to be sent. launching: a process that runs it is being started; a row that is still here after the
+ * app stopped may or may not have run. delivered and cancelled are final.
+ */
+export type InstructionStatus = "pending" | "launching" | "delivered" | "cancelled";
 
 export type InstructionMode = "queue" | "steer";
 
@@ -743,10 +747,16 @@ export class JevcodeDb {
     return "sessionId, instructionId, mode, text, status, seq, createdAt, deliveredAt";
   }
 
+  /** The instructions that wait to be sent. Only these may be offered to an agent. */
   listPendingInstructions(sessionId: string): InstructionInboxRecord[] {
+    return this.listOpenInstructions(sessionId).filter((row) => row.status === "pending");
+  }
+
+  /** The instructions a person still has to know about: those that wait, and those that may have run. */
+  listOpenInstructions(sessionId: string): InstructionInboxRecord[] {
     const rows = this.db
       .prepare(
-        `SELECT ${this.selectInstructionColumns()} FROM instruction_inbox WHERE sessionId = ? AND status = 'pending' ORDER BY seq ASC`,
+        `SELECT ${this.selectInstructionColumns()} FROM instruction_inbox WHERE sessionId = ? AND status IN ('pending', 'launching') ORDER BY seq ASC`,
       )
       .all(sessionId) as InstructionInboxRecord[];
     return rows;
@@ -794,10 +804,28 @@ export class JevcodeDb {
     return upsert();
   }
 
+  /**
+   * Takes a waiting instruction for the process that is about to run it. False when it was taken before or cancelled,
+   * so it must not run. True for an id that is not in the inbox.
+   */
+  claimInstruction(sessionId: string, instructionId: string): boolean {
+    const { changes } = this.statements
+      .prepare("UPDATE instruction_inbox SET status = 'launching' WHERE sessionId = ? AND instructionId = ? AND status = 'pending'")
+      .run(sessionId, instructionId);
+    return changes > 0 || this.getInstruction(sessionId, instructionId) === undefined;
+  }
+
+  /** The process did not start: the instruction waits again. */
+  releaseInstruction(sessionId: string, instructionId: string): void {
+    this.statements
+      .prepare("UPDATE instruction_inbox SET status = 'pending' WHERE sessionId = ? AND instructionId = ? AND status = 'launching'")
+      .run(sessionId, instructionId);
+  }
+
   markInstructionDelivered(sessionId: string, instructionId: string): void {
     this.statements
       .prepare(
-        "UPDATE instruction_inbox SET status = 'delivered', deliveredAt = ? WHERE sessionId = ? AND instructionId = ?",
+        "UPDATE instruction_inbox SET status = 'delivered', deliveredAt = ? WHERE sessionId = ? AND instructionId = ? AND status IN ('pending', 'launching')",
       )
       .run(nowIso(), sessionId, instructionId);
   }
@@ -805,9 +833,23 @@ export class JevcodeDb {
   markInstructionCancelled(sessionId: string, instructionId: string): void {
     this.statements
       .prepare(
-        "UPDATE instruction_inbox SET status = 'cancelled' WHERE sessionId = ? AND instructionId = ?",
+        "UPDATE instruction_inbox SET status = 'cancelled' WHERE sessionId = ? AND instructionId = ? AND status <> 'delivered'",
       )
       .run(sessionId, instructionId);
+  }
+
+  /**
+   * For the start of the app, when no agent runs. Earlier versions left a queued instruction pending after it ran.
+   * A later turn that started with the same text says that it probably did, so the person decides about it.
+   */
+  flagInstructionsThatRan(): void {
+    this.db
+      .prepare(
+        `UPDATE instruction_inbox SET status = 'launching' WHERE status = 'pending' AND EXISTS (
+           SELECT 1 FROM agent_events AS turn WHERE turn.sessionId = instruction_inbox.sessionId AND turn.type = 'agent_started'
+             AND turn.ts >= instruction_inbox.createdAt AND json_extract(turn.payloadJson, '$.prompt') = instruction_inbox.text)`,
+      )
+      .run();
   }
 
   // ------------------------------------------------------------------
@@ -1085,6 +1127,13 @@ export class JevcodeDb {
           .all(limit) as { payloadJson: string }[]);
     return rows.map((row, i) =>
       parseWith(TelemetryEventSchema, row.payloadJson, `telemetry[${i}]`),
+    );
+  }
+
+  hasTelemetry(sessionId: string, type: string): boolean {
+    return (
+      this.statements.prepare("SELECT 1 FROM telemetry_events WHERE sessionId = ? AND type = ? LIMIT 1").get(sessionId, type) !==
+      undefined
     );
   }
 

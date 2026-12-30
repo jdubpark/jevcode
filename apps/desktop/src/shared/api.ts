@@ -1,14 +1,10 @@
-import {
-  AgentInstructionStatePayloadSchema,
-  MainToRendererChannels,
-} from "@jevcode/contracts";
+import { MainToRendererChannels } from "@jevcode/contracts";
 import type {
   EventStoreType,
   TraceRow,
   TraceRowsPage,
   TraceSessionSummary,
 } from "@jevcode/contracts";
-import type { z } from "zod";
 
 import { IpcError } from "./errors.js";
 import type { ApiKeyName, KeyTestResult, SecretsView } from "./secrets.js";
@@ -26,6 +22,7 @@ import {
   MainToRendererLocalChannels,
 } from "./local-channels.js";
 import type {
+  AgentInstructionStatePayload,
   ComposerPrefillPayload,
   DebugEventsPayload,
   DebugJevDecisionsPayload,
@@ -43,9 +40,7 @@ import type {
 
 export const IPC_ERROR_PREFIX = "jevcode.ipc.";
 
-export type AgentInstructionStatePayload = z.infer<
-  typeof AgentInstructionStatePayloadSchema
->;
+export type { AgentInstructionStatePayload } from "./local-channels.js";
 
 // The preload sandbox stubs node:crypto, so instruction ids are generated
 // without it. Collisions are additionally protected by the durable inbox's
@@ -89,7 +84,8 @@ export interface JevcodeApi {
     close(repoId: string): Promise<void>;
   };
   session: {
-    start(repoId: string, prompt: string): Promise<void>;
+    /** Starts the draft session whose task box the task was written in. */
+    start(repoId: string, sessionId: string, prompt: string): Promise<void>;
     stop(sessionId: string): Promise<void>;
     switchTo(sessionId: string): Promise<void>;
     /** New task: shows the open repository's draft session, which has the task box. */
@@ -245,8 +241,8 @@ export function createJevcodeApi(deps: ApiDeps): JevcodeApi {
       },
     },
     session: {
-      start: async (repoId, prompt) => {
-        await invoke("session:start", { repoId, prompt });
+      start: async (repoId, sessionId, prompt) => {
+        await invoke("session:start", { repoId, sessionId, prompt });
       },
       stop: async (sessionId) => {
         await invoke("session:stop", { sessionId });

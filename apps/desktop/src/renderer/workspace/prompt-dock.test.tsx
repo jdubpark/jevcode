@@ -39,6 +39,7 @@ function Harness(props: {
       sessionId="s1"
       state={props.state}
       resumable={props.resumable ?? true}
+      baselineMissing={false}
       onNewTask={props.onNewTask ?? (() => undefined)}
       composer={composer}
       dispatch={dispatch}
@@ -194,6 +195,21 @@ describe("PromptDock (spec §3.1, §3.7)", () => {
       fireEvent.click(screen.getByRole("button", { name: "Remove unsent instruction" }));
       expect(bridge.agent.cancelInstruction).toHaveBeenCalledWith("s1", "i1");
     });
+  });
+
+  it("shows an instruction that was being sent when the app stopped as one that may have run", () => {
+    const bridge = fakeBridge();
+    render(
+      <Harness
+        bridge={bridge}
+        state="failed"
+        resumable={false}
+        pending={[{ id: "i1", mode: "queue", text: "also add tests", createdAt: "", mayHaveRun: true }]}
+      />,
+    );
+    expect(screen.getByRole("listitem").textContent).toBe("May have run, check the changes · also add testsRemove");
+    fireEvent.click(screen.getByRole("button", { name: "Remove instruction that may have run" }));
+    expect(bridge.agent.cancelInstruction).toHaveBeenCalledWith("s1", "i1");
   });
 
   describe("a trace note held for another session", () => {

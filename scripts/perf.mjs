@@ -99,17 +99,9 @@ async function replayFixture(name, onEmit, onPersist) {
   const surfaces = runtime.snapshotSurfaces(sessionId);
   const ctx = {
     sessionId,
-    facts: [],
-    validations: db.listValidations(sessionId),
-    failures: db.listFailures(sessionId).map((f) => ({
-      id: f.id ?? `${f.validationId}:${f.file}:${f.testName}`,
-      sessionId: f.sessionId,
-      validationId: f.validationId,
-      file: f.file,
-      testName: f.testName,
-      message: f.message,
-      ts: f.ts,
-    })),
+    facts: db
+      .listEvents(sessionId, { limit: 100_000, types: ["evidence_fact"] })
+      .map((event) => JSON.parse(event.payloadJson)),
     decisions: db.listDecisions(sessionId),
     semanticEvents: db.listSemanticEvents(sessionId),
     graphNodes: db.listGraphNodes(sessionId).map((n) => ({

@@ -92,6 +92,8 @@ export function WorkspaceHost(props: WorkspaceHostProps) {
     return (
       <section className="workspace workspace-onboarding">
         <TaskPrompt
+          // One box per draft: a start that finishes later must not clear or report into another draft's box.
+          key={sessionId}
           repo={props.repo}
           agentLine={props.agentLine}
           seed={props.taskSeed}
@@ -119,6 +121,7 @@ export function WorkspaceHost(props: WorkspaceHostProps) {
         sessionId={sessionId}
         state={props.sessionState?.state ?? null}
         resumable={resumable}
+        baselineMissing={props.sessionState?.baselineMissing === true}
         // The new task starts from this one; a review note written for it goes along.
         onNewTask={() => {
           const note = composer.draft.trim();

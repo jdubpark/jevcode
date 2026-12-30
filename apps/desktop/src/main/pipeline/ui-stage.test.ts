@@ -73,8 +73,6 @@ describe("ArchitectureDelta edges (console-explainer M-7)", () => {
     const ctx: UiStageContext = {
       sessionId: SESSION,
       facts: [],
-      validations: snapshot.validations,
-      failures: snapshot.failures,
       decisions: snapshot.decisions,
       semanticEvents: snapshot.events,
       graphNodes: snapshot.graphNodes,
