@@ -23,6 +23,8 @@ export interface PromptDockProps {
    * offers no input, Continue or Resume, which would all fail, and one New task button.
    */
   resumable: boolean;
+  /** Git could not be read before a turn, so the person's own earlier edits may be among the changes shown. */
+  baselineMissing: boolean;
   onNewTask: () => void;
   composer: ComposerState;
   dispatch: Dispatch<ComposerEvent>;
@@ -113,6 +115,11 @@ export function PromptDock(props: PromptDockProps) {
   const { resumable } = props;
   return (
     <section className="prompt-dock" aria-label="Prompt">
+      {props.baselineMissing ? (
+        <p className="dock-note" role="status">
+          Git could not be read before the agent started. Edits you made before then may be shown as the agent&apos;s.
+        </p>
+      ) : null}
       {note !== null ? (
         <p className="dock-note" role="status">
           {note.replaced ? "Newer trace note for another session replaced the earlier one" : "Trace note for another session"}{" "}

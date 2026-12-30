@@ -121,6 +121,7 @@ export function WorkspaceHost(props: WorkspaceHostProps) {
         sessionId={sessionId}
         state={props.sessionState?.state ?? null}
         resumable={resumable}
+        baselineMissing={props.sessionState?.baselineMissing === true}
         // The new task starts from this one; a review note written for it goes along.
         onNewTask={() => {
           const note = composer.draft.trim();

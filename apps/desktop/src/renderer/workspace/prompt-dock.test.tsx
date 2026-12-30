@@ -39,6 +39,7 @@ function Harness(props: {
       sessionId="s1"
       state={props.state}
       resumable={props.resumable ?? true}
+      baselineMissing={false}
       onNewTask={props.onNewTask ?? (() => undefined)}
       composer={composer}
       dispatch={dispatch}

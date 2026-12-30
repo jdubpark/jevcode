@@ -1130,6 +1130,13 @@ export class JevcodeDb {
     );
   }
 
+  hasTelemetry(sessionId: string, type: string): boolean {
+    return (
+      this.statements.prepare("SELECT 1 FROM telemetry_events WHERE sessionId = ? AND type = ? LIMIT 1").get(sessionId, type) !==
+      undefined
+    );
+  }
+
   exportTelemetry(opts?: { sessionId?: string; limit?: number; pretty?: boolean }): string {
     const events = this.listTelemetry(opts);
     return JSON.stringify(events, null, opts?.pretty === false ? 0 : 2);

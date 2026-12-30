@@ -6,7 +6,7 @@ import {
   EVENT_TYPES,
   MainToRendererChannels,
   RendererToMainChannels,
-  SessionStatePayloadSchema,
+  SessionStatePayloadSchema as ContractSessionStatePayloadSchema,
   TRACE_LIST_SESSIONS_MAX,
   TRACE_PAYLOADS_MAX,
   TRACE_ROWS_PAGE_MAX,
@@ -334,6 +334,16 @@ export const KeyStatusSchema = z
 export const SecretsViewSchema = z.object({ canSave: z.boolean(), fileUnreadable: z.boolean(), keys: z.array(KeyStatusSchema) }).strict();
 
 /**
+ * Desktop-side extension of the contracts session:state payload. baselineMissing: Git could not be read before a turn
+ * of the agent, so the person's own earlier edits may be among the changes shown.
+ */
+export const SessionStatePayloadSchema = ContractSessionStatePayloadSchema.extend({
+  baselineMissing: z.boolean().optional(),
+});
+
+export type SessionStatePayload = z.infer<typeof SessionStatePayloadSchema>;
+
+/**
  * Desktop-side extension of the contracts agent:instructionState payload. mayHaveRun: the app stopped while it was
  * sending this one, so nothing sends it again by itself and the person decides.
  */
@@ -376,6 +386,7 @@ export const localToMain = {
 
 export const localFromMain = {
   [MainToRendererChannels.agentInstructionState]: AgentInstructionStatePayloadSchema,
+  [MainToRendererChannels.sessionState]: SessionStatePayloadSchema,
   [MainToRendererLocalChannels.recentRepos]: RecentReposPayloadSchema,
   [MainToRendererLocalChannels.repoSessions]: RepoSessionsPayloadSchema,
   [MainToRendererLocalChannels.sessionSelected]: SessionStatePayloadSchema,

@@ -1,12 +1,12 @@
 import { nowIso } from "@jevcode/contracts";
 import type { AgentState } from "@jevcode/contracts";
-import { SessionStatePayloadSchema } from "@jevcode/contracts";
 import type { JevcodeDb } from "@jevcode/storage";
-import type { z } from "zod";
 
 import { IpcError } from "../shared/errors.js";
+import type { SessionStatePayload } from "../shared/local-channels.js";
 
-export type SessionStatePayload = z.infer<typeof SessionStatePayloadSchema>;
+/** The telemetry row that says a turn started without a baseline (EvidenceSession.begin). */
+export const BASELINE_MISSING = "evidence_baseline_missing";
 
 /** What only the running app knows about a session; the rest of its state is read from the database. */
 export interface LiveSessionView {
@@ -19,6 +19,8 @@ export interface LiveSessionView {
    * (final review B M-3: 32 ms per listChangeUnits at 2,937 units).
    */
   changeUnitCount?: number;
+  /** Whether a turn of the session started without a baseline, when the caller knows. Otherwise the database says. */
+  baselineMissing?: boolean;
 }
 
 export function buildSessionState(
@@ -40,6 +42,7 @@ export function buildSessionState(
     decisionCount: db.getDecisionCount(sessionId),
     openDecisionCount: db.getOpenDecisionCount(sessionId),
     resumable: live.resumable,
+    ...((live.baselineMissing ?? db.hasTelemetry(sessionId, BASELINE_MISSING)) ? { baselineMissing: true } : {}),
     ...(live.agentThreadId !== undefined && live.agentThreadId !== null
       ? { agentThreadId: live.agentThreadId }
       : {}),
