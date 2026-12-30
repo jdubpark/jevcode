@@ -335,17 +335,20 @@ export const SecretsViewSchema = z.object({ canSave: z.boolean(), fileUnreadable
 
 /**
  * Desktop-side extension of the contracts session:state payload. baselineMissing: Git could not be read before a turn
- * of the agent, so the person's own earlier edits may be among the changes shown.
+ * of the agent, so the person's own earlier edits may be among the changes shown. finishing: the agent has ended its
+ * turn and its last edits are still being read; the state turns completed or failed once they are.
  */
 export const SessionStatePayloadSchema = ContractSessionStatePayloadSchema.extend({
   baselineMissing: z.boolean().optional(),
+  finishing: z.boolean().optional(),
 });
 
 export type SessionStatePayload = z.infer<typeof SessionStatePayloadSchema>;
 
 /**
- * Desktop-side extension of the contracts agent:instructionState payload. mayHaveRun: the app stopped while it was
- * sending this one, so nothing sends it again by itself and the person decides.
+ * Desktop-side extension of the contracts agent:instructionState payload. mayHaveRun: the agent, or the app, stopped
+ * after this one was sent and before the agent reported its turn. Nothing sends it again by itself, and the person
+ * decides.
  */
 export const AgentInstructionStatePayloadSchema = ContractInstructionStatePayloadSchema.extend({
   pending: z.array(
@@ -354,6 +357,16 @@ export const AgentInstructionStatePayloadSchema = ContractInstructionStatePayloa
 });
 
 export type AgentInstructionStatePayload = z.infer<typeof AgentInstructionStatePayloadSchema>;
+
+/**
+ * session:selected: everything the window needs to draw the session it now shows. Later session:state and
+ * agent:instructionState pushes only update it, so the window has nothing to wait for and nothing to miss.
+ */
+export const SessionSelectedPayloadSchema = SessionStatePayloadSchema.extend({
+  pending: AgentInstructionStatePayloadSchema.shape.pending,
+});
+
+export type SessionSelectedPayload = z.infer<typeof SessionSelectedPayloadSchema>;
 
 export const localToMain = {
   [RendererToMainChannels.sessionStart]: SessionStartPayloadSchema,
@@ -389,7 +402,7 @@ export const localFromMain = {
   [MainToRendererChannels.sessionState]: SessionStatePayloadSchema,
   [MainToRendererLocalChannels.recentRepos]: RecentReposPayloadSchema,
   [MainToRendererLocalChannels.repoSessions]: RepoSessionsPayloadSchema,
-  [MainToRendererLocalChannels.sessionSelected]: SessionStatePayloadSchema,
+  [MainToRendererLocalChannels.sessionSelected]: SessionSelectedPayloadSchema,
   [MainToRendererLocalChannels.debugTelemetry]: DebugTelemetryPayloadSchema,
   [MainToRendererLocalChannels.preferencesUpdated]:
     PreferencesUpdatedPayloadSchema,

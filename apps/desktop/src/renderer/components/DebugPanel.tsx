@@ -13,6 +13,8 @@ type DebugTab = "events" | "jev" | "narrator" | "logs" | "telemetry" | "instruct
 
 interface DebugPanelProps {
   sessionId: string | undefined;
+  /** The shown session's instructions that wait or may have run. */
+  pending: AgentInstructionStatePayload["pending"];
   onClose: () => void;
 }
 
@@ -91,7 +93,7 @@ export function DebugPanel(props: DebugPanelProps) {
         {tab === "narrator" && <NarratorTab />}
         {tab === "logs" && <LogsTab sessionId={props.sessionId} />}
         {tab === "telemetry" && <TelemetryTab sessionId={props.sessionId} />}
-        {tab === "instructions" && <InstructionsTab sessionId={props.sessionId} />}
+        {tab === "instructions" && <InstructionsTab sessionId={props.sessionId} pending={props.pending} />}
       </div>
     </dialog>
   );
@@ -387,25 +389,8 @@ function TelemetryTab({ sessionId }: { sessionId: string | undefined }) {
   );
 }
 
-function InstructionsTab({ sessionId }: { sessionId: string | undefined }) {
+function InstructionsTab({ sessionId, pending }: Pick<DebugPanelProps, "sessionId" | "pending">) {
   const bridge = getBridge();
-  const [pending, setPending] = useState<AgentInstructionStatePayload["pending"] | null>(null);
-
-  useEffect(() => {
-    setPending(null);
-    const off = bridge.onInstructionState((payload) => {
-      if (!sessionId || payload.sessionId === sessionId) {
-        setPending(payload.pending);
-      }
-    });
-    return () => {
-      off();
-    };
-  }, [bridge, sessionId]);
-
-  if (pending === null) {
-    return <p className="dim">Waiting for instruction state…</p>;
-  }
   if (pending.length === 0) {
     return <p className="dim">No pending instructions.</p>;
   }

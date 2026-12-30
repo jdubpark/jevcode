@@ -27,6 +27,7 @@ function Harness(props: {
   held?: ComposerPrefillPayload;
   noteTargetPrompt?: string;
   resumable?: boolean;
+  finishing?: boolean;
   onNewTask?: () => void;
 }) {
   const [composer, dispatch] = useReducer(composerReducer, "s1", initialComposer);
@@ -39,6 +40,7 @@ function Harness(props: {
       sessionId="s1"
       state={props.state}
       resumable={props.resumable ?? true}
+      finishing={props.finishing ?? false}
       baselineMissing={false}
       onNewTask={props.onNewTask ?? (() => undefined)}
       composer={composer}
@@ -97,6 +99,31 @@ describe("PromptDock (spec §3.1, §3.7)", () => {
     expect(bridge.agent.sendInstruction.mock.invocationCallOrder[0]).toBeLessThan(bridge.agent.resume.mock.invocationCallOrder[0] ?? 0);
   });
 
+  it("a follow-up whose agent could not start is stored once: the box is empty and Continue only resumes", async () => {
+    const bridge = fakeBridge();
+    bridge.agent.resume.mockRejectedValueOnce(new Error("Codex could not be started (no free terminal). Try again."));
+    const { rerender } = render(<Harness bridge={bridge} state="completed" />);
+    fireEvent.change(input(), { target: { value: "also handle Retry-After" } });
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("Codex could not be started");
+    expect(input().value).toBe("");
+
+    rerender(
+      <Harness bridge={bridge} state="completed" pending={[{ id: "i1", mode: "queue", text: "also handle Retry-After", createdAt: "" }]} />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    await waitFor(() => expect(bridge.agent.resume).toHaveBeenCalledTimes(2));
+    expect(bridge.agent.sendInstruction).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+  });
+
+  it("Continue with an empty box needs an instruction that certainly has not run", () => {
+    render(
+      <Harness bridge={fakeBridge()} state="completed" pending={[{ id: "i1", mode: "queue", text: "add tests", createdAt: "", mayHaveRun: true }]} />,
+    );
+    expect((screen.getByRole("button", { name: "Continue" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
   it("lists queued instructions above the prompt line, each cancellable", () => {
     const bridge = fakeBridge();
     render(
@@ -144,6 +171,12 @@ describe("PromptDock (spec §3.1, §3.7)", () => {
     rerender(<Harness bridge={bridge} state="paused" />);
     fireEvent.click(screen.getByRole("button", { name: "Resume" }));
     await waitFor(() => expect(bridge.agent.resume).toHaveBeenCalledWith("s1"));
+  });
+
+  it("a finishing session says so and offers no Pause", () => {
+    render(<Harness bridge={fakeBridge()} state="running" finishing />);
+    expect(document.querySelector(".dock-status")?.textContent).toBe("Finishing");
+    expect(screen.queryByRole("button", { name: "Pause" })).toBeNull();
   });
 
   it("shows a status chip that names a decision the agent waits on", () => {

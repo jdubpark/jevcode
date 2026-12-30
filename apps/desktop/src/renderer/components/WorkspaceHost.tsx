@@ -1,9 +1,8 @@
 import { setActionDispatcher } from "@jevcode/ui-catalog";
 import { useCallback, useEffect, useReducer, useState } from "react";
 
-import type { AgentInstructionStatePayload } from "../../shared/api.js";
 import { getBridge } from "../bridge.js";
-import type { RepoOpenedPayload, SessionStatePayload } from "../payload-types.js";
+import type { RepoOpenedPayload, SessionSelectedPayload } from "../payload-types.js";
 import { EmbeddedWorkspace } from "../workspace/EmbeddedWorkspace.js";
 import { PromptDock } from "../workspace/PromptDock.js";
 import { SurfacesContext, useSessionSurfaces } from "../workspace/session-surfaces.js";
@@ -12,7 +11,7 @@ import { TaskPrompt } from "./TaskPrompt.js";
 
 interface WorkspaceHostProps {
   repo: RepoOpenedPayload | null;
-  sessionState: SessionStatePayload | null;
+  sessionState: SessionSelectedPayload | null;
   agentLine: string;
   taskSeed: string;
   onStart: (prompt: string) => void | Promise<void>;
@@ -31,7 +30,6 @@ export function WorkspaceHost(props: WorkspaceHostProps) {
   const bridge = getBridge();
   const sessionId = props.sessionState?.sessionId ?? null;
   const surfaces = useSessionSurfaces(bridge, props.sessionState);
-  const [pending, setPending] = useState<AgentInstructionStatePayload["pending"]>([]);
   const [composer, dispatchComposer] = useReducer(composerReducer, sessionId, initialComposer);
   const noteSessionId = composer.held?.note.sessionId ?? null;
   const repoId = props.repo?.repoId ?? null;
@@ -44,14 +42,6 @@ export function WorkspaceHost(props: WorkspaceHostProps) {
     return () => {
       setActionDispatcher(undefined);
     };
-  }, [bridge, sessionId]);
-
-  useEffect(() => {
-    setPending([]);
-    if (!sessionId) return undefined;
-    return bridge.onInstructionState((instructionState) => {
-      if (instructionState.sessionId === sessionId) setPending(instructionState.pending);
-    });
   }, [bridge, sessionId]);
 
   useEffect(() => {
@@ -121,6 +111,7 @@ export function WorkspaceHost(props: WorkspaceHostProps) {
         sessionId={sessionId}
         state={props.sessionState?.state ?? null}
         resumable={resumable}
+        finishing={props.sessionState?.finishing === true}
         baselineMissing={props.sessionState?.baselineMissing === true}
         // The new task starts from this one; a review note written for it goes along.
         onNewTask={() => {
@@ -129,7 +120,7 @@ export function WorkspaceHost(props: WorkspaceHostProps) {
         }}
         composer={composer}
         dispatch={dispatchComposer}
-        pending={pending}
+        pending={props.sessionState?.pending ?? []}
         noteTargetPrompt={noteTarget?.sessionId === noteSessionId ? noteTarget?.prompt : undefined}
       />
     </section>

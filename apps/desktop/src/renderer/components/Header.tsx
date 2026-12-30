@@ -1,9 +1,10 @@
-import { agentStateLabel, displayUntrusted, formatDuration } from "@jevcode/trace-viewer/model";
+import { displayUntrusted, formatDuration } from "@jevcode/trace-viewer/model";
 import { useEffect, useState } from "react";
 
 import type { RepoOpenedPayload, SessionStatePayload } from "../payload-types.js";
 import { Glyph } from "./glyph.js";
 import { promptFirstLine } from "./prompt-line.js";
+import { sessionStateLabel } from "./session-state-label.js";
 
 interface HeaderProps {
   repo: RepoOpenedPayload | null;
@@ -33,7 +34,7 @@ export function repoDisplayName(repo: RepoOpenedPayload): string {
  * with no stored end (paused, or ended by a crash) shows the state alone, since its duration is not known.
  */
 function stateChipText(state: SessionStatePayload, now: number): string {
-  const label = agentStateLabel(state.state);
+  const label = sessionStateLabel(state);
   const started = Date.parse(state.startedAt ?? "");
   const end = LIVE_STATES.has(state.state) ? now : Date.parse(state.endedAt ?? "");
   if (!Number.isFinite(started) || !Number.isFinite(end)) return label;

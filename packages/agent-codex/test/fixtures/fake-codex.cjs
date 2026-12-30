@@ -10,6 +10,15 @@ const emit = (event) => {
   process.stdout.write(JSON.stringify(event) + "\n");
 };
 
+// FAKE_CODEX_RESUME: what a resumed process does before it reports a turn. "fail": it ends with an error of its own.
+// "quit": it ends without one. "hold": it waits until it is killed.
+const beforeTurn = args[1] === "resume" ? process.env.FAKE_CODEX_RESUME : undefined;
+if (beforeTurn === "fail") {
+  process.stderr.write("Error: the configuration could not be read\n");
+  process.exit(1);
+}
+if (beforeTurn === "quit") process.exit(0);
+
 const threadId = args[1] === "resume" ? args[2] : "fake-thread-123";
 const prompt = args[args.length - 1];
 // FAKE_CODEX_COMPLETE_ON_INTERRUPT=1: the first (non-resume) process starts a
@@ -37,6 +46,10 @@ function onInterrupt() {
 process.on("SIGINT", onInterrupt);
 
 emit({ type: "thread.started", thread_id: threadId });
+if (beforeTurn === "hold") {
+  setInterval(() => {}, 1000);
+  return;
+}
 emit({ type: "turn.started" });
 if (holdForInterrupt) {
   emit({

@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -112,17 +112,65 @@ describe("PipelineRuntime showExactDiff", () => {
   });
 });
 
+describe("PipelineRuntime stores no secret that the agent, a command or a record shows", () => {
+  it("redacts events, facts, decisions and what is built from them, and still reads the raw test output", async () => {
+    const { root, git } = repository({ "README.md": "1\n" });
+    const session = await mockSession(root, git("rev-parse", "HEAD"));
+    const secret = "Zx9mQ7planted";
+    const base = { sessionId: "sess-1", ts: "2026-12-30T10:00:00.000Z" };
+    try {
+      for (const record of [
+        { ...base, type: "agent_message", role: "assistant", text: `The file says db_password: ${secret}` },
+        { ...base, type: "agent_reasoning", text: `I log in with DB_PASSWORD=${secret}` },
+        { ...base, type: "tool_started", tool: "db.query", input: JSON.stringify({ password: secret }) },
+        { ...base, type: "tool_completed", tool: "db.query", output: JSON.stringify({ password: secret }) },
+        { ...base, type: "approval_requested", command: `DB_PASSWORD=${secret} ./migrate`, rationale: `needs db_password: ${secret}` },
+        { ...base, type: "command_completed", command: "cat config.yml", exitCode: 0, stdout: `db_password: ${secret}\n`, stderr: `db_password: ${secret}\n` },
+        {
+          ...base, type: "command_completed", command: `DB_PASSWORD=${secret} pytest -q`, exitCode: 1, stderr: "",
+          stdout: `FAILED tests/test_a.py::test_bad - AssertionError: db_password: ${secret}\n1 failed in 0.05s\n`,
+        },
+        { ...base, type: "symbol_delta", repoId: "repo-1", path: "src/a.ts", added: [{ name: "dbPassword", kind: "variable", signature: `const dbPassword = "${secret}"`, startLine: 1, endLine: 1 }], removed: [], modified: [] },
+        {
+          id: "dec-1", sessionId: "sess-1", title: `Keep db_password: ${secret}?`, context: `db_password: ${secret}`, severity: "optional",
+          options: [{ id: "yes", label: "Yes", description: `db_password: ${secret}` }], affectedChangeUnits: [], evidence: [], status: "open",
+        },
+      ]) {
+        session.runtime.ingestRecord("sess-1", record as never);
+      }
+      await session.completeTurn();
+      expect(session.runtime.getIngestFailures("sess-1")).toBe(0);
+      expect(session.pushed.length).toBeGreaterThan(8);
+      expect(JSON.stringify(session.pushed)).not.toContain(secret);
+
+      const holding = ["test.db", "test.db-wal"].filter((name) => readFileSync(path.join(root, ".git", name)).includes(secret));
+      expect(holding).toEqual([]);
+
+      const facts = session.db.listEvents("sess-1").filter((row) => row.type === "evidence_fact")
+        .map((row) => JSON.parse(row.payloadJson) as EvidenceFact);
+      expect(facts.map((fact) => fact.type)).toEqual(expect.arrayContaining(["symbol_delta", "command_executed", "test_result"]));
+      const failures = facts.flatMap((fact) => (fact.type === "test_result" ? fact.failures : []));
+      expect(failures).toEqual([expect.objectContaining({ message: expect.stringContaining("[REDACTED:") as unknown })]);
+    } finally {
+      await session.close();
+    }
+  }, 40_000);
+});
+
 /** A mock session in the repository. The agent makes its edits in `onStart`, the moment it runs. */
-async function mockSession(root: string, baseCommit: string, onStart: () => void = () => {}) {
+async function mockSession(root: string, baseCommit: string, onStart: () => void = () => {}, onCompleted: () => void = () => {}) {
   const db = openDb({ dbPath: path.join(root, ".git", "test.db") });
   db.upsertRepository({ id: "repo-1", path: root, gitRoot: root, branch: "main", baseCommit });
   db.createSession({ id: "sess-1", repoId: "repo-1", prompt: "demo" });
   const states: Record<string, unknown>[] = [];
+  const pushed: unknown[] = [];
   const runtime = new PipelineRuntime({
     db,
     emit: (channel, payload) => {
+      pushed.push(payload);
       if (channel === "session:state") states.push(payload as Record<string, unknown>);
       if (channel === "agent:event" && (payload as { type: string }).type === "agent_started") onStart();
+      if (channel === "agent:state" && (payload as { state: string }).state === "completed") onCompleted();
     },
     jevClient: new DegradeClient(),
     log: () => {},
@@ -134,8 +182,10 @@ async function mockSession(root: string, baseCommit: string, onStart: () => void
   const facts = () =>
     db.listEvents("sess-1").filter((row) => row.type === "evidence_fact").map((row) => JSON.parse(row.payloadJson) as EvidenceFact);
   return {
-    db, runtime, states,
+    db, runtime, states, pushed,
     changed: () => filesOf(facts(), "git_hunk").sort(),
+    state: () => db.getSession("sess-1")?.state,
+    agentCompletes: () => runtime.ingestRecord("sess-1", { type: "agent_completed", sessionId: "sess-1", ts: new Date().toISOString() }),
     completeTurn: async () => {
       runtime.ingestRecord("sess-1", { type: "agent_completed", sessionId: "sess-1", ts: new Date().toISOString() });
       await runtime.syncAll();
@@ -212,6 +262,55 @@ describe("PipelineRuntime collects evidence for the agent's turns only", () => {
     } finally {
       await session.close();
     }
+  }, 40_000);
+});
+
+describe("PipelineRuntime announces the end of a turn once its last evidence is read", () => {
+  it("is finishing until then, so an edit made on the announcement is not the agent's", async () => {
+    const { root, git, write } = repository({ "README.md": "1\n" });
+    const session = await mockSession(root, git("rev-parse", "HEAD"), undefined, () => write("src/person.ts", "1\n"));
+    try {
+      write("src/agent.ts", "1\n");
+      session.agentCompletes();
+      expect(session.state()).toBe("running");
+      expect(session.states.at(-1)).toMatchObject({ state: "running", finishing: true });
+      await vi.waitFor(() => expect(session.states.at(-1)?.["state"]).toBe("completed"), { timeout: 10_000 });
+      expect(session.states.at(-1)).not.toHaveProperty("finishing");
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      await session.runtime.syncAll();
+      expect(session.changed()).toEqual(["src/agent.ts"]);
+    } finally {
+      await session.close();
+    }
+  }, 40_000);
+
+  it("keeps the end when the session is stopped or the app quits meanwhile, and drops it when the next message runs", async () => {
+    const { root, git } = repository({ "README.md": "1\n" });
+    const session = await mockSession(root, git("rev-parse", "HEAD"));
+    const started = () =>
+      session.runtime.ingestRecord("sess-1", { type: "agent_started", sessionId: "sess-1", prompt: "next", ts: new Date().toISOString() });
+    try {
+      session.agentCompletes();
+      started();
+      expect(session.states.at(-1)).toMatchObject({ state: "running" });
+      expect(session.states.at(-1)).not.toHaveProperty("finishing");
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      expect(session.state()).toBe("running");
+
+      session.agentCompletes();
+      await session.runtime.stopSession("sess-1", { teardown: false });
+      expect(session.state()).toBe("completed");
+      expect(session.db.listAgentEvents("sess-1").some((event) => event.type === "agent_interrupted")).toBe(false);
+    } finally {
+      await session.close();
+    }
+
+    const other = repository({ "README.md": "1\n" });
+    const quitting = await mockSession(other.root, other.git("rev-parse", "HEAD"));
+    quitting.agentCompletes();
+    quitting.runtime.shutdown();
+    expect(quitting.state()).toBe("completed");
+    quitting.db.close();
   }, 40_000);
 });
 

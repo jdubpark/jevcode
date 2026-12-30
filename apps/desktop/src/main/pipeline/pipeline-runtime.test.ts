@@ -1641,6 +1641,18 @@ describe("PipelineRuntime completion review", () => {
     expect(review.summary).toContain("0 failing test(s)");
   });
 
+  it("keeps a failure when the command runs again and executes no test", async () => {
+    const review = await reviewOf([
+      { command: "pytest -q", runner: "pytest", exitCode: 1, passed: 3, failing: ["tests/test_a.py"] },
+      { command: "pytest -q", runner: "pytest", exitCode: 0, passed: 0 },
+      { command: "bash -lc 'pytest -q'", runner: "pytest", exitCode: 0, passed: 0 },
+      { command: "go test ./...", runner: "go", exitCode: 0, passed: 0 },
+    ]);
+    expect(review.failures).toMatchObject([{ command: "pytest -q", failures: [{ file: "tests/test_a.py" }] }]);
+    expect(review.summary).toContain("1 failing test(s)");
+    expect(review.rows).toEqual(["go test ./...: skipped", "pytest -q: failed"]);
+  });
+
   it("reports a run that failed without naming a test", async () => {
     const review = await reviewOf([{ command: "pytest -q", runner: "pytest", exitCode: 4, passed: 3 }]);
     expect(review.failures).toMatchObject([{ runner: "pytest", command: "pytest -q", exitCode: 4, failures: [] }]);

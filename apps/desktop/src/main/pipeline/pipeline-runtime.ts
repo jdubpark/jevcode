@@ -23,7 +23,7 @@ import type {
 import { CodexAdapter, type InstructionDelivery } from "@jevcode/agent-codex";
 import type { CodingAgentAdapter } from "@jevcode/agent-core";
 import { InMemorySink } from "@jevcode/evidence-engine";
-import { emitInstructionState, type InstructionDeliveryResult } from "./instruction-router.js";
+import { openInstructions, type InstructionDeliveryResult } from "./instruction-router.js";
 import { createJevClient } from "@jevcode/jev-router";
 import type { JevClient } from "@jevcode/jev-router";
 import { PipelineCoordinator } from "@jevcode/semantic-core";
@@ -32,7 +32,7 @@ import { createTelemetryEvent } from "@jevcode/telemetry";
 import type { TelemetryEventInput } from "@jevcode/telemetry";
 
 import { IpcError } from "../../shared/errors.js";
-import { BASELINE_MISSING, buildSessionState } from "../session-service.js";
+import { BASELINE_MISSING, buildSessionState, type LiveSessionView } from "../session-service.js";
 import {
   createEvidenceSession,
   gitDiffFiles,
@@ -52,6 +52,7 @@ import {
 } from "./model-selection.js";
 import { createMainSlicer, type MainSlicer } from "./main-slicer.js";
 import { resolveSessionModelSelection } from "./model-resolution.js";
+import { redactRecord } from "./redactor.js";
 import { deriveRepoContext } from "./repo-context.js";
 import {
   compileCallsiteSurface,
@@ -123,6 +124,9 @@ const LAST_READ_WAIT_MS = 5_000;
 export const SESSION_ENDED_MESSAGE =
   "This session's agent is no longer running, so it can't be continued. Start a new task instead.";
 
+/** How an agent ends a turn by itself. */
+type TurnEnd = "completed" | "failed";
+
 interface ActiveSession {
   sessionId: string;
   repoId: string;
@@ -134,6 +138,8 @@ interface ActiveSession {
   launched: boolean;
   /** The agent runs a turn: from its start until it completes, fails, is interrupted or exits. */
   turnLive: boolean;
+  /** The instruction that the agent was started with, until it reports the turn or ends. */
+  startingInstruction: string | null;
   coordinator: PipelineCoordinator;
   /** The coordinator's stores: the session state counts the change units the unit store already holds (PL-3). */
   stores: PipelineStores;
@@ -144,6 +150,8 @@ interface ActiveSession {
   openDecisions: Set<string>;
   emittedValidationIds: Set<string>;
   agentState: AgentState;
+  /** The agent has ended its turn and its last edits are being read. The end is announced once they are (`done`). */
+  finishing: { state: TurnEnd; done: Promise<void> } | null;
   interruptedForDecision: boolean;
   threadId: string | null;
   evidence: EvidenceSession | null;
@@ -204,6 +212,17 @@ export class PipelineRuntime {
     );
   }
 
+  /** What only the running app knows about a session, for buildSessionState. */
+  liveView(sessionId: string): LiveSessionView {
+    const session = this.sessions.get(sessionId);
+    return {
+      resumable: this.isResumable(sessionId),
+      finishing: session !== undefined && session.finishing !== null,
+      agentThreadId: session?.threadId ?? null,
+      baselineMissing: session?.baselineMissing,
+    };
+  }
+
   async startSession(input: SessionStartOptions): Promise<void> {
     const sessionId = input.sessionId;
     if (this.sessions.has(sessionId)) {
@@ -222,6 +241,7 @@ export class PipelineRuntime {
       adapterKind: "none",
       launched: false,
       turnLive: false,
+      startingInstruction: null,
       coordinator: new PipelineCoordinator({ stores, onRebuildError: (error) => this.log(`pipeline rebuild failed (retried on the next sync): ${String(error)}`) }),
       stores,
       client: this.opts.jevClient ?? this.opts.createJevClient?.() ?? createJevClient(),
@@ -231,6 +251,7 @@ export class PipelineRuntime {
       openDecisions: new Set(),
       emittedValidationIds: new Set(),
       agentState: "starting",
+      finishing: null,
       interruptedForDecision: false,
       threadId: null,
       evidence: null,
@@ -283,7 +304,7 @@ export class PipelineRuntime {
     }
 
     if (mode === "codex" || mode === "auto") {
-      const codex = new CodexAdapter({ sessionId, delivery: this.instructionDelivery(sessionId) });
+      const codex = new CodexAdapter({ sessionId, delivery: this.instructionDelivery(session) });
       const detection = await codex.detect();
       if (detection.available) {
         adapter = codex;
@@ -402,17 +423,35 @@ export class PipelineRuntime {
     this.emitAgentState(session);
   }
 
-  /** The inbox decides whether an instruction still runs, and learns of each launch before anything can offer it again. */
-  private instructionDelivery(sessionId: string): InstructionDelivery {
+  /**
+   * The inbox decides whether an instruction still runs, and learns what became of each one that was launched. A row
+   * that is never settled stays claimed, which the window shows as "May have run".
+   */
+  private instructionDelivery(session: ActiveSession): InstructionDelivery {
     const { db, emit } = this.opts;
-    return {
-      claim: (id) => db.claimInstruction(sessionId, id),
-      release: (id) => db.releaseInstruction(sessionId, id),
-      delivered: (id) => {
-        db.markInstructionDelivered(sessionId, id);
-        emitInstructionState(db, emit, sessionId);
-      },
+    const { sessionId } = session;
+    const changed = (starting: string | null, write?: () => void): void => {
+      session.startingInstruction = starting;
+      // The app is quitting: the database is closed or closes next.
+      if (session.stopping && !session.draining) return;
+      write?.();
+      emit(MainToRendererChannels.agentInstructionState, { sessionId, pending: openInstructions(db, sessionId, starting) });
     };
+    return {
+      claim: (id) => {
+        if (!db.claimInstruction(sessionId, id)) return false;
+        changed(id);
+        return true;
+      },
+      delivered: (id) => changed(null, () => db.markInstructionDelivered(sessionId, id)),
+      release: (id) => changed(null, () => db.releaseInstruction(sessionId, id)),
+      unknown: () => changed(null),
+    };
+  }
+
+  /** The instruction that the session's agent was started with, until the agent reports its turn or ends. */
+  startingInstruction(sessionId: string): string | null {
+    return this.sessions.get(sessionId)?.startingInstruction ?? null;
   }
 
   getIngestFailures(sessionId: string): number {
@@ -444,8 +483,10 @@ export class PipelineRuntime {
     record: IngestibleRecord,
   ): void {
     const sessionId = session.sessionId;
+    const redacted = redactRecord(record);
+    if (redacted.count > 0) this.recordTelemetry(session, "redaction", { count: redacted.count });
     if (EvidenceFactSchema.safeParse(record).success) {
-      const fact = record as EvidenceFact;
+      const fact = redacted.record as EvidenceFact;
       this.opts.db.appendEvidenceFact(sessionId, fact);
       if (fact.type === "command_executed") {
         this.opts.db.recordCommand(sessionId, {
@@ -463,18 +504,19 @@ export class PipelineRuntime {
       return;
     }
     if (NormalizedAgentEventSchema.safeParse(record).success) {
-      const event = record as NormalizedAgentEvent;
+      const event = redacted.record as NormalizedAgentEvent;
       this.opts.db.appendAgentEvent(sessionId, event);
       this.recordTelemetry(session, "agent_event_count", {});
       this.opts.emit(MainToRendererChannels.agentEvent, event);
       this.ingestIntoCoordinator(session, event);
-      this.observeAgentEventForEvidence(session, event);
+      // Test results are read from the raw output, and come back through this door as facts.
+      this.observeAgentEventForEvidence(session, record as NormalizedAgentEvent);
       this.applyAgentStateEvent(session, event);
       this.scheduleSync(session);
       return;
     }
     if (DecisionSchema.safeParse(record).success) {
-      const decision = record as Decision;
+      const decision = redacted.record as Decision;
       const wasOpen = session.openDecisions.has(decision.id);
       this.opts.db.upsertDecision(decision);
       this.ingestIntoCoordinator(session, decision);
@@ -513,7 +555,7 @@ export class PipelineRuntime {
       return;
     }
     if (SemanticEventSchema.safeParse(record).success) {
-      this.ingestIntoCoordinator(session, record);
+      this.ingestIntoCoordinator(session, redacted.record);
       this.scheduleSync(session);
       return;
     }
@@ -551,12 +593,17 @@ export class PipelineRuntime {
    * The app is quitting (index.ts will-quit) and the database closes next. Every session stops at once and writes
    * nothing more: a pass waiting at a slicer yield, or on a Jev client, ends at its next slice check (PassStopped)
    * without touching the database, ingestion drops records, sync timers are cleared, and the agent and the evidence
-   * collector are told to stop without waiting for them. Sessions keep the state the database holds; the boot sweep
-   * (session-recovery.ts) settles them at the next start. Synchronous, so the database can close right after it. Each
-   * coordinator's debounced rebuild is cancelled too: it would write to the closed database.
+   * collector are told to stop without waiting for them. A session whose agent has just ended is stored as ended; the
+   * others keep the state the database holds, and the boot sweep (session-recovery.ts) settles them at the next start.
+   * Synchronous, so the database can close right after it. Each coordinator's debounced rebuild is cancelled too: it
+   * would write to the closed database.
    */
   shutdown(): void {
     for (const session of this.sessions.values()) {
+      if (session.finishing !== null) {
+        this.storeEnd(session, session.finishing.state);
+        session.finishing = null;
+      }
       session.stopping = true;
       session.draining = false;
       if (session.syncTimer !== null) {
@@ -586,7 +633,7 @@ export class PipelineRuntime {
    * edits are read before collecting ends. `teardown: true`, the default (repo
    * close, the replay CLI and soak), releases the session as before. A session
    * stopped before its agent started has nothing to resume, so it is always
-   * released.
+   * released. A session whose agent is just ending by itself keeps that end.
    */
   async stopSession(
     sessionId: string,
@@ -594,6 +641,8 @@ export class PipelineRuntime {
   ): Promise<void> {
     const session = this.sessions.get(sessionId);
     if (session === undefined) return;
+    if (session.finishing !== null) await within(session.finishing.done, LAST_READ_WAIT_MS);
+    if (session.finishing !== null) this.endTurn(session, session.finishing.state);
     // D10: stopping a live session pauses it (resumable). Record why before
     // `stopping` makes ingestRecord drop records.
     const pausing =
@@ -654,6 +703,8 @@ export class PipelineRuntime {
 
   async interrupt(sessionId: string): Promise<void> {
     const session = this.requireSession(sessionId);
+    // The agent has ended by itself: nothing is left to pause.
+    if (session.finishing !== null) return;
     await session.adapter?.interrupt();
     session.agentState = "paused";
     this.opts.db.setSessionState(sessionId, "paused");
@@ -673,10 +724,6 @@ export class PipelineRuntime {
       this.log(
         `session ${sessionId}: resume budget exhausted (${attempts} attempt(s)); marking failed`,
       );
-      session.agentState = "failed";
-      this.opts.db.setSessionState(sessionId, "failed");
-      this.opts.db.setSessionEnded(sessionId);
-      this.opts.db.setExecutionClaim(sessionId, null);
       const failed: NormalizedAgentEvent = {
         type: "agent_failed",
         sessionId,
@@ -687,8 +734,7 @@ export class PipelineRuntime {
       // ingestRecord, which would rerun the terminal transition.
       this.opts.db.appendAgentEvent(sessionId, failed);
       this.opts.emit(MainToRendererChannels.agentEvent, failed);
-      this.emitAgentState(session);
-      this.emitSessionState(sessionId);
+      this.endSession(session, "failed");
       return;
     }
     await this.relaunch(session, async () => {
@@ -719,15 +765,6 @@ export class PipelineRuntime {
     this.unpark(session);
     this.refreshThreadId(session);
     return send();
-  }
-
-  async pendingInstructionIds(sessionId: string): Promise<string[]> {
-    const session = this.requireSession(sessionId);
-    const adapter = session.adapter as
-      | (CodingAgentAdapter & { pendingInstructions?: () => Promise<string[]> })
-      | null;
-    if (adapter?.pendingInstructions === undefined) return [];
-    return adapter.pendingInstructions();
   }
 
   async cancelAgentInstruction(
@@ -997,26 +1034,11 @@ export class PipelineRuntime {
         }
         break;
       case "agent_completed":
-        this.turnEnded(session);
-        if (session.agentState !== "waiting_decision") {
-          this.refreshThreadId(session);
-          this.completeTurn(session);
-        }
+        this.refreshThreadId(session);
+        this.finishTurn(session, "completed");
         break;
       case "agent_failed":
-        this.turnEnded(session);
-        if (session.agentState === "waiting_decision") {
-          session.agentState = "paused";
-          this.opts.db.setSessionState(session.sessionId, "paused");
-          this.emitAgentState(session);
-        } else {
-          session.agentState = "failed";
-          this.opts.db.setSessionState(session.sessionId, "failed");
-          this.opts.db.setSessionEnded(session.sessionId);
-          this.opts.db.setExecutionClaim(session.sessionId, null);
-          this.emitAgentState(session);
-          this.emitSessionState(session.sessionId);
-        }
+        this.finishTurn(session, "failed");
         break;
       case "agent_interrupted":
         // D10: interrupt and stop pause the session; it is never failed or
@@ -1037,9 +1059,11 @@ export class PipelineRuntime {
   private handleAgentExit(session: ActiveSession, code: number): void {
     if (session.stopping) return;
     this.log(`session ${session.sessionId} agent exited with code ${code}`);
-    this.turnEnded(session);
     this.refreshThreadId(session);
+    // The process of a turn that has ended already.
+    if (session.finishing !== null) return;
     if (session.agentState === "waiting_decision") {
+      this.turnEnded(session);
       session.agentState = "paused";
       session.interruptedForDecision = true;
       this.opts.db.setSessionState(session.sessionId, "paused");
@@ -1048,7 +1072,7 @@ export class PipelineRuntime {
       return;
     }
     if (code === 0 && session.agentState === "running") {
-      this.completeTurn(session);
+      this.finishTurn(session, "completed");
       return;
     }
     if (
@@ -1060,13 +1084,10 @@ export class PipelineRuntime {
       this.log(
         `session ${session.sessionId} exited nonzero while ${session.agentState}; marking failed`,
       );
-      session.agentState = "failed";
-      this.opts.db.setSessionState(session.sessionId, "failed");
-      this.opts.db.setSessionEnded(session.sessionId);
-      this.opts.db.setExecutionClaim(session.sessionId, null);
-      this.emitAgentState(session);
-      this.emitSessionState(session.sessionId);
+      this.finishTurn(session, "failed");
+      return;
     }
+    this.turnEnded(session);
   }
 
   /**
@@ -1082,35 +1103,87 @@ export class PipelineRuntime {
     this.emitAgentState(session);
   }
 
-  /** The turn ended well. A completed turn also ends any run of failed resumes, so the resume budget starts over. */
-  private completeTurn(session: ActiveSession): void {
-    session.agentState = "completed";
-    this.opts.db.setSessionState(session.sessionId, "completed");
-    this.opts.db.setSessionEnded(session.sessionId);
-    this.opts.db.setExecutionClaim(session.sessionId, null);
-    this.opts.db.resetResumeAttempts(session.sessionId);
+  /**
+   * The agent ended its turn. The end is announced only after its last edits are read and collecting has stopped, so
+   * nothing the person changes from then on is taken for the agent's. Until then the session is finishing, unless the
+   * agent goes straight on with a queued message.
+   */
+  private finishTurn(session: ActiveSession, state: TurnEnd): void {
+    // A completed turn ends any run of failed resumes, so the resume budget starts over.
+    if (state === "completed") this.opts.db.resetResumeAttempts(session.sessionId);
+    if (session.finishing !== null) {
+      session.finishing.state = state;
+      return;
+    }
+    const last = this.turnEnded(session);
+    if (last === null || session.agentState === "waiting_decision") {
+      this.endTurn(session, state);
+      return;
+    }
+    const finishing = {
+      state,
+      done: last.then(() => {
+        if (session.finishing === finishing) this.endTurn(session, finishing.state);
+      }),
+    };
+    session.finishing = finishing;
+    this.emitSessionState(session.sessionId);
+  }
+
+  private endTurn(session: ActiveSession, state: TurnEnd): void {
+    session.finishing = null;
+    if (session.agentState === "waiting_decision") {
+      // The open decision keeps the session waiting after a completed turn. After a failed one the agent is gone.
+      if (state === "failed") {
+        session.agentState = "paused";
+        this.opts.db.setSessionState(session.sessionId, "paused");
+        this.emitAgentState(session);
+      }
+      this.emitSessionState(session.sessionId);
+      return;
+    }
+    this.endSession(session, state);
+    if (state === "completed") void this.syncSession(session, { completing: true });
+  }
+
+  private endSession(session: ActiveSession, state: TurnEnd): void {
+    this.storeEnd(session, state);
     this.emitAgentState(session);
     this.emitSessionState(session.sessionId);
-    void this.syncSession(session, { completing: true });
+  }
+
+  private storeEnd(session: ActiveSession, state: TurnEnd): void {
+    session.agentState = state;
+    this.opts.db.setSessionState(session.sessionId, state);
+    this.opts.db.setSessionEnded(session.sessionId);
+    this.opts.db.setExecutionClaim(session.sessionId, null);
   }
 
   /** The adapter's agent runs. One that goes straight on with a queued message is still being watched. */
   private turnStarted(session: ActiveSession): void {
     session.turnLive = true;
     session.evidence?.carryOn();
+    if (session.finishing === null) return;
+    session.finishing = null;
+    this.emitSessionState(session.sessionId);
   }
 
-  /** The turn is over: its last edits are read now, and collecting stops. The next pass waits for them. */
-  private turnEnded(session: ActiveSession): void {
-    if (!session.turnLive || session.stopping) return;
+  /**
+   * The turn is over: its last edits are read now, and collecting stops. The next pass waits for them, and so does the
+   * caller. Null when nothing is being collected.
+   */
+  private turnEnded(session: ActiveSession): Promise<void> | null {
+    if (!session.turnLive || session.stopping) return null;
     session.turnLive = false;
+    if (session.evidence?.collecting !== true) return null;
     const last = this.readLastEvidence(session);
     session.syncChain = session.syncChain.then(() => last);
+    return last;
   }
 
   private async readLastEvidence(session: ActiveSession): Promise<void> {
     const evidence = session.evidence;
-    if (evidence === null || !evidence.collecting) return;
+    if (evidence === null) return;
     try {
       await evidence.collect();
       if (!session.turnLive && !session.stopping) await evidence.stop();
@@ -1141,7 +1214,8 @@ export class PipelineRuntime {
     session.baselineMissing = true;
     this.opts.db.appendTelemetry(BASELINE_MISSING, {}, session.sessionId);
     this.log(`session ${session.sessionId}: git could not be read before the turn; every change is reported`);
-    this.emitSessionState(session.sessionId);
+    // A session that starts is still a draft in the window, and its first turn brings this along.
+    if (session.launched) this.emitSessionState(session.sessionId);
   }
 
   /**
@@ -1658,12 +1732,7 @@ export class PipelineRuntime {
       const changeUnitCount = session?.stores.units.all().length;
       this.opts.emit(
         MainToRendererChannels.sessionState,
-        buildSessionState(this.opts.db, sessionId, {
-          resumable: this.isResumable(sessionId),
-          agentThreadId: session?.threadId ?? null,
-          baselineMissing: session?.baselineMissing,
-          changeUnitCount,
-        }),
+        buildSessionState(this.opts.db, sessionId, { ...this.liveView(sessionId), changeUnitCount }),
       );
     } catch {
       // session may be mid-teardown

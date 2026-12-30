@@ -175,6 +175,13 @@ describe("instruction inbox", () => {
       ["asked_again", "pending"],
     ]);
     expect(db.getInstruction(SESSION, "steered")?.status).toBe("delivered");
+
+    // This version releases a row when the agent failed before the turn. That one did not run, also after a restart.
+    expect(db.claimInstruction(SESSION, "waits")).toBe(true);
+    started("add tests", "2026-12-01T10:10:00.000Z");
+    db.releaseInstruction(SESSION, "waits");
+    db.flagInstructionsThatRan();
+    expect(db.getInstruction(SESSION, "waits")?.status).toBe("pending");
     db.close();
   });
 

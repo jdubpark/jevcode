@@ -2,6 +2,7 @@ import { MainToRendererChannels } from "@jevcode/contracts";
 import type { AgentInstruction } from "@jevcode/contracts";
 import type { JevcodeDb } from "@jevcode/storage";
 
+import type { AgentInstructionStatePayload } from "../../shared/local-channels.js";
 import type { EmitFn } from "./types.js";
 
 export type InstructionDeliveryResult = "delivered" | "queued" | "declined";
@@ -14,14 +15,14 @@ export type InstructionDeliveryResult = "delivered" | "queued" | "declined";
 export interface InstructionDeliverer {
   /**
    * Attempt to hand an instruction to the agent.
-   * - "delivered": the agent accepted it now.
-   * - "queued": the agent keeps it in its own queue (delivery is durable
-   *   there too; the inbox row stays pending until confirmed).
+   * - "delivered": the agent runs it.
+   * - "queued": the agent keeps it, or was started with it and has not reported the turn yet. The inbox row says
+   *   later what became of it.
    * - "declined": the agent cannot take it now; keep it pending in the inbox.
    */
   deliver(instruction: AgentInstruction): Promise<InstructionDeliveryResult>;
-  /** Instruction ids the agent currently holds undelivered. */
-  pending(): Promise<string[]>;
+  /** The instruction that the session's agent was started with, until the agent reports its turn or ends. */
+  starting(sessionId: string): string | null;
   /** Best-effort withdrawal of an undelivered instruction from the agent. */
   cancel(instructionId: string): Promise<void>;
 }
@@ -33,18 +34,25 @@ export interface InstructionRouterDeps {
   log?: (message: string) => void;
 }
 
-/** Tells the window which of the session's instructions wait, and which may have run when the app stopped. */
-export function emitInstructionState(db: JevcodeDb, emit: EmitFn, sessionId: string): void {
-  emit(MainToRendererChannels.agentInstructionState, {
-    sessionId,
-    pending: db.listOpenInstructions(sessionId).map((record) => ({
+/**
+ * The session's instructions that a person still has to know about: those that wait, and those that may have run. The
+ * one that the agent is being started with (`starting`) is neither, and is left out.
+ */
+export function openInstructions(
+  db: JevcodeDb,
+  sessionId: string,
+  starting: string | null,
+): AgentInstructionStatePayload["pending"] {
+  return db
+    .listOpenInstructions(sessionId)
+    .filter((record) => record.instructionId !== starting)
+    .map((record) => ({
       id: record.instructionId,
       mode: record.mode,
       text: record.text,
       createdAt: record.createdAt,
       ...(record.status === "launching" ? { mayHaveRun: true } : {}),
-    })),
-  });
+    }));
 }
 
 /**
@@ -82,6 +90,11 @@ export class InstructionRouter {
     sessionId: string,
     instructionId: string,
   ): Promise<void> {
+    if (this.deliverer.starting(sessionId) === instructionId) {
+      // Too late: the agent was started with it.
+      this.emitState(sessionId);
+      return;
+    }
     // The durable mark comes first: even if the agent-side cancel fails, the
     // inbox reflects the user's intent and the glue can reconcile later.
     this.db.markInstructionCancelled(sessionId, instructionId);
@@ -112,8 +125,13 @@ export class InstructionRouter {
     this.emitState(sessionId);
   }
 
+  /** What the window shows of the session's inbox. */
+  open(sessionId: string): AgentInstructionStatePayload["pending"] {
+    return openInstructions(this.db, sessionId, this.deliverer.starting(sessionId));
+  }
+
   private emitState(sessionId: string): void {
-    emitInstructionState(this.db, this.emit, sessionId);
+    this.emit(MainToRendererChannels.agentInstructionState, { sessionId, pending: this.open(sessionId) });
   }
 
   private async attemptDelivery(

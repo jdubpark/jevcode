@@ -21,6 +21,8 @@ export interface LiveSessionView {
   changeUnitCount?: number;
   /** Whether a turn of the session started without a baseline, when the caller knows. Otherwise the database says. */
   baselineMissing?: boolean;
+  /** The agent has ended its turn and its last edits are still being read, so the stored state is not the end yet. */
+  finishing?: boolean;
 }
 
 export function buildSessionState(
@@ -43,6 +45,7 @@ export function buildSessionState(
     openDecisionCount: db.getOpenDecisionCount(sessionId),
     resumable: live.resumable,
     ...((live.baselineMissing ?? db.hasTelemetry(sessionId, BASELINE_MISSING)) ? { baselineMissing: true } : {}),
+    ...(live.finishing === true ? { finishing: true } : {}),
     ...(live.agentThreadId !== undefined && live.agentThreadId !== null
       ? { agentThreadId: live.agentThreadId }
       : {}),

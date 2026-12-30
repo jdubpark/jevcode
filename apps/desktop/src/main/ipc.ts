@@ -202,8 +202,7 @@ export function registerIpcHandlers(deps: IpcDeps): IpcSessionControl {
     }
   }
 
-  const sessionView = (sessionId: string) =>
-    buildSessionState(deps.db, sessionId, { resumable: deps.runtime.isResumable(sessionId) });
+  const sessionView = (sessionId: string) => buildSessionState(deps.db, sessionId, deps.runtime.liveView(sessionId));
 
   function emitSessionState(sessionId: string): void {
     sendToRenderer(MainToRendererChannels.sessionState, sessionView(sessionId));
@@ -220,7 +219,10 @@ export function registerIpcHandlers(deps: IpcDeps): IpcSessionControl {
     // Lane 07 fix I-2: the session explainer runs the sync it kept while this session was not open.
     const repoRoot = deps.state.repo?.gitRoot;
     if (repoRoot !== undefined) toExplainer("sessionSwitched", (explainer) => explainer.sessionSwitched(repoRoot));
-    sendToRenderer(MainToRendererLocalChannels.sessionSelected, sessionView(session.id));
+    sendToRenderer(MainToRendererLocalChannels.sessionSelected, {
+      ...sessionView(session.id),
+      pending: deps.instructionRouter.open(session.id),
+    });
     void deps.instructionRouter.reloadPending(session.id);
   }
 
@@ -408,8 +410,8 @@ export function registerIpcHandlers(deps: IpcDeps): IpcSessionControl {
       } else {
         deps.db.setSessionState(sessionId, "failed");
         deps.db.setSessionEnded(sessionId);
-        emitSessionState(sessionId);
       }
+      emitSessionState(sessionId);
       throw error;
     }
     // Not when its repository was closed during the start: that would open the closed one's codebase map again.

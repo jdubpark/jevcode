@@ -17,10 +17,13 @@ import type {
   TimelineEvent,
   UIIntent,
 } from "@jevcode/contracts";
-import { testRunFailed } from "@jevcode/contracts";
+import { testRunFailed, testRunOutcome } from "@jevcode/contracts";
+import { normalizeCommand } from "@jevcode/trace-viewer/model";
 import { compileUI } from "@jevcode/ui-compiler";
 import type { CompilePayload, FailureData, TimelineData } from "@jevcode/ui-compiler";
 import type { GraphEdge, GraphNode } from "@jevcode/semantic-core";
+
+import { lastTestRuns } from "./last-test-runs.js";
 
 export interface UiStageContext {
   sessionId: string;
@@ -97,16 +100,10 @@ export function diffSpecs(
 
 type TestRun = Extract<EvidenceFact, { type: "test_result" }>;
 
-/** The last run of each test command, newest first. It replaces what earlier runs of the command said. */
-function lastTestRuns(ctx: UiStageContext): TestRun[] {
-  const runs = new Map<string, TestRun>();
-  for (const fact of ctx.facts) {
-    if (fact.type !== "test_result") continue;
-    const command = fact.command.trim();
-    runs.delete(command);
-    runs.set(command, fact);
-  }
-  return [...runs.values()].reverse();
+/** The last run of each test command, newest first. */
+function newestTestRuns(ctx: UiStageContext): TestRun[] {
+  const runs = ctx.facts.filter((fact) => fact.type === "test_result");
+  return lastTestRuns(runs, (run) => normalizeCommand(run.command), testRunOutcome).reverse();
 }
 
 /**
@@ -114,7 +111,7 @@ function lastTestRuns(ctx: UiStageContext): TestRun[] {
  * unit with the failing file is validated by a later run, so this never contradicts a unit's own status.
  */
 function standingFailures(ctx: UiStageContext): TestRun[] {
-  return lastTestRuns(ctx)
+  return newestTestRuns(ctx)
     .filter(testRunFailed)
     .flatMap((run) => {
       const failures = run.failures.filter((failure) => {
@@ -144,9 +141,9 @@ function failureData(run: TestRun, title: string, ctx: UiStageContext): FailureD
 }
 
 function matrixRows(ctx: UiStageContext): MatrixRow[] {
-  return lastTestRuns(ctx).map((run) => ({
+  return newestTestRuns(ctx).map((run) => ({
     name: run.command,
-    status: testRunFailed(run) ? "failed" : run.passed > 0 ? "passed" : "skipped",
+    status: testRunOutcome(run),
     passed: run.passed,
     failed: run.failed,
     skipped: run.skipped,

@@ -96,6 +96,9 @@ export interface OverviewStateValue {
   narrative: OverviewSnapshot["narrative"];
 }
 
+/** Preference: the rows that an earlier version left in the instruction inbox were checked (flagInstructionsThatRan). */
+const EARLIER_INBOX_CHECKED_KEY = "inbox.earlierRowsChecked";
+
 const ComponentTextValueSchema = z.object({
   purpose: ComponentSchema.shape.purpose,
   role: RoleSchema,
@@ -815,7 +818,7 @@ export class JevcodeDb {
     return changes > 0 || this.getInstruction(sessionId, instructionId) === undefined;
   }
 
-  /** The process did not start: the instruction waits again. */
+  /** The instruction certainly did not run: it waits again. */
   releaseInstruction(sessionId: string, instructionId: string): void {
     this.statements
       .prepare("UPDATE instruction_inbox SET status = 'pending' WHERE sessionId = ? AND instructionId = ? AND status = 'launching'")
@@ -840,9 +843,11 @@ export class JevcodeDb {
 
   /**
    * For the start of the app, when no agent runs. Earlier versions left a queued instruction pending after it ran.
-   * A later turn that started with the same text says that it probably did, so the person decides about it.
+   * A later turn that started with the same text says that it probably did, so the person decides about it. Done once
+   * for each database: this version leaves a row pending only when it did not run.
    */
   flagInstructionsThatRan(): void {
+    if (this.getPreference(EARLIER_INBOX_CHECKED_KEY) === true) return;
     this.db
       .prepare(
         `UPDATE instruction_inbox SET status = 'launching' WHERE status = 'pending' AND EXISTS (
@@ -850,6 +855,7 @@ export class JevcodeDb {
              AND turn.ts >= instruction_inbox.createdAt AND json_extract(turn.payloadJson, '$.prompt') = instruction_inbox.text)`,
       )
       .run();
+    this.setPreference(EARLIER_INBOX_CHECKED_KEY, true);
   }
 
   // ------------------------------------------------------------------

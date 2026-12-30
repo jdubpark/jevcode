@@ -22,7 +22,7 @@ import type { JevcodeDb } from "@jevcode/storage";
 import type { PipelineCoordinator } from "@jevcode/semantic-core";
 
 import type { JevStageUnitState } from "./types.js";
-import { redactEvidenceFact, redactText } from "./redactor.js";
+import { redactText } from "./redactor.js";
 
 export interface JevStageDeps {
   db: JevcodeDb;
@@ -92,34 +92,14 @@ export async function runJevStage(deps: JevStageDeps): Promise<JevStageResult> {
   const outcomes: JevUnitOutcome[] = [];
   const logs: JevDecisionLog[] = [];
 
-  let redactionCount = 0;
+  // The facts and units were redacted when they were ingested (redactRecord). The task is kept as typed.
   const redactedPrompt = redactText(deps.taskPrompt);
-  redactionCount += redactedPrompt.count;
-  const redactedFacts = deps.facts.map((fact) => {
-    const redacted = redactEvidenceFact(fact);
-    redactionCount += redacted.count;
-    return redacted.fact;
-  });
-  const redactedUnits = new Map<string, (typeof snapshot.units)[number]>();
-  for (const unit of snapshot.units) {
-    const title = redactText(unit.title);
-    redactionCount += title.count;
-    if (unit.intent !== undefined) {
-      const intent = redactText(unit.intent);
-      redactionCount += intent.count;
-      redactedUnits.set(unit.id, { ...unit, title: title.text, intent: intent.text });
-    } else {
-      redactedUnits.set(unit.id, { ...unit, title: title.text });
-    }
-  }
-  if (redactionCount > 0) {
-    deps.onRedaction?.(redactionCount);
-  }
+  if (redactedPrompt.count > 0) deps.onRedaction?.(redactedPrompt.count);
 
   const sessionCtx: SessionContext = {
     sessionId: deps.sessionId,
     taskPrompt: redactedPrompt.text,
-    facts: redactedFacts,
+    facts: [...deps.facts],
     decisionsForUnit: {},
   };
   for (const decision of deps.decisions) {
@@ -139,7 +119,7 @@ export async function runJevStage(deps: JevStageDeps): Promise<JevStageResult> {
     await deps.pace?.();
     const inputs = batch.map((unit) =>
       attentionInputFromChangeUnit(
-        redactedUnits.get(unit.id) ?? unit,
+        unit,
         sessionCtx,
         snapshot.decisionVersions.get(unit.id) ?? 1,
       ),

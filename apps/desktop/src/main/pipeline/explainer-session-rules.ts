@@ -28,6 +28,7 @@ import {
 } from "@jevcode/trace-viewer/model";
 
 import { NARRATOR_BACKOFF_MS } from "./explainer-narration.js";
+import { lastTestRuns } from "./last-test-runs.js";
 import { redactText } from "./redactor.js";
 
 // Rule-based parts of the session explainer (spec §6.1, §6.5): highlights, narrator inputs and the
@@ -98,15 +99,11 @@ export function repoRelative(repoRoot: string, path: string): string {
  * (the test_result fact joins its own command step), not from change-unit attachment.
  */
 export function latestTestRuns(session: TraceSession): Step[] {
-  const latest = new Map<string, Step>();
-  for (const step of session.steps) {
-    if (step.tests === undefined || step.status === "running") continue;
-    const target = step.target ?? step.id;
-    // A run without a single test leaves the earlier result standing.
-    if (step.status !== "failed" && testRunOutcome(step.tests) === "skipped" && latest.has(target)) continue;
-    latest.set(target, step);
-  }
-  return [...latest.values()].sort((a, b) => a.firstSeq - b.firstSeq);
+  return lastTestRuns(
+    session.steps.filter((step) => step.tests !== undefined && step.status !== "running"),
+    (step) => step.target ?? step.id,
+    (step) => (step.tests === undefined || step.status === "failed" ? "failed" : testRunOutcome(step.tests)),
+  ).sort((a, b) => a.firstSeq - b.firstSeq);
 }
 
 /** Files of the failing tests in the latest run of each command. */

@@ -8,7 +8,7 @@ import type { z } from "zod";
 
 export type RepoOpenedPayload = z.infer<typeof RepoOpenedPayloadSchema>;
 
-export type { SessionStatePayload } from "../shared/local-channels.js";
+export type { SessionSelectedPayload, SessionStatePayload } from "../shared/local-channels.js";
 
 export type UiSpecPayload = z.infer<typeof UiSpecPayloadSchema>;
 
