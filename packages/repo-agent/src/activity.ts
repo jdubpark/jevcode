@@ -1,7 +1,7 @@
 import { createReadStream } from "node:fs";
 import { lstat } from "node:fs/promises";
 import { createInterface } from "node:readline";
-import { clean } from "./io.js";
+import { clean, cleanLines } from "./io.js";
 
 export interface Activity {
   source: string;
@@ -33,9 +33,10 @@ function content(value: unknown): string {
   }).filter(Boolean).join("\n");
 }
 
-function eventText(raw: string): string {
+/** The observable text of one structured event. Null for a line of plain text. */
+function eventText(raw: string): string | null {
   let data: Record<string, unknown>;
-  try { data = record(JSON.parse(raw)); } catch { return /^\s*[{[]/.test(raw) ? "" : raw; }
+  try { data = record(JSON.parse(raw)); } catch { return /^\s*[{[]/.test(raw) ? "" : null; }
   const item = record(data.item ?? data.payload ?? data.message ?? data);
   const type = String(item.type ?? data.type ?? "");
   if ([data.channel, item.channel].some(channel => ["analysis", "reasoning", "thinking"].includes(String(channel)))) return "";
@@ -75,10 +76,15 @@ export async function readActivityText(text: string, source: string): Promise<Ac
 async function collectActivity(lines: AsyncIterable<string> | Iterable<string>, source: string, truncated: boolean): Promise<ActivityLog> {
   const records: Activity[] = [];
   const seen = new Map<string, Activity>();
+  const raw: string[] = [];
+  for await (const line of lines) raw.push(line);
+  const events = raw.map(eventText);
+  // In a plain-text log a value can go on for several lines, so its lines are cleaned as one text.
+  const plain = cleanLines(raw.map((line, index) => events[index] === null ? line : "").join("\n"));
   let linesRead = 0;
   let unsupported = 0;
   let privateKey = false;
-    for await (const line of lines) {
+    for (const line of raw) {
       linesRead += 1;
       if (line.trim() === "") continue;
       if (privateKey) {
@@ -91,7 +97,8 @@ async function collectActivity(lines: AsyncIterable<string> | Iterable<string>, 
         unsupported += 1;
         continue;
       }
-      const text = clean(eventText(line)).trim();
+      const event = events[linesRead - 1] ?? null;
+      const text = (event === null ? plain[linesRead - 1] ?? "" : clean(event)).trim();
       if (!text) { unsupported += 1; continue; }
       // Bound each record, retaining the end where command summaries usually occur.
       const clipped = text.length > 1400 ? `${text.slice(0, 800)}\n[record shortened]\n${text.slice(-500)}` : text;

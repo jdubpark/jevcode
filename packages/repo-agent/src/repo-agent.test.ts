@@ -6,6 +6,7 @@ import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import { collectRepository } from "./collect.js";
 import { readActivity } from "./activity.js";
+import { verifyClaims } from "./jev.js";
 import { renderBrief, validateBrief, type Brief } from "./report.js";
 import { changesSince, checkpointOf, readCheckpoint, saveCheckpoint, previousContext, resolveStateDirectory } from "./state.js";
 import { isSecretName } from "@jevcode/codebase-map";
@@ -157,6 +158,24 @@ describe("repository briefing boundary", () => {
     const activity = await readActivity(log, "activity:1");
     expect(activity.records).toHaveLength(5);
     expect(JSON.stringify(activity)).not.toContain(value);
+  });
+
+  it("hides a value whose key is on an earlier line of a log or of a cited file", async () => {
+    const root = await fixture();
+    const log = path.join(root, "log.txt");
+    await writeFile(log, "$ cat config.yaml\npassword: |\n  Zx9mQ7planted\n  second\nretries: 3\n");
+    expect((await readActivity(log, "activity:01")).records.map(({ line, text }) => [line, text])).toEqual([
+      [1, "$ cat config.yaml"], [2, "password: |"], [3, "[REDACTED:password]"], [5, "retries: 3"],
+    ]);
+
+    await writeFile(path.join(root, "src/config.yaml"), [
+      "tls: |", "  -----BEGIN PRIVATE KEY-----", "  Zx9mQ7planted", "  -----END PRIVATE KEY-----", "password: >", "  one", "  two", "  Zx9mQ7planted", "  four", "retries: 3", "",
+    ].join("\n"));
+    const context = await collectRepository({ repo: root });
+    const claim = { text: "The service retries three times.", citations: [{ source: "src/config.yaml", line: 10 }] };
+    const sent: unknown[] = [];
+    await verifyClaims({ systemOne: async (request) => { sent.push(request.state); return { answers: {} }; } }, { ...report(), review: [], architecture: [claim] }, context).catch(() => {});
+    expect(JSON.stringify(sent)).toContain('"excerpt":"[REDACTED:password] [REDACTED:password] retries: 3"');
   });
 
   it("validates real source lines, rejects stale and fabricated evidence, and isolates durable state by checkout", async () => {
