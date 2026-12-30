@@ -1,11 +1,16 @@
 import { useActions } from "@json-render/react";
-import { useState } from "react";
+import { useContext, useState } from "react";
 
 import type { AnswerDecisionParams, DecisionProps } from "@jevcode/contracts";
 
+import { actionErrorText } from "../actions.js";
+import { SurfaceReadOnlyContext } from "../read-only.js";
+
 export function Decision({ props }: { props: DecisionProps }) {
   const { execute } = useActions();
+  const readOnly = useContext(SurfaceReadOnlyContext);
   const [selected, setSelected] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
   const answerRef = props.actions?.find((a) => a.action === "answer_decision");
   const delegateRef = props.actions?.find(
     (a) => a.action === "delegate_decision",
@@ -18,8 +23,17 @@ export function Decision({ props }: { props: DecisionProps }) {
   const decisionId = answerParams?.decisionId ?? props.decisionId;
   const evidence = answerParams?.evidence;
 
+  /** Marks the choice while it is sent. A refused answer takes the mark back and says why: nothing was chosen. */
+  const send = (mark: string, action: string, params: Record<string, unknown>): void => {
+    setSelected(mark);
+    setError(null);
+    execute({ action, params }).catch((cause: unknown) => {
+      setSelected((current) => (current === mark ? null : current));
+      setError(actionErrorText(cause));
+    });
+  };
+
   const choose = (optionId: string) => {
-    setSelected(optionId);
     const params: Record<string, unknown> = {
       decisionId,
       decision: { [decisionKey]: optionId },
@@ -27,18 +41,14 @@ export function Decision({ props }: { props: DecisionProps }) {
     if (evidence !== undefined) {
       params.evidence = evidence;
     }
-    void execute({ action: "answer_decision", params });
+    send(optionId, "answer_decision", params);
   };
 
   const delegate = () => {
-    setSelected("delegated");
-    void execute({
-      action: "delegate_decision",
-      params: {
-        decisionId:
-          (delegateRef?.params as { decisionId?: string } | undefined)
-            ?.decisionId ?? props.decisionId,
-      },
+    send("delegated", "delegate_decision", {
+      decisionId:
+        (delegateRef?.params as { decisionId?: string } | undefined)
+          ?.decisionId ?? props.decisionId,
     });
   };
 
@@ -59,14 +69,16 @@ export function Decision({ props }: { props: DecisionProps }) {
           >
             <div className="jevcode-option-head">
               <span className="jevcode-option-label">{option.label}</span>
-              <button
-                type="button"
-                data-testid={`choose-${option.id}`}
-                aria-pressed={selected === option.id}
-                onClick={() => choose(option.id)}
-              >
-                {selected === option.id ? "Selected" : "Choose"}
-              </button>
+              {readOnly ? null : (
+                <button
+                  type="button"
+                  data-testid={`choose-${option.id}`}
+                  aria-pressed={selected === option.id}
+                  onClick={() => choose(option.id)}
+                >
+                  {selected === option.id ? "Selected" : "Choose"}
+                </button>
+              )}
             </div>
             <p className="jevcode-option-description">{option.description}</p>
             {option.tradeoffs !== undefined && option.tradeoffs.length > 0 ? (
@@ -93,15 +105,22 @@ export function Decision({ props }: { props: DecisionProps }) {
           </div>
         ))}
       </div>
-      <button
-        type="button"
-        className="jevcode-delegate"
-        data-testid="delegate"
-        aria-pressed={selected === "delegated"}
-        onClick={delegate}
-      >
-        {selected === "delegated" ? "Agent will decide" : "Let the agent decide"}
-      </button>
+      {readOnly ? null : (
+        <button
+          type="button"
+          className="jevcode-delegate"
+          data-testid="delegate"
+          aria-pressed={selected === "delegated"}
+          onClick={delegate}
+        >
+          {selected === "delegated" ? "Agent will decide" : "Let the agent decide"}
+        </button>
+      )}
+      {error !== null ? (
+        <p className="jevcode-action-error" role="alert">
+          {error}
+        </p>
+      ) : null}
     </div>
   );
 }

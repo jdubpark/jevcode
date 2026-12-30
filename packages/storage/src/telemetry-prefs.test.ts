@@ -115,4 +115,38 @@ describe("repositories and sessions", () => {
     expect(ended?.endedAt).not.toBeNull();
     db.close();
   });
+
+  it("keeps one draft session per repository out of the list until it has a task", () => {
+    const db = openTempDb();
+    db.upsertRepository({ id: "repo_a", path: "/work/a", gitRoot: "/work/a" });
+    const draft = db.createSession({ repoId: "repo_a", baseCommit: "old", branch: "main" });
+
+    expect(db.listSessions("repo_a")).toEqual([]);
+    expect(db.findDraftSession("repo_a")?.id).toBe(draft.id);
+    db.setSessionBase(draft.id, "new", "feature");
+    expect(db.getSession(draft.id)).toMatchObject({ baseCommit: "new", branch: "feature" });
+
+    // The task starts when its prompt is stored, not when the repository was opened.
+    db.setSessionPrompt(draft.id, "add rate limiting", "2026-12-30T10:00:05.000Z");
+    expect(db.findDraftSession("repo_a")).toBeUndefined();
+    expect(db.listSessions("repo_a").map((session) => [session.id, session.startedAt])).toEqual([
+      [draft.id, "2026-12-30T10:00:05.000Z"],
+    ]);
+    db.close();
+  });
+
+  it("keeps a session's first end time until a new turn clears it", () => {
+    const db = openTempDb();
+    db.upsertRepository({ id: "repo_a", path: "/work/a", gitRoot: "/work/a" });
+    const session = db.createSession({ repoId: "repo_a", prompt: "fix oauth" });
+
+    db.setSessionEnded(session.id, "2026-12-30T10:00:00.000Z");
+    db.setSessionEnded(session.id, "2026-12-30T11:00:00.000Z");
+    expect(db.getSession(session.id)?.endedAt).toBe("2026-12-30T10:00:00.000Z");
+
+    db.clearSessionEnded(session.id);
+    db.setSessionEnded(session.id, "2026-12-30T12:00:00.000Z");
+    expect(db.getSession(session.id)?.endedAt).toBe("2026-12-30T12:00:00.000Z");
+    db.close();
+  });
 });

@@ -6,11 +6,14 @@ import type { RepoOpenedPayload, SessionStatePayload } from "../payload-types.js
 import type { SessionSummary } from "../../shared/local-channels.js";
 import { getBridge } from "../bridge.js";
 import { Glyph, type GlyphName } from "./glyph.js";
+import { promptFirstLine } from "./prompt-line.js";
 import { relativeAge } from "./relative-time.js";
 
 interface SessionSwitcherProps {
   repo: RepoOpenedPayload | null;
   sessionState: SessionStatePayload | null;
+  /** Shows the repository's task box (its draft session). */
+  onNewTask: () => void;
 }
 
 /** Ages have minute resolution; a 30 s refresh keeps them within half a minute of the truth. */
@@ -53,27 +56,40 @@ export function SessionSwitcher(props: SessionSwitcherProps) {
 
   if (!props.repo) return null;
 
+  // The draft session (no task yet) is the task box itself, so it is not a row; the "+" is lit while it is shown.
+  const onDraft = props.sessionState !== null && (props.sessionState.prompt ?? "") === "";
   return (
     <section className="panel">
-      <h2>Sessions</h2>
+      <div className="panel-head">
+        <h2>Sessions</h2>
+        <button
+          type="button"
+          className={`quiet-icon${onDraft ? " active" : ""}`}
+          aria-label="New task"
+          aria-pressed={onDraft}
+          title="New task"
+          onClick={props.onNewTask}
+        >
+          <Glyph name="plus" />
+        </button>
+      </div>
       {sessions.length === 0 ? (
-        <p className="side-empty">No sessions for this repository.</p>
+        <p className="side-empty">No tasks yet.</p>
       ) : (
         <ul className="side-list">
           {sessions.map((session) => {
             const active = session.sessionId === props.sessionState?.sessionId;
-            const prompt = displayUntrusted(session.prompt || "(no prompt yet)");
             return (
               <li key={session.sessionId}>
                 <button
                   type="button"
                   className={`side-row${active ? " on" : ""}`}
-                  title={`${prompt} · ${agentStateLabel(session.state)}`}
+                  title={`${displayUntrusted(session.prompt, { multiline: true })} · ${agentStateLabel(session.state)}`}
                   aria-current={active ? "true" : undefined}
                   onClick={() => void bridge.session.switchTo(session.sessionId)}
                 >
                   <Glyph name={STATE_GLYPH[session.state]} />
-                  <span className="side-label">{prompt}</span>
+                  <span className="side-label">{displayUntrusted(promptFirstLine(session.prompt))}</span>
                   <span className="side-meta">{relativeAge(session.startedAt, now)}</span>
                 </button>
               </li>

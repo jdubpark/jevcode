@@ -26,6 +26,8 @@ function Harness(props: {
   pending?: PromptDockProps["pending"];
   held?: ComposerPrefillPayload;
   noteTargetPrompt?: string;
+  resumable?: boolean;
+  onNewTask?: () => void;
 }) {
   const [composer, dispatch] = useReducer(composerReducer, "s1", initialComposer);
   useEffect(() => {
@@ -36,6 +38,8 @@ function Harness(props: {
       bridge={props.bridge as unknown as PromptDockProps["bridge"]}
       sessionId="s1"
       state={props.state}
+      resumable={props.resumable ?? true}
+      onNewTask={props.onNewTask ?? (() => undefined)}
       composer={composer}
       dispatch={dispatch}
       pending={props.pending ?? []}
@@ -155,6 +159,41 @@ describe("PromptDock (spec §3.1, §3.7)", () => {
     expect(item?.textContent).toBe("Queued · add a sign⟨U+202E⟩out buttonCancel");
     expect(item?.querySelector(".dock-queue-text")?.getAttribute("title")).toBe("add a sign⟨U+202E⟩out button");
     expect(screen.getByRole("button", { name: "Cancel queued instruction" }).textContent).toBe("Cancel");
+  });
+
+  describe("a session whose agent is gone", () => {
+    it("offers New task and none of the controls that would fail", () => {
+      const bridge = fakeBridge();
+      const onNewTask = vi.fn();
+      for (const state of ["completed", "paused", "failed"] as const) {
+        render(<Harness bridge={bridge} state={state} resumable={false} onNewTask={onNewTask} />);
+        expect(screen.queryByLabelText("Guide the agent")).toBeNull();
+        expect(screen.queryByRole("button", { name: "Continue" })).toBeNull();
+        expect(screen.queryByRole("button", { name: "Resume" })).toBeNull();
+        fireEvent.click(screen.getByRole("button", { name: "New task" }));
+        cleanup();
+      }
+      expect(onNewTask).toHaveBeenCalledTimes(3);
+      expect(bridge.agent.sendInstruction).not.toHaveBeenCalled();
+      expect(bridge.agent.resume).not.toHaveBeenCalled();
+    });
+
+    it("shows an instruction that never reached the agent as not sent, with a Remove the person clicks", () => {
+      const bridge = fakeBridge();
+      render(
+        <Harness
+          bridge={bridge}
+          state="completed"
+          resumable={false}
+          pending={[{ id: "i1", mode: "queue", text: "also add tests" }] as PromptDockProps["pending"]}
+        />,
+      );
+      const item = screen.getByRole("list", { name: "Instructions that were not sent" }).querySelector("li");
+      expect(item?.textContent).toBe("Not sent · also add testsRemove");
+      expect(bridge.agent.cancelInstruction).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole("button", { name: "Remove unsent instruction" }));
+      expect(bridge.agent.cancelInstruction).toHaveBeenCalledWith("s1", "i1");
+    });
   });
 
   describe("a trace note held for another session", () => {

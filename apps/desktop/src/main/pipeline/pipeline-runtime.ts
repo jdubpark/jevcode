@@ -118,6 +118,10 @@ const RESUME_BUDGET = 3;
 /** The longest time that reading the repository can hold back the start of an agent. */
 const BASELINE_WAIT_MS = 10_000;
 
+/** What the window shows when it asks a session's agent for something the agent can no longer do. */
+export const SESSION_ENDED_MESSAGE =
+  "This session's agent is no longer running, so it can't be continued. Start a new task instead.";
+
 interface ActiveSession {
   sessionId: string;
   repoId: string;
@@ -137,7 +141,6 @@ interface ActiveSession {
   agentState: AgentState;
   interruptedForDecision: boolean;
   threadId: string | null;
-  completionEmitted: boolean;
   evidence: EvidenceSession | null;
   syncTimer: ReturnType<typeof setTimeout> | null;
   syncChain: Promise<void>;
@@ -169,6 +172,27 @@ export class PipelineRuntime {
 
   hasSession(sessionId: string): boolean {
     return this.sessions.has(sessionId);
+  }
+
+  /** The open decisions of every session held here: the ones an answer can still reach (the app badge). */
+  openDecisionTotal(): number {
+    let total = 0;
+    for (const session of this.sessions.values()) total += session.openDecisions.size;
+    return total;
+  }
+
+  /**
+   * Whether Continue, Resume or a decision answer can still reach this session's agent. False for a session the
+   * runtime does not hold (it ended in an earlier app run or its repository was closed; the thread id lives only in
+   * memory, SPEC §3.1) and for a failed session whose next resume would exhaust the resume budget.
+   */
+  isResumable(sessionId: string): boolean {
+    const session = this.sessions.get(sessionId);
+    if (session === undefined) return false;
+    return !(
+      session.agentState === "failed" &&
+      this.opts.db.getResumeAttempts(sessionId) + 1 >= RESUME_BUDGET
+    );
   }
 
   async startSession(input: SessionStartOptions): Promise<void> {
@@ -274,7 +298,6 @@ export class PipelineRuntime {
       agentState: "starting",
       interruptedForDecision: false,
       threadId: null,
-      completionEmitted: false,
       evidence: null,
       syncTimer: null,
       syncChain: Promise.resolve(),
@@ -403,7 +426,7 @@ export class PipelineRuntime {
       this.opts.emit(MainToRendererChannels.agentEvent, event);
       this.ingestIntoCoordinator(session, event);
       this.observeAgentEventForEvidence(session, event);
-      this.applyTerminalAgentState(session, event);
+      this.applyAgentStateEvent(session, event);
       this.scheduleSync(session);
       return;
     }
@@ -579,8 +602,13 @@ export class PipelineRuntime {
 
   async resume(sessionId: string): Promise<void> {
     const session = this.requireSession(sessionId);
-    const attempts = this.opts.db.incrementResumeAttempts(sessionId);
-    if (attempts >= RESUME_BUDGET) {
+    // The budget stops crash loops (SPEC §3.1b), so it counts resumes after a failure or an unexpected stop. A
+    // follow-up on a completed session and a Resume after the user's own pause are normal use and cost nothing.
+    const counted = session.agentState !== "completed" && session.agentState !== "paused";
+    const attempts = counted
+      ? this.opts.db.incrementResumeAttempts(sessionId)
+      : this.opts.db.getResumeAttempts(sessionId);
+    if (counted && attempts >= RESUME_BUDGET) {
       this.log(
         `session ${sessionId}: resume budget exhausted (${attempts} attempt(s)); marking failed`,
       );
@@ -605,10 +633,8 @@ export class PipelineRuntime {
     this.unpark(session);
     this.refreshThreadId(session);
     await session.adapter?.resume();
-    session.agentState = "running";
     session.interruptedForDecision = false;
-    this.opts.db.setSessionState(sessionId, "running");
-    this.emitAgentState(session);
+    this.beginTurn(session);
     this.emitSessionState(sessionId);
   }
 
@@ -888,21 +914,23 @@ export class PipelineRuntime {
     }
   }
 
-  private applyTerminalAgentState(
+  private applyAgentStateEvent(
     session: ActiveSession,
     event: NormalizedAgentEvent,
   ): void {
     switch (event.type) {
+      case "agent_started":
+        // Every agent launch starts a turn: the first one, a steer's relaunch and the relay of a queued message
+        // after a completed turn. An open decision keeps the session waiting until it is answered.
+        if (session.agentState !== "waiting_decision" && session.agentState !== "running") {
+          this.beginTurn(session);
+          this.emitSessionState(session.sessionId);
+        }
+        break;
       case "agent_completed":
         if (session.agentState !== "waiting_decision") {
           this.refreshThreadId(session);
-          session.agentState = "completed";
-          this.opts.db.setSessionState(session.sessionId, "completed");
-          this.opts.db.setSessionEnded(session.sessionId);
-          this.opts.db.setExecutionClaim(session.sessionId, null);
-          this.emitAgentState(session);
-          this.emitSessionState(session.sessionId);
-          void this.syncSession(session, { completing: true });
+          this.completeTurn(session);
         }
         break;
       case "agent_failed":
@@ -947,13 +975,7 @@ export class PipelineRuntime {
       return;
     }
     if (code === 0 && session.agentState === "running") {
-      session.agentState = "completed";
-      this.opts.db.setSessionState(session.sessionId, "completed");
-      this.opts.db.setSessionEnded(session.sessionId);
-      this.opts.db.setExecutionClaim(session.sessionId, null);
-      this.emitAgentState(session);
-      this.emitSessionState(session.sessionId);
-      void this.syncSession(session, { completing: true });
+      this.completeTurn(session);
       return;
     }
     if (
@@ -972,6 +994,30 @@ export class PipelineRuntime {
       this.emitAgentState(session);
       this.emitSessionState(session.sessionId);
     }
+  }
+
+  /**
+   * The agent runs a turn: the session is running and no longer ended, and it holds the execution claim again (the
+   * boot sweep fails a session that still holds one).
+   */
+  private beginTurn(session: ActiveSession): void {
+    session.agentState = "running";
+    this.opts.db.setSessionState(session.sessionId, "running");
+    this.opts.db.clearSessionEnded(session.sessionId);
+    this.opts.db.setExecutionClaim(session.sessionId, this.nowIso());
+    this.emitAgentState(session);
+  }
+
+  /** The turn ended well. A completed turn also ends any run of failed resumes, so the resume budget starts over. */
+  private completeTurn(session: ActiveSession): void {
+    session.agentState = "completed";
+    this.opts.db.setSessionState(session.sessionId, "completed");
+    this.opts.db.setSessionEnded(session.sessionId);
+    this.opts.db.setExecutionClaim(session.sessionId, null);
+    this.opts.db.resetResumeAttempts(session.sessionId);
+    this.emitAgentState(session);
+    this.emitSessionState(session.sessionId);
+    void this.syncSession(session, { completing: true });
   }
 
   /**
@@ -1042,7 +1088,7 @@ export class PipelineRuntime {
    * decision back until its last call. The transactions saved about 20 ms of commits at a turn end.
    *
    * Errors: a throw ends the pass with the earlier rows committed. Every cache that lets a later pass skip work (the
-   * stores' last payloads, unitState, surfaces, completionEmitted) is updated only after the writes it stands for,
+   * stores' last payloads, unitState, surfaces) is updated only after the writes it stands for,
    * so the next pass writes what this one did not.
    *
    * Per-batch reads (PL-2): the Jev debug channel gets the latest decisions at each slice that yields and once after
@@ -1268,11 +1314,14 @@ export class PipelineRuntime {
     session: ActiveSession,
     current?: ReturnType<PipelineCoordinator["snapshot"]>,
   ): void {
-    if (session.stopping || session.completionEmitted) return;
+    if (session.stopping) return;
     const snapshot = current ?? session.coordinator.snapshot();
     const ctx = this.buildUiContext(session, snapshot);
     const spec = compileCompletionSurface(ctx);
     const hash = specHash(spec);
+    // Every turn end compiles the review; it is written and sent again only when a turn changed it, so a follow-up
+    // turn's changes reach the final review and a turn that changed nothing sends no duplicate.
+    if (session.surfaces.get(COMPLETION_SURFACE_ID)?.specHash === hash) return;
     const surface: SurfaceRecord = {
       surfaceId: COMPLETION_SURFACE_ID,
       spec,
@@ -1293,9 +1342,8 @@ export class PipelineRuntime {
       confidence: 1,
       renderMode: "generic",
     });
-    // Marked after its rows: a throw above lets the turn end's catch, or a later call, write them.
+    // Held after its rows: a throw above lets the turn end's catch, or a later call, write them.
     session.surfaces.set(COMPLETION_SURFACE_ID, surface);
-    session.completionEmitted = true;
   }
 
   /** Returns true when it interrupted the agent for a decision: the interrupt may ingest an agent event. */
@@ -1479,7 +1527,11 @@ export class PipelineRuntime {
       const changeUnitCount = session?.stores.units.all().length;
       this.opts.emit(
         MainToRendererChannels.sessionState,
-        buildSessionState(this.opts.db, sessionId, session?.threadId ?? null, changeUnitCount),
+        buildSessionState(this.opts.db, sessionId, {
+          resumable: this.isResumable(sessionId),
+          agentThreadId: session?.threadId ?? null,
+          changeUnitCount,
+        }),
       );
     } catch {
       // session may be mid-teardown
@@ -1522,10 +1574,7 @@ export class PipelineRuntime {
   private requireSession(sessionId: string): ActiveSession {
     const session = this.sessions.get(sessionId);
     if (session === undefined) {
-      throw new IpcError(
-        "SESSION_NOT_RUNNING",
-        `no running pipeline session ${sessionId}`,
-      );
+      throw new IpcError("SESSION_NOT_RUNNING", SESSION_ENDED_MESSAGE);
     }
     return session;
   }

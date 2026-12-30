@@ -93,6 +93,25 @@ describe("event store sequencing", () => {
     db.close();
   });
 
+  it("reads a session's newest rows of the asked types when order is desc", () => {
+    const db = openSessionDb();
+    db.appendAgentEvent(SESSION, makeAgentEvent());
+    db.upsertDecision(makeDecision());
+    db.appendEvidenceFact(SESSION, makeFact());
+    db.appendAgentEvent(SESSION, makeAgentEvent({ type: "agent_completed" }));
+    db.appendEvidenceFact(SESSION, makeFact());
+
+    // The newest two rows overall, newest first.
+    expect(db.listEvents(SESSION, { order: "desc", limit: 2 }).map((event) => event.seq)).toEqual([5, 4]);
+    // Evidence facts do not use up the page: the decision at seq 2 is among the newest two rows of these types.
+    const tail = db.listEvents(SESSION, { order: "desc", limit: 2, types: ["agent_event", "decision"] });
+    expect(tail.map((event) => [event.seq, event.type])).toEqual([
+      [4, "agent_event"],
+      [2, "decision"],
+    ]);
+    db.close();
+  });
+
   it("paginates listEvents by seq", () => {
     const db = openSessionDb();
     for (let i = 0; i < 5; i += 1) {

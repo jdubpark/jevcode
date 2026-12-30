@@ -14,6 +14,8 @@ export interface EnsurePtyOptions {
 export class TerminalManager {
   private readonly ptys = new Map<string, IPty>();
   private readonly scrollbacks = new Map<string, ScrollbackBuffer>();
+  /** The grid the window last showed for a session. The shell starts at that size, not at a default it never had. */
+  private readonly sizes = new Map<string, { cols: number; rows: number }>();
 
   constructor(
     private readonly onData: (sessionId: string, data: string) => void,
@@ -24,8 +26,8 @@ export class TerminalManager {
     if (!pty) {
       pty = spawn("sh", ["-i"], {
         name: "xterm-256color",
-        cols: options.cols ?? 80,
-        rows: options.rows ?? 24,
+        cols: options.cols ?? this.sizes.get(sessionId)?.cols ?? 80,
+        rows: options.rows ?? this.sizes.get(sessionId)?.rows ?? 24,
         cwd: options.cwd,
         env: process.env as Record<string, string>,
       });
@@ -44,7 +46,9 @@ export class TerminalManager {
     this.ptys.get(sessionId)?.write(data);
   }
 
+  /** Remembered even before the shell exists: the window reports its size when the panel opens. */
   resize(sessionId: string, cols: number, rows: number): void {
+    this.sizes.set(sessionId, { cols, rows });
     this.ptys.get(sessionId)?.resize(cols, rows);
   }
 
@@ -82,5 +86,6 @@ export class TerminalManager {
     for (const sessionId of [...this.ptys.keys()]) {
       this.disposeSession(sessionId);
     }
+    this.sizes.clear();
   }
 }

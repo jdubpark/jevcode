@@ -63,6 +63,24 @@ describe("Surfaces host view (spec E3)", () => {
     expect(screen.getByText("No decisions yet")).toBeTruthy();
   });
 
+  it("counts open decisions from the session's decision rows, not from the cards on screen", () => {
+    render(
+      <SurfacesContext.Provider
+        value={surfaces({
+          sessionState: {
+            sessionId: "s1", state: "waiting_decision", changeUnitCount: 0, decisionCount: 3, openDecisionCount: 2, ts: "2026-10-02T10:00:00.000Z",
+          },
+        })}
+      >
+        <SurfacesView active />
+      </SurfacesContext.Provider>,
+    );
+    // No card is on screen, and two decisions are still open: the view must not call them resolved.
+    expect(screen.getByLabelText("Session overview").textContent).toContain("2 waiting for you");
+    expect(screen.getByLabelText("Session overview").textContent).not.toContain("resolved");
+    expect(screen.getByRole("button", { name: /Decisions/ }).textContent).toContain("2");
+  });
+
   it("renders agent text through displayUntrusted with the full text as tooltip and name", () => {
     const ts = "2026-10-02T10:00:01.000Z";
     const hostile = `ok \u202Eevil\u200Bzero ${"x".repeat(2000)}`;

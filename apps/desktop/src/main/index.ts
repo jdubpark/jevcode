@@ -7,18 +7,20 @@ import { fileURLToPath } from "node:url";
 
 import { MainToRendererChannels } from "@jevcode/contracts";
 import { checkAnthropicKey, createJevClient } from "@jevcode/jev-router";
-import { app, BrowserWindow, safeStorage, webContents } from "electron";
+import { app, BrowserWindow, Notification, safeStorage, webContents } from "electron";
 import { scanPaths, scanRepo } from "@jevcode/codebase-map/node";
 import { createImportExtractor, type ImportExtractor } from "@jevcode/evidence-engine";
 import { openDb, openTraceReader } from "@jevcode/storage";
 import type { JevcodeDb, TraceReader } from "@jevcode/storage";
 
+import { createAttention } from "./attention.js";
 import {
   openDirectoryDialog,
   registerIpcHandlers,
   sendToRenderer,
   setMainWindow,
 } from "./ipc.js";
+import type { IpcSessionControl } from "./ipc.js";
 import { EXPLAIN_WITH_MODEL_PREF_KEY, normalizeExplainWithModel, readAgentPreferences } from "../shared/prefs.js";
 import { jevEnv } from "./jev-env.js";
 import { createExplainerRegistry, createExplainerStage, type ExplainerRegistry } from "./pipeline/explainer-stage.js";
@@ -45,6 +47,7 @@ import { createTraceService } from "./trace-service.js";
 import { forwardTracePerf, runSmoke } from "./smoke.js";
 import {
   MAIN_WINDOW_BACKGROUND,
+  MAIN_WINDOW_MIN_HEIGHT,
   MAIN_WINDOW_MIN_WIDTH,
   createTraceWindowRegistry,
   sharedWebPreferences,
@@ -158,6 +161,7 @@ function createWindow(): BrowserWindow {
     width: 1440,
     height: 900,
     minWidth: MAIN_WINDOW_MIN_WIDTH,
+    minHeight: MAIN_WINDOW_MIN_HEIGHT,
     backgroundColor: MAIN_WINDOW_BACKGROUND,
     show: false,
     webPreferences: sharedWebPreferences(PRELOAD_PATH),
@@ -323,9 +327,42 @@ app.whenReady().then(() => {
     });
   const sessionJevClient = () => createJevClient({ env: readJevEnv });
 
+  const focusMainWindow = (): void => {
+    const main = mainWindow;
+    if (main === null || main.isDestroyed()) return;
+    if (main.isMinimized()) main.restore();
+    main.show();
+    main.focus();
+  };
+
+  // Outside the window: a notification when an agent needs a decision or has ended, and the badge of open decisions.
+  // A click brings the main window forward on that session. The smoke run raises none.
+  let sessionControl: IpcSessionControl | null = null;
+  const attention = createAttention({
+    windowFocused: () => mainWindow !== null && !mainWindow.isDestroyed() && mainWindow.isFocused(),
+    openDecisions: () => runtime?.openDecisionTotal() ?? 0,
+    taskOf: (sessionId) => openedDb.getSession(sessionId)?.prompt ?? "",
+    notify: (note) => {
+      if (SMOKE || !Notification.isSupported()) return;
+      const notification = new Notification({ title: note.title, body: note.body });
+      notification.on("click", () => {
+        focusMainWindow();
+        sessionControl?.showSession(note.sessionId);
+      });
+      notification.show();
+    },
+    setBadge: (count) => {
+      if (!SMOKE) app.setBadgeCount(count);
+    },
+  });
+  const emitToRenderer: typeof sendToRenderer = (channel, payload) => {
+    sendToRenderer(channel, payload);
+    attention(channel, payload);
+  };
+
   runtime = new PipelineRuntime({
     db,
-    emit: sendToRenderer,
+    emit: emitToRenderer,
     terminal: terminalSink,
     log: (message) => console.log(`[pipeline] ${message}`),
     onRepoFilesChanged: (repoPath, paths) => explainerRegistry.filesChanged(repoPath, paths),
@@ -371,7 +408,7 @@ app.whenReady().then(() => {
   });
   traceWindows = windows;
 
-  registerIpcHandlers({
+  sessionControl = registerIpcHandlers({
     db,
     secrets,
     env: process.env,
@@ -391,13 +428,7 @@ app.whenReady().then(() => {
     traceWindows: {
       windows,
       sessionExists: (sessionId) => traceService.listSessions({ sessionId, limit: 1 }).length > 0,
-      focusMainWindow: () => {
-        const main = mainWindow;
-        if (main === null || main.isDestroyed()) return;
-        if (main.isMinimized()) main.restore();
-        main.show();
-        main.focus();
-      },
+      focusMainWindow,
       sendToRenderer,
     },
     narrator: narratorSwitch,

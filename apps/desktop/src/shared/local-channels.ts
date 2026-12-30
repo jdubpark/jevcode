@@ -2,6 +2,7 @@ import { z } from "zod";
 
 import {
   AgentStateSchema,
+  EVENT_TYPES,
   RendererToMainChannels,
   TRACE_LIST_SESSIONS_MAX,
   TRACE_PAYLOADS_MAX,
@@ -22,6 +23,7 @@ export const RendererToMainLocalChannels = {
   repoListRecent: "repo:listRecent",
   repoListSessions: "repo:listSessions",
   sessionSwitch: "session:switch",
+  sessionNew: "session:new",
   terminalGetScrollback: "terminal:getScrollback",
   debugListTelemetry: "debug:listTelemetry",
   debugListEvents: "debug:listEvents",
@@ -69,6 +71,11 @@ export const SessionSwitchPayloadSchema = z.object({
   sessionId: z.string().min(1),
 });
 
+/** New task: shows the open repository's draft session, which has the task box. */
+export const SessionNewPayloadSchema = z.object({
+  repoId: z.string().min(1),
+});
+
 // Desktop-side extension of the contracts session:start payload: carries the
 // model and approval mode through to the adapter's StartSessionInput. This
 // entry overrides the contracts schema in the toMain registry (spread after
@@ -103,9 +110,11 @@ export const DebugListTelemetryPayloadSchema = z.object({
   limit: z.number().int().positive().optional(),
 });
 
+/** The session's newest `limit` stored events, oldest of them first. types keeps only rows of those event types. */
 export const DebugListEventsPayloadSchema = z.object({
   sessionId: z.string().min(1).optional(),
   limit: z.number().int().positive().optional(),
+  types: z.array(z.enum(EVENT_TYPES)).min(1).optional(),
 });
 
 export const DebugListJevDecisionsPayloadSchema = z.object({
@@ -320,6 +329,7 @@ export const localToMain = {
   [RendererToMainLocalChannels.repoListRecent]: RepoListRecentPayloadSchema,
   [RendererToMainLocalChannels.repoListSessions]: RepoListSessionsPayloadSchema,
   [RendererToMainLocalChannels.sessionSwitch]: SessionSwitchPayloadSchema,
+  [RendererToMainLocalChannels.sessionNew]: SessionNewPayloadSchema,
   [RendererToMainLocalChannels.terminalGetScrollback]:
     TerminalGetScrollbackPayloadSchema,
   [RendererToMainLocalChannels.debugListTelemetry]:

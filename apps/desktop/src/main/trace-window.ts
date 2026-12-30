@@ -16,6 +16,9 @@ export const MAIN_WINDOW_BACKGROUND = "#F4F5F7";
  */
 export const MAIN_WINDOW_MIN_WIDTH = 880;
 
+/** The shortest main window in which the header, the viewer, the terminal panel, the prompt dock and the status bar all fit. */
+export const MAIN_WINDOW_MIN_HEIGHT = 560;
+
 /**
  * Renderer isolation shared by the main window and every trace window
  * (docs/security.md row 1). index.ts createWindow calls this too, so the two

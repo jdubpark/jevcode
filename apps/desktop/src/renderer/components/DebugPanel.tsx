@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import type { AgentInstructionStatePayload } from "../../shared/api.js";
 import type { DebugNarratorCallsPayload } from "../../shared/local-channels.js";
@@ -16,8 +16,37 @@ interface DebugPanelProps {
   onClose: () => void;
 }
 
+/** How many of a session's newest stored events the Events tab lists. */
+const EVENTS_SHOWN = 200;
+/** The Logs tab reads this many of the newest agent events. */
+const LOG_EVENTS_READ = 500;
+/** While the agent works, the Events tab reads the store again at most this often. */
+const EVENTS_REFRESH_MS = 1000;
+
+/**
+ * The Inspect panel: a modal dialog. The browser moves focus into it, keeps the page behind it inert, closes it on
+ * Escape and returns focus to the Inspect button.
+ */
 export function DebugPanel(props: DebugPanelProps) {
   const [tab, setTab] = useState<DebugTab>("events");
+  const dialog = useRef<HTMLDialogElement>(null);
+
+  // A layout effect: its cleanup closes the dialog while it is still in the document, which returns focus.
+  useLayoutEffect(() => {
+    const element = dialog.current;
+    if (element === null) return undefined;
+    element.showModal();
+    return () => element.close();
+  }, []);
+
+  // Window capture phase runs before the viewer's KeyboardLayer (window, bubble phase), so a key typed while the
+  // dialog is open never drives the viewer behind it. Typing, Tab and Escape are default actions and still work;
+  // App's own shortcuts listen in this phase too and still run.
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent): void => event.stopPropagation();
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, []);
 
   const tabs: { id: DebugTab; label: string }[] = [
     { id: "events", label: "Events" },
@@ -29,14 +58,23 @@ export function DebugPanel(props: DebugPanelProps) {
   ];
 
   return (
-    <div className="debug-panel">
+    <dialog
+      ref={dialog}
+      className="debug-panel"
+      aria-label="Inspect"
+      // The close event arrives a task after close(). One left over from an effect cleanup that React ran and then
+      // undid (development double-mount) finds the dialog open again and is not the person closing it.
+      onClose={(event) => {
+        if (!event.currentTarget.open) props.onClose();
+      }}
+    >
       <div className="debug-header">
         <div className="debug-tabs">
           {tabs.map((entry) => (
             <button
               key={entry.id}
               type="button"
-              className={tab === entry.id ? "active" : ""}
+              aria-pressed={tab === entry.id}
               onClick={() => setTab(entry.id)}
             >
               {entry.label}
@@ -55,7 +93,7 @@ export function DebugPanel(props: DebugPanelProps) {
         {tab === "telemetry" && <TelemetryTab sessionId={props.sessionId} />}
         {tab === "instructions" && <InstructionsTab sessionId={props.sessionId} />}
       </div>
-    </div>
+    </dialog>
   );
 }
 
@@ -65,26 +103,46 @@ function EventsTab({ sessionId }: { sessionId: string | undefined }) {
   const [liveCount, setLiveCount] = useState(0);
 
   useEffect(() => {
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
     const refresh = () => {
-      void bridge.debug.listEvents(sessionId, 200).then(setEvents);
+      void bridge.debug
+        .listEvents(sessionId, EVENTS_SHOWN)
+        .then((list) => {
+          if (!cancelled) setEvents(list);
+        })
+        .catch((error: unknown) => {
+          console.error("failed to list events", error);
+        });
     };
     refresh();
     const offAgent = bridge.on("agent:event", (event) => {
-      if (!sessionId || event.sessionId === sessionId) {
-        setLiveCount((n) => n + 1);
-      }
+      if (sessionId && event.sessionId !== sessionId) return;
+      setLiveCount((n) => n + 1);
+      // The list follows the session: one read after a burst of events, not one per event.
+      timer ??= setTimeout(() => {
+        timer = null;
+        refresh();
+      }, EVENTS_REFRESH_MS);
     });
     return () => {
+      cancelled = true;
+      if (timer !== null) clearTimeout(timer);
       offAgent();
     };
   }, [bridge, sessionId]);
 
   if (!events) return <p className="dim">Loading events…</p>;
   if (events.length === 0) return <p className="dim">No events yet.</p>;
+  // seq counts a session's events from 1, so the newest row's seq is how many are stored.
+  const stored = events[events.length - 1]?.seq ?? events.length;
   return (
     <div>
       <p>
-        {events.length} stored events ({liveCount} live since open).
+        {events.length >= EVENTS_SHOWN && stored > events.length
+          ? `Latest ${events.length} of ${stored} stored events`
+          : `${events.length} stored events`}{" "}
+        ({liveCount} live since open).
       </p>
       <table className="debug-table">
         <thead>
@@ -254,7 +312,7 @@ function LogsTab({ sessionId }: { sessionId: string | undefined }) {
 
   useEffect(() => {
     void bridge.debug
-      .listEvents(sessionId, 500)
+      .listEvents(sessionId, LOG_EVENTS_READ, ["agent_event"])
       .then((all) =>
         setEvents(
           all.filter(

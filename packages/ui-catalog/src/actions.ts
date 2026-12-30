@@ -25,3 +25,9 @@ export async function dispatchCatalogAction(
   }
   await dispatcher(action, params);
 }
+
+/** The one line a surface shows when its action was refused: what main said, or that it did not go through. */
+export function actionErrorText(error: unknown): string {
+  const message = error instanceof Error ? error.message.trim() : "";
+  return message.length > 0 ? message : "That did not go through. Try again.";
+}

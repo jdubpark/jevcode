@@ -7,15 +7,18 @@ import type { RepoOpenedPayload, SessionStatePayload } from "../payload-types.js
 import { EmbeddedWorkspace } from "../workspace/EmbeddedWorkspace.js";
 import { PromptDock } from "../workspace/PromptDock.js";
 import { SurfacesContext, useSessionSurfaces } from "../workspace/session-surfaces.js";
-import { composerReducer, initialComposer } from "./composer-prefill.js";
+import { appendPrefill, composerReducer, initialComposer } from "./composer-prefill.js";
 import { TaskPrompt } from "./TaskPrompt.js";
 
 interface WorkspaceHostProps {
   repo: RepoOpenedPayload | null;
   sessionState: SessionStatePayload | null;
-  activePrompt: string;
   agentLine: string;
+  taskSeed: string;
   onStart: (prompt: string) => void | Promise<void>;
+  /** Shows the repository's task box holding `seed`. */
+  onNewTask: (seed: string) => void;
+  onOpenRepo: () => Promise<void>;
 }
 
 /**
@@ -34,14 +37,14 @@ export function WorkspaceHost(props: WorkspaceHostProps) {
   const repoId = props.repo?.repoId ?? null;
   const [noteTarget, setNoteTarget] = useState<{ sessionId: string; prompt: string | undefined } | null>(null);
 
+  // A surface's button acts on the session it is shown for, and the surface hears whether main took the action.
   useEffect(() => {
-    setActionDispatcher((action, params) => {
-      void bridge.action.invoke(action, params);
-    });
+    if (sessionId === null) return undefined;
+    setActionDispatcher((action, params) => bridge.action.invoke(sessionId, action, params));
     return () => {
       setActionDispatcher(undefined);
     };
-  }, [bridge]);
+  }, [bridge, sessionId]);
 
   useEffect(() => {
     setPending([]);
@@ -83,13 +86,22 @@ export function WorkspaceHost(props: WorkspaceHostProps) {
     [sessionId],
   );
 
-  if (props.activePrompt.trim().length === 0 || sessionId === null) {
+  // A session without a task is the repository's draft session: the task box.
+  const activePrompt = props.sessionState?.prompt ?? "";
+  if (activePrompt.trim().length === 0 || sessionId === null) {
     return (
       <section className="workspace workspace-onboarding">
-        <TaskPrompt repo={props.repo} agentLine={props.agentLine} onSubmit={props.onStart} />
+        <TaskPrompt
+          repo={props.repo}
+          agentLine={props.agentLine}
+          seed={props.taskSeed}
+          onSubmit={props.onStart}
+          onOpenRepo={props.onOpenRepo}
+        />
       </section>
     );
   }
+  const resumable = props.sessionState?.resumable !== false;
 
   return (
     <section className="workspace workspace-session">
@@ -97,6 +109,7 @@ export function WorkspaceHost(props: WorkspaceHostProps) {
         <EmbeddedWorkspace
           key={sessionId}
           sessionId={sessionId}
+          canAnswer={resumable}
           repoRoot={props.repo?.gitRoot ?? null}
           onRequestChanges={onRequestChanges}
         />
@@ -105,6 +118,12 @@ export function WorkspaceHost(props: WorkspaceHostProps) {
         bridge={bridge}
         sessionId={sessionId}
         state={props.sessionState?.state ?? null}
+        resumable={resumable}
+        // The new task starts from this one; a review note written for it goes along.
+        onNewTask={() => {
+          const note = composer.draft.trim();
+          props.onNewTask(note.length === 0 ? activePrompt : appendPrefill(activePrompt, note));
+        }}
         composer={composer}
         dispatch={dispatchComposer}
         pending={pending}

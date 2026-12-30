@@ -27,8 +27,8 @@ export function App() {
   );
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [debugOpen, setDebugOpen] = useState(false);
-  const [activePrompt, setActivePrompt] = useState("");
-  const [activeStartedAt, setActiveStartedAt] = useState<string | null>(null);
+  // What New task puts in the task box: empty from the sidebar's "+", the old task from a session that has ended.
+  const [taskSeed, setTaskSeed] = useState("");
   const [traceError, setTraceError] = useState<string | null>(null);
   const [prefs, setPrefs] = useState<PreferencesView>(
     DEFAULT_AGENT_PREFERENCES,
@@ -64,34 +64,6 @@ export function App() {
   }, [bridge]);
 
   useEffect(() => {
-    if (!repo || !sessionState) {
-      setActivePrompt("");
-      setActiveStartedAt(null);
-      return;
-    }
-    let cancelled = false;
-    void bridge.repo
-      .listSessions(repo.repoId)
-      .then((sessions) => {
-        if (cancelled) return;
-        const active = sessions.find(
-          (session) => session.sessionId === sessionState.sessionId,
-        );
-        setActivePrompt(active?.prompt ?? "");
-        setActiveStartedAt(active?.startedAt ?? null);
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setActivePrompt("");
-          setActiveStartedAt(null);
-        }
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [bridge, repo, sessionState?.sessionId]);
-
-  useEffect(() => {
     setTraceError(null);
   }, [sessionState?.sessionId]);
 
@@ -103,6 +75,23 @@ export function App() {
     focusRowOnClose.current = false;
     setSettingsOpen(false);
   }, [openRepoId, activeSessionId]);
+
+  // A seed belongs to the repository it was taken in.
+  useEffect(() => {
+    setTaskSeed("");
+  }, [openRepoId]);
+
+  const handleNewTask = useCallback(
+    (seed: string) => {
+      if (openRepoId === null) return;
+      setTaskSeed(seed);
+      setTraceError(null);
+      void bridge.session.newTask(openRepoId).catch((error: unknown) => {
+        setTraceError(`Could not open a new task: ${error instanceof Error ? error.message : String(error)}`);
+      });
+    },
+    [bridge, openRepoId],
+  );
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -141,8 +130,6 @@ export function App() {
       void bridge.repo.close(repo.repoId);
       setRepo(null);
       setSessionState(null);
-      setActivePrompt("");
-      setActiveStartedAt(null);
       setTraceError(null);
     }
   }, [bridge, repo]);
@@ -152,8 +139,6 @@ export function App() {
       <Header
         repo={repo}
         sessionState={sessionState}
-        sessionPrompt={activePrompt}
-        sessionStartedAt={activeStartedAt}
         terminalOpen={terminalOpen}
         debugOpen={debugOpen}
         onOpenRepo={() => void bridge.repo.browse()}
@@ -165,7 +150,7 @@ export function App() {
       <div className="body">
         <aside className="sidebar">
           <RecentRepos selectedRepoId={repo?.repoId ?? null} onSelect={(path) => void bridge.repo.open(path)} />
-          <SessionSwitcher repo={repo} sessionState={sessionState} />
+          <SessionSwitcher repo={repo} sessionState={sessionState} onNewTask={() => handleNewTask("")} />
           <section className="agent-settings">
             <button
               ref={settingsRow}
@@ -189,13 +174,15 @@ export function App() {
             <WorkspaceHost
               repo={repo}
               sessionState={sessionState}
-              activePrompt={activePrompt}
               agentLine={agentSummaryLabel(prefs)}
+              taskSeed={taskSeed}
               onStart={async (prompt) => {
                 if (!repo) return;
                 await bridge.session.start(repo.repoId, prompt);
-                setActivePrompt(prompt);
+                setTaskSeed("");
               }}
+              onNewTask={handleNewTask}
+              onOpenRepo={() => bridge.repo.browse()}
             />
             {terminalOpen && (
               <TerminalPanel

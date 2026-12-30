@@ -7,7 +7,7 @@ import {
   RepoOpenedPayloadSchema,
 } from "@jevcode/contracts";
 import type { z } from "zod";
-import type { JevcodeDb } from "@jevcode/storage";
+import type { JevcodeDb, SessionRecord } from "@jevcode/storage";
 
 import { IpcError } from "../shared/errors.js";
 import { serializeIpcError } from "../shared/api.js";
@@ -42,6 +42,7 @@ import type { InstructionRouter } from "./pipeline/instruction-router.js";
 import { droppedRecordMessage } from "./pipeline/narrator-call-log.js";
 import type { NarratorCallLog } from "./pipeline/narrator-call-log.js";
 import type { NarratorSwitch } from "./pipeline/narrator-switch.js";
+import { SESSION_ENDED_MESSAGE } from "./pipeline/pipeline-runtime.js";
 import type { PipelineRuntime } from "./pipeline/pipeline-runtime.js";
 import type { KeyTestResult, SecretsView } from "../shared/secrets.js";
 import { SecretsError } from "./secrets/secrets-store.js";
@@ -146,13 +147,6 @@ function emitRecentRepos(db: JevcodeDb): void {
   });
 }
 
-function emitSessionState(db: JevcodeDb, sessionId: string): void {
-  sendToRenderer(
-    MainToRendererChannels.sessionState,
-    buildSessionState(db, sessionId),
-  );
-}
-
 function repoOpenedPayload(
   repo: { id: string; path: string; gitRoot: string; branch: string; baseCommit: string },
 ): RepoOpenedPayload {
@@ -165,7 +159,13 @@ function repoOpenedPayload(
   };
 }
 
-export function registerIpcHandlers(deps: IpcDeps): void {
+/** What main itself may ask of the handlers' session logic (a notification click shows its session). */
+export interface IpcSessionControl {
+  /** Shows a session of the open repo in the main window. Returns false when the session is not one of them. */
+  showSession(sessionId: string): boolean;
+}
+
+export function registerIpcHandlers(deps: IpcDeps): IpcSessionControl {
   function handle<C extends ToMainChannelName>(
     channel: C,
     fn: (payload: ToMainPayload<C>, context: IpcHandleContext) => unknown | Promise<unknown>,
@@ -202,32 +202,55 @@ export function registerIpcHandlers(deps: IpcDeps): void {
     }
   }
 
+  function emitSessionState(sessionId: string): void {
+    sendToRenderer(
+      MainToRendererChannels.sessionState,
+      buildSessionState(deps.db, sessionId, { resumable: deps.runtime.isResumable(sessionId) }),
+    );
+  }
+
+  /** Makes the session the one main acts on and tells the window, so both always name the same session. */
+  function showSession(session: SessionRecord): void {
+    deps.state.session = session;
+    // Lane 07 fix I-2: the session explainer runs the sync it kept while this session was not open.
+    const repoRoot = deps.state.repo?.gitRoot;
+    if (repoRoot !== undefined) toExplainer("sessionSwitched", (explainer) => explainer.sessionSwitched(repoRoot));
+    emitSessionState(session.id);
+    void deps.instructionRouter.reloadPending(session.id);
+  }
+
+  /**
+   * Opens a repository. Opening the one that is already open refreshes it and keeps the session the window shows:
+   * the draft session comes forward only for another repository, or when asked for (New task).
+   */
+  async function openRepo(path: string, showDraft: boolean): Promise<RepoOpenedPayload> {
+    const { repo, session: draft, info } = await openRepoByPath(deps.db, path);
+    const shown = deps.state.repo?.id === repo.id ? deps.state.session : null;
+    deps.state.repo = repo;
+    deps.state.info = info;
+    toExplainer("repoOpened", (explainer) => explainer.repoOpened(repo.gitRoot));
+    const payload = repoOpenedPayload(repo);
+    emitRepoOpened(payload);
+    emitRecentRepos(deps.db);
+    showSession(showDraft || shown === null ? draft : shown);
+    return payload;
+  }
+
   handle(RendererToMainLocalChannels.repoBrowse, async () => {
     const requestedPath = await deps.requestRepoPath();
     if (!requestedPath) return null;
-    const { repo, session, info } = await openRepoByPath(deps.db, requestedPath);
-    deps.state.repo = repo;
-    deps.state.info = info;
-    deps.state.session = session;
-    toExplainer("repoOpened", (explainer) => explainer.repoOpened(repo.gitRoot));
-    const payload = repoOpenedPayload(repo);
-    emitRepoOpened(payload);
-    emitRecentRepos(deps.db);
-    await deps.instructionRouter.reloadPending(session.id);
-    return payload;
+    return openRepo(requestedPath, false);
   });
 
-  handle(RendererToMainChannels.repoOpen, async ({ path }) => {
-    const { repo, session, info } = await openRepoByPath(deps.db, path);
-    deps.state.repo = repo;
-    deps.state.info = info;
-    deps.state.session = session;
-    toExplainer("repoOpened", (explainer) => explainer.repoOpened(repo.gitRoot));
-    const payload = repoOpenedPayload(repo);
-    emitRepoOpened(payload);
-    emitRecentRepos(deps.db);
-    await deps.instructionRouter.reloadPending(session.id);
-    return payload;
+  handle(RendererToMainChannels.repoOpen, ({ path }) => openRepo(path, false));
+
+  handle(RendererToMainLocalChannels.sessionNew, async ({ repoId }) => {
+    const repo = deps.state.repo;
+    if (repo === null || repo.id !== repoId) {
+      throw new IpcError("NO_ACTIVE_SESSION", `repo ${repoId} is not the open repo`);
+    }
+    await openRepo(repo.gitRoot, true);
+    return null;
   });
 
   handle(RendererToMainChannels.repoClose, async ({ repoId }) => {
@@ -371,10 +394,7 @@ export function registerIpcHandlers(deps: IpcDeps): void {
     });
     toExplainer("sessionStarted", (explainer) => explainer.sessionStarted(info.gitRoot, active.id));
     deps.state.session = deps.db.getSession(active.id) ?? null;
-    sendToRenderer(
-      MainToRendererChannels.sessionState,
-      buildSessionState(deps.db, active.id),
-    );
+    emitSessionState(active.id);
     await deps.instructionRouter.reloadPending(active.id);
     return null;
   });
@@ -382,8 +402,8 @@ export function registerIpcHandlers(deps: IpcDeps): void {
   handle(RendererToMainChannels.sessionStop, async ({ sessionId }) => {
     assertSessionInOpenRepo(deps.db, sessionId, deps.state.repo?.id);
     await deps.runtime.stopSession(sessionId, { teardown: false });
-    const payload = stopSession(deps.db, sessionId);
-    sendToRenderer(MainToRendererChannels.sessionState, payload);
+    stopSession(deps.db, sessionId);
+    emitSessionState(sessionId);
     return null;
   });
 
@@ -398,12 +418,7 @@ export function registerIpcHandlers(deps: IpcDeps): void {
         `session ${sessionId} does not belong to the open repo`,
       );
     }
-    deps.state.session = session;
-    // Lane 07 fix I-2: the session explainer runs the sync it kept while this session was not open.
-    const repoRoot = deps.state.repo?.gitRoot;
-    if (repoRoot !== undefined) toExplainer("sessionSwitched", (explainer) => explainer.sessionSwitched(repoRoot));
-    emitSessionState(deps.db, sessionId);
-    void deps.instructionRouter.reloadPending(sessionId);
+    showSession(session);
     return null;
   });
 
@@ -421,6 +436,10 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 
   handle(RendererToMainChannels.agentSendInstruction, async (instruction) => {
     assertSessionInOpenRepo(deps.db, instruction.sessionId, deps.state.repo?.id);
+    // Checked before the inbox write: an instruction for an agent that can never take it would stay queued for good.
+    if (!deps.runtime.isResumable(instruction.sessionId)) {
+      throw new IpcError("SESSION_NOT_RUNNING", SESSION_ENDED_MESSAGE);
+    }
     await deps.instructionRouter.admit(instruction.sessionId, instruction);
     return null;
   });
@@ -431,20 +450,22 @@ export function registerIpcHandlers(deps: IpcDeps): void {
     return null;
   });
 
-  handle(RendererToMainChannels.actionInvoke, async ({ action, params }) => {
+  handle(RendererToMainChannels.actionInvoke, async ({ sessionId, action, params }) => {
+    // The session the window shows, not one main picks: the two can differ for a moment around a switch.
+    assertSessionInOpenRepo(deps.db, sessionId, deps.state.repo?.id);
     await dispatchAction(
       {
         runtime: deps.runtime,
         db: deps.db,
         terminals: {
-          ensure: (sessionId, cwd) => {
-            deps.terminals.ensure(sessionId, { cwd });
+          ensure: (terminalSessionId, cwd) => {
+            deps.terminals.ensure(terminalSessionId, { cwd });
           },
         },
-        activeSessionId: () => deps.state.session?.id ?? null,
         repoPath: () => deps.state.info?.gitRoot ?? null,
         log: deps.log,
       },
+      sessionId,
       action,
       params,
     );
@@ -478,19 +499,15 @@ export function registerIpcHandlers(deps: IpcDeps): void {
     },
   );
 
-  handle(RendererToMainChannels.surfacePin, ({ surfaceId, pinned }) => {
-    const sessionId = deps.state.session?.id;
-    if (sessionId !== undefined) {
-      deps.runtime.pinSurface(sessionId, surfaceId, pinned);
-    }
+  handle(RendererToMainChannels.surfacePin, ({ sessionId, surfaceId, pinned }) => {
+    assertSessionInOpenRepo(deps.db, sessionId, deps.state.repo?.id);
+    deps.runtime.pinSurface(sessionId, surfaceId, pinned);
     return null;
   });
 
-  handle(RendererToMainChannels.surfaceDismiss, ({ surfaceId }) => {
-    const sessionId = deps.state.session?.id;
-    if (sessionId !== undefined) {
-      deps.runtime.dismissSurface(sessionId, surfaceId);
-    }
+  handle(RendererToMainChannels.surfaceDismiss, ({ sessionId, surfaceId }) => {
+    assertSessionInOpenRepo(deps.db, sessionId, deps.state.repo?.id);
+    deps.runtime.dismissSurface(sessionId, surfaceId);
     return null;
   });
 
@@ -513,9 +530,11 @@ export function registerIpcHandlers(deps: IpcDeps): void {
     return { events };
   });
 
-  handle(RendererToMainLocalChannels.debugListEvents, ({ sessionId, limit }) => {
+  handle(RendererToMainLocalChannels.debugListEvents, ({ sessionId, limit, types }) => {
     const target = sessionId ?? deps.state.session?.id ?? "";
-    const events = deps.db.listEvents(target, { limit: limit ?? 200 }).map((event) => ({
+    // The newest rows: a reader of a long session wants its latest state, not its first page.
+    const newest = deps.db.listEvents(target, { limit: limit ?? 200, types, order: "desc" });
+    const events = newest.reverse().map((event) => ({
       id: event.id,
       sessionId: event.sessionId,
       seq: event.seq,
@@ -567,6 +586,15 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 
   registerTraceHandlers(handle, deps.trace);
   registerTraceWindowHandlers(handle, deps.traceWindows);
+
+  return {
+    showSession: (sessionId) => {
+      const session = deps.db.getSession(sessionId);
+      if (session === undefined || session.repoId !== deps.state.repo?.id) return false;
+      showSession(session);
+      return true;
+    },
+  };
 }
 
 export function openDirectoryDialog(

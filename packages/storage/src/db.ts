@@ -355,14 +355,24 @@ export class JevcodeDb {
     return toStoredEvent(event);
   }
 
-  listEvents(sessionId: string, opts?: { fromSeq?: number; limit?: number }): StoredEvent[] {
+  /**
+   * A session's events after fromSeq, oldest first. order "desc" returns the newest `limit` rows instead, newest
+   * first, so a reader that wants a session's latest state does not get its first page. types keeps only those rows.
+   */
+  listEvents(
+    sessionId: string,
+    opts?: { fromSeq?: number; limit?: number; types?: readonly EventStoreType[]; order?: "asc" | "desc" },
+  ): StoredEvent[] {
     const fromSeq = opts?.fromSeq ?? 0;
     const limit = opts?.limit ?? 1000;
-    const rows = this.statements
+    const types = opts?.types ?? [];
+    const typeFilter = types.length === 0 ? "" : ` AND type IN (${types.map(() => "?").join(", ")})`;
+    // A type list has a variable number of placeholders, so that statement is not kept (see statements).
+    const rows = (types.length === 0 ? this.statements : this.db)
       .prepare(
-        "SELECT id, sessionId, seq, type, payloadJson, ts FROM events WHERE sessionId = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
+        `SELECT id, sessionId, seq, type, payloadJson, ts FROM events WHERE sessionId = ? AND seq > ?${typeFilter} ORDER BY seq ${opts?.order === "desc" ? "DESC" : "ASC"} LIMIT ?`,
       )
-      .all(sessionId, fromSeq, limit) as EventRow[];
+      .all(sessionId, fromSeq, ...types, limit) as EventRow[];
     return rows.map(toStoredEvent);
   }
 
@@ -640,13 +650,32 @@ export class JevcodeDb {
     return (row as SessionRecord | undefined) ?? undefined;
   }
 
+  /** A repository's sessions that have a task, newest first. Its draft session (no prompt yet) is not one of them. */
   listSessions(repoId: string, limit = 50): SessionRecord[] {
     const rows = this.statements
       .prepare(
-        "SELECT id, repoId, prompt, baseCommit, branch, state, lastEventSeq, startedAt, endedAt, createdAt, execution_claim_ts AS executionClaimTs, resume_attempts AS resumeAttempts FROM sessions WHERE repoId = ? ORDER BY startedAt DESC LIMIT ?",
+        "SELECT id, repoId, prompt, baseCommit, branch, state, lastEventSeq, startedAt, endedAt, createdAt, execution_claim_ts AS executionClaimTs, resume_attempts AS resumeAttempts FROM sessions WHERE repoId = ? AND prompt <> '' ORDER BY startedAt DESC LIMIT ?",
       )
       .all(repoId, limit) as SessionRecord[];
     return rows;
+  }
+
+  /**
+   * The repository's newest session that was opened but never given a task: no prompt, no events, no execution
+   * claim. Opening a repository reuses it, so each open does not leave another empty session behind.
+   */
+  findDraftSession(repoId: string): SessionRecord | undefined {
+    const row = this.statements
+      .prepare(
+        "SELECT id, repoId, prompt, baseCommit, branch, state, lastEventSeq, startedAt, endedAt, createdAt, execution_claim_ts AS executionClaimTs, resume_attempts AS resumeAttempts FROM sessions WHERE repoId = ? AND prompt = '' AND state = 'starting' AND lastEventSeq = 0 AND execution_claim_ts IS NULL ORDER BY startedAt DESC LIMIT 1",
+      )
+      .get(repoId) as unknown;
+    return (row as SessionRecord | undefined) ?? undefined;
+  }
+
+  /** The commit and branch a session starts from; a reused draft session takes the repository's current ones. */
+  setSessionBase(id: string, baseCommit: string, branch: string): void {
+    this.statements.prepare("UPDATE sessions SET baseCommit = ?, branch = ? WHERE id = ?").run(baseCommit, branch, id);
   }
 
   listSessionsByStates(states: readonly AgentState[]): SessionRecord[] {
@@ -679,6 +708,11 @@ export class JevcodeDb {
     return row?.resume_attempts ?? 0;
   }
 
+  /** A turn completed: the resume budget counts failed resumes in a row, so it starts over. */
+  resetResumeAttempts(id: string): void {
+    this.statements.prepare("UPDATE sessions SET resume_attempts = 0 WHERE id = ?").run(id);
+  }
+
   getResumeAttempts(id: string): number {
     const row = this.statements
       .prepare("SELECT resume_attempts FROM sessions WHERE id = ?")
@@ -686,12 +720,19 @@ export class JevcodeDb {
     return row?.resume_attempts ?? 0;
   }
 
-  setSessionPrompt(id: string, prompt: string): void {
-    this.statements.prepare("UPDATE sessions SET prompt = ? WHERE id = ?").run(prompt, id);
+  /** Stores the task. The task starts now: startedAt moves from the time the repository was opened to this call. */
+  setSessionPrompt(id: string, prompt: string, startedAt = nowIso()): void {
+    this.statements.prepare("UPDATE sessions SET prompt = ?, startedAt = ? WHERE id = ?").run(prompt, startedAt, id);
   }
 
+  /** Records when the session's last turn ended. A session that already has an end time keeps it. */
   setSessionEnded(id: string, endedAt = nowIso()): void {
-    this.statements.prepare("UPDATE sessions SET endedAt = ? WHERE id = ?").run(endedAt, id);
+    this.statements.prepare("UPDATE sessions SET endedAt = COALESCE(endedAt, ?) WHERE id = ?").run(endedAt, id);
+  }
+
+  /** A new turn started: the session is no longer ended. */
+  clearSessionEnded(id: string): void {
+    this.statements.prepare("UPDATE sessions SET endedAt = NULL WHERE id = ?").run(id);
   }
 
   // ------------------------------------------------------------------
@@ -861,6 +902,14 @@ export class JevcodeDb {
   getDecisionCount(sessionId: string): number {
     const row = this.statements
       .prepare("SELECT COUNT(*) AS n FROM decisions WHERE sessionId = ?")
+      .get(sessionId) as { n: number };
+    return row.n;
+  }
+
+  /** Decisions still waiting for an answer, counted in SQL. */
+  getOpenDecisionCount(sessionId: string): number {
+    const row = this.statements
+      .prepare("SELECT COUNT(*) AS n FROM decisions WHERE sessionId = ? AND status = 'open'")
       .get(sessionId) as { n: number };
     return row.n;
   }
