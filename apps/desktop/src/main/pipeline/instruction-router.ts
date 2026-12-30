@@ -55,6 +55,13 @@ export function openInstructions(
     }));
 }
 
+/** The session's stored instructions that have not run, oldest first. */
+export function waitingInstructions(db: JevcodeDb, sessionId: string): AgentInstruction[] {
+  return db
+    .listPendingInstructions(sessionId)
+    .map((record) => ({ id: record.instructionId, sessionId, mode: record.mode, text: record.text }));
+}
+
 /**
  * Durable instruction admission routing. Every instruction is first persisted
  * to the storage inbox (idempotent by (sessionId, instructionId)) and only
@@ -114,14 +121,7 @@ export class InstructionRouter {
    * cannot take yet stay pending, so admission survives restarts.
    */
   async reloadPending(sessionId: string): Promise<void> {
-    for (const record of this.db.listPendingInstructions(sessionId)) {
-      await this.attemptDelivery(sessionId, {
-        id: record.instructionId,
-        sessionId,
-        mode: record.mode,
-        text: record.text,
-      });
-    }
+    for (const instruction of waitingInstructions(this.db, sessionId)) await this.attemptDelivery(sessionId, instruction);
     this.emitState(sessionId);
   }
 

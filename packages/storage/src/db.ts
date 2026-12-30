@@ -1393,7 +1393,7 @@ export class JevcodeDb {
       .run(event.id, parsed.repoId, event.sessionId, event.seq, parsed.type, event.payloadJson, parsed.ts);
 
     if (parsed.type === "test_result") {
-      const validationId = `${parsed.runner}|${parsed.command}|${parsed.ts}`;
+      const validationId = `${parsed.runner}|${parsed.commandId ?? parsed.command}|${parsed.ts}`;
       const status = testRunOutcome(parsed);
       const validationPayload = JSON.stringify({
         id: validationId,

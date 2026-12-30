@@ -120,7 +120,68 @@ describe("a queued follow-up, from the inbox to the agent", () => {
       db.close();
     }
   }, 30_000);
+
+  it("Continue runs the oldest waiting instruction, also one that the agent never took, and the plain sentence only when none waits", async () => {
+    const { db, runtime, router, waiting, prompts, start, state } = setup();
+    const delivered = (id: string) => vi.waitFor(() => expect(db.getInstruction("sess_1", id)?.status).toBe("delivered"), { timeout: 10_000, interval: 20 });
+    try {
+      await start();
+      await state("completed");
+      // What a steer leaves behind when Codex took too long to report its thread.
+      db.upsertInstruction({ sessionId: "sess_1", instructionId: "old", mode: "steer", text: "use fetch" });
+      await router.admit("sess_1", { id: "new", sessionId: "sess_1", mode: "queue", text: "add a changelog" });
+      await runtime.resume("sess_1");
+      expect(prompts()).toEqual(["build it", "use fetch"]);
+      expect(waiting()).toEqual(["new"]);
+      await delivered("old");
+      await delivered("new");
+      await state("completed");
+      await runtime.resume("sess_1");
+      expect(prompts()).toEqual(["build it", "use fetch", "add a changelog", "Continue the task."]);
+      const asked = db.listAgentEvents("sess_1").flatMap((event) => (event.type === "agent_message" && event.role === "user" ? [event.text] : []));
+      expect(asked.sort()).toEqual(["add a changelog", "use fetch"]);
+    } finally {
+      await runtime.stopSession("sess_1");
+      db.close();
+    }
+  }, 30_000);
+
+  it("keeps the second of two quick steers as the one being started, so it cannot be cancelled", async () => {
+    const { db, runtime, router, waiting, start, state } = setup();
+    try {
+      await start();
+      await state("completed");
+      vi.stubEnv("FAKE_CODEX_RESUME", "hold");
+      await router.admit("sess_1", { id: "a", sessionId: "sess_1", mode: "steer", text: "use fetch" });
+      await router.admit("sess_1", { id: "b", sessionId: "sess_1", mode: "steer", text: "use axios" });
+      expect(waiting()).toEqual(["a?"]);
+      await router.cancelInstruction("sess_1", "b");
+      expect(db.getInstruction("sess_1", "b")?.status).toBe("launching");
+    } finally {
+      await runtime.stopSession("sess_1");
+      db.close();
+    }
+  }, 30_000);
 });
+
+it("Pause waits for Codex to stop, and Resume then runs what waits", async () => {
+  const { db, runtime, router, prompts, start, state } = setup();
+  try {
+    await start();
+    await router.admit("sess_1", { id: "i1", sessionId: "sess_1", mode: "queue", text: "add a changelog" });
+    await runtime.interrupt("sess_1");
+    // Codex is still running: it has only been asked to stop.
+    expect(db.getSession("sess_1")?.state).toBe("running");
+    await state("paused");
+    expect(db.listAgentEvents("sess_1").at(-1)).toMatchObject({ type: "agent_interrupted", reason: "interrupt" });
+    expect(db.getSession("sess_1")).toMatchObject({ endedAt: null });
+    await runtime.resume("sess_1");
+    expect(prompts()).toEqual(["build it", "add a changelog"]);
+  } finally {
+    await runtime.stopSession("sess_1");
+    db.close();
+  }
+}, 30_000);
 
 it("a first launch that fails records no turn, and the draft can be sent again", async () => {
   const { db, runtime, prompts, start, state } = setup();

@@ -23,6 +23,34 @@ export function ranNoTest(step: Step): boolean {
   return step.tests !== undefined && testRunOutcome({ ...step.tests, exitCode: step.command?.exitCode ?? undefined }) === "skipped";
 }
 
+/** normalizeCommand memo: runs are compared on every finalize. Bounded. */
+const normalized = new Map<string, string>();
+
+function commandKey(command: string): string {
+  let key = normalized.get(command);
+  if (key === undefined) {
+    if (normalized.size >= 4_096) normalized.clear();
+    key = normalizeCommand(command);
+    normalized.set(command, key);
+  }
+  return key;
+}
+
+/** Which command a run ran: the runtime's id for it, or its text on a row stored without one. */
+export function runKey(step: Step): string {
+  return step.command?.commandId ?? commandKey(step.target ?? step.id);
+}
+
+/**
+ * Whether a run takes the place of the earlier result of its command. Only a settled one does, so one that is still
+ * going, was cut off or ran no test changes nothing. A settled one without a test result says nothing about tests
+ * that ran before it, except that they no longer pass when it failed.
+ */
+export function replacesRun(run: Step, earlier: Step | undefined): boolean {
+  if (run.status !== "failed" && run.status !== "ok") return false;
+  return run.tests !== undefined || earlier?.tests === undefined || (run.status === "failed" && earlier.status === "ok");
+}
+
 /** Equal, or one path ends with the other at a segment boundary (a runner may report absolute paths). */
 function samePath(a: string, b: string): boolean {
   return a === b || a.endsWith(`/${b}`) || b.endsWith(`/${a}`);
@@ -123,7 +151,7 @@ export function noiseOf(step: Step, context: NoiseContext, lastRuns: ReadonlyMap
     case "test":
     case "check": {
       if (step.status !== "ok" || step.target === undefined) return null;
-      const last = lastRuns.get(normalizeCommand(step.target));
+      const last = lastRuns.get(runKey(step));
       return last !== undefined && last.id !== step.id ? "passing_test" : null;
     }
     default:

@@ -512,7 +512,7 @@ describe("storage stores: projection lists (lane 07 PL-3)", () => {
     stores.graph.upsertNodes([{ id: "node_1", sessionId: SESSION, type: "File", label: "src/a.ts" }]);
     expect(stores.units.all()).toEqual(first);
     expect(reads.units).toBe(1);
-    // A write that bypasses the store (the runtime's acceptChanges writes the database directly) is read.
+    // A write that bypasses the store is read.
     db.upsertChangeUnit(unit("cu_1", "validated"));
     expect(stores.units.all().find((entry) => entry.id === "cu_1")?.status).toBe("validated");
     expect(reads.units).toBe(2);
@@ -541,7 +541,7 @@ describe("storage stores: projection lists (lane 07 PL-3)", () => {
       return getUnit(id);
     };
     const reads = countReads(db);
-    // A label write and the runtime's direct write (acceptChanges): two rows move, one of them to the front.
+    // A label write and a write that bypasses the store: two rows move, one of them to the front.
     stores.units.upsert({ ...unit("cu_03"), title: "Relabeled", updatedAt: "2026-10-03T00:00:03.000Z" });
     db.upsertChangeUnit({ ...unit("cu_07", "validated"), updatedAt: "2026-10-03T00:01:00.000Z" });
     const listed = stores.units.all();

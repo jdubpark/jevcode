@@ -41,6 +41,8 @@ export type InstructionDeliveryStatus = "delivered" | "queued" | "declined";
  * late cancel or a crash cannot make one instruction run twice.
  */
 export interface InstructionDelivery {
+  /** The instructions that have not run, oldest first. The adapter may hold only some of them. */
+  waiting(): readonly AgentInstruction[];
   /** Called right before the process that runs the instruction starts. False: it was taken or cancelled, do not run it. */
   claim(instructionId: string): boolean;
   /** Codex reported the turn that runs the instruction. */
@@ -296,7 +298,7 @@ export class CodexAdapter implements DeliveryAwareCodingAgentAdapter
       }
       if (this.threadId !== null) {
         this.autoRelayArmed = true;
-        if (!this.launchNextQueued()) this.spawnResume("Continue the task.");
+        if (!this.launchNextWaiting()) this.spawnResume("Continue the task.");
         return;
       }
       this.warn(`resume() ignored: codex session is not running (state ${this.state})`);
@@ -415,15 +417,22 @@ export class CodexAdapter implements DeliveryAwareCodingAgentAdapter
     this.delivery?.[outcome](launched.id);
   }
 
-  /** Runs the first queued instruction that may still run. False when there is none. */
-  private launchNextQueued(): boolean {
+  /**
+   * Runs the oldest instruction of the lasting record that has not run, then what was sent here without one. False
+   * when nothing waits.
+   */
+  private launchNextWaiting(): boolean {
     this.settleLaunch("unknown");
-    for (const next of this.queue.pending()) {
+    const held = this.queue.pending();
+    const isHeld = (id: string): boolean => held.some((entry) => entry.id === id);
+    for (const next of [...(this.delivery?.waiting() ?? []), ...held]) {
       if (!this.claim(next.id)) {
         this.queue.cancel(next.id);
         continue;
       }
       this.launchClaimed(next);
+      // One that was never taken, such as a steer that gave up on a slow start, is said here for the first time.
+      if (!isHeld(next.id)) this.emitUserMessage(next.text);
       return true;
     }
     return false;
@@ -693,7 +702,7 @@ export class CodexAdapter implements DeliveryAwareCodingAgentAdapter
         return;
       }
       try {
-        if (this.launchNextQueued()) this.autoRelayArmed = false;
+        if (this.launchNextWaiting()) this.autoRelayArmed = false;
       } catch (error) {
         this.warn(`queued instruction delivery failed: ${String(error)}`);
       }

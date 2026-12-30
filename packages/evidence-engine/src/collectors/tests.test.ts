@@ -445,6 +445,18 @@ describe("createTestCollector", () => {
     expect("sourceCallId" in plain!).toBe(false);
   });
 
+  it.each([
+    ["jest", "FAIL tests/a.test.ts\n  ● broken\n\n    password: |\n      Zx9mQ7planted\n\n    expected 1\n\nTests:       2 failed, 2 total\n"],
+    ["vitest", " FAIL  tests/a.test.ts > broken\n password: |\n   Zx9mQ7planted\n expected 1\n\n      Tests  2 failed (2)\n"],
+    ["vitest", [" FAIL  a.test.ts > broken", " password: |", "   Zx9mQ7planted", " expected 1", "", "      Tests  2 failed (2)", ""].map((line) => `tests test: ${line}`).join("\n")],
+  ])("takes failure messages from output that was redacted as a whole, and the counts from the raw one (%s)", (runner, output) => {
+    const collector = createTestCollector("/repo", { repoId: "repo-1", sessionId: "sess-1" });
+    const fact = collector.collect(output, "pnpm test");
+    expect(fact).toMatchObject({ runner, failed: 2, failures: [{ file: "tests/a.test.ts", testName: "broken" }] });
+    expect(JSON.stringify(fact)).not.toContain("Zx9mQ7planted");
+    expect(JSON.stringify(fact)).toContain("expected 1");
+  });
+
   it("does not emit for unparseable output", () => {
     const collector = createTestCollector("/repo", {
       repoId: "repo-1",

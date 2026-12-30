@@ -197,6 +197,8 @@ export interface TestFailureSummary {
 export interface CommandDetail {
   /** The command as the agent ran it. */
   command: string;
+  /** The runtime's id for this command; absent on rows stored before 2026-12-30. runKey compares commands with it. */
+  commandId?: string;
   /** null = not completed yet; -1 = unknown (Codex gave no exit code). */
   exitCode: number | null;
   /** DestructivePattern.name from matchDestructive, when it matched. */

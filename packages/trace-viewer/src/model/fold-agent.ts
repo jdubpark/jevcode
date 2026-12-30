@@ -35,9 +35,14 @@ function removeFromQueue(turn: TurnDraft, key: string, step: StepDraft): void {
   if (index >= 0) queue.splice(index, 1);
 }
 
-function commandDetail(command: string): NonNullable<StepDraft["command"]> {
+function commandDetail({ command, commandId }: { command: string; commandId?: string | undefined }): NonNullable<StepDraft["command"]> {
   const pattern = matchDestructive(command);
-  return pattern === null ? { command, exitCode: null } : { command, exitCode: null, destructivePattern: pattern.name };
+  return {
+    command,
+    exitCode: null,
+    ...(commandId !== undefined ? { commandId } : {}),
+    ...(pattern !== null ? { destructivePattern: pattern.name } : {}),
+  };
 }
 
 const OUTPUT_TAIL_LINES = 20;
@@ -112,7 +117,7 @@ function openCall(
   });
   step.open = true;
   step.family = family;
-  step.command = commandDetail(event.command);
+  step.command = commandDetail(event);
   enqueue(turn, queueKey(family, normalized), { step, nested: false });
   turn.commands.set(normalized, step);
 }
@@ -170,7 +175,7 @@ function closeCall(
     });
     orphan.family = family;
     if (event.type !== "tool_completed") {
-      orphan.command = { ...commandDetail(event.command), exitCode: event.exitCode };
+      orphan.command = { ...commandDetail(event), exitCode: event.exitCode };
       if (event.type === "command_completed") setOutputTail(orphan.command, event.stdout, event.stderr);
       turn.commands.set(target, orphan);
     }
