@@ -209,9 +209,14 @@ const isReference = (value: string): boolean => REFERENCE.exec(value)?.[0] === v
 function fallbackLiteral(rest: string): { from: number; to: number } | null {
   const match = /(?:\|\||\?\?|\bor\b|,)[ \t]*(["'`])/.exec(rest);
   if (match === null || match[1] === undefined) return null;
-  if (match[0].startsWith(",") && !/env|config|setting|\.get\(/i.test(rest.slice(0, match.index))) return null;
+  const lookup = rest.slice(0, match.index);
+  const comma = match[0].startsWith(",");
+  if (comma && !/env|config|setting|\.get\(/i.test(lookup)) return null;
   const from = match.index + match[0].length;
   const to = rest.indexOf(match[1], from);
+  // `secret: process.env.X, "timeout": 30`: outside a call the comma ends the value, and the string names the next property.
+  const inCall = lookup.split(/[([{]/).length > lookup.split(/[)\]}]/).length;
+  if (comma && !inCall && to > 0 && /^[ \t]*:/.test(rest.slice(to + 1))) return null;
   const literal = rest.slice(from, to < 0 ? rest.length : to);
   if (literal.trim() === "" || literal.startsWith("[REDACTED:") || isReference(literal)) return null;
   return { from, to: from + literal.length };
