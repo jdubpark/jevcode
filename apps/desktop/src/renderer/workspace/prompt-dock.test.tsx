@@ -212,6 +212,23 @@ describe("PromptDock (spec §3.1, §3.7)", () => {
       expect(bridge.agent.resume).not.toHaveBeenCalled();
     });
 
+    it("keeps the text of a Continue that was refused in the box, and offers New task", async () => {
+      const bridge = fakeBridge();
+      bridge.agent.sendInstruction.mockRejectedValueOnce(new Error("it can't be continued"));
+      const { rerender } = render(<Harness bridge={bridge} state="failed" />);
+      fireEvent.change(input(), { target: { value: "add a changelog" } });
+      fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+      expect((await screen.findByRole("alert")).textContent).toContain("it can't be continued");
+      rerender(<Harness bridge={bridge} state="failed" resumable={false} />);
+      expect(input().value).toBe("add a changelog");
+      expect(screen.getByText(/Your text goes into the new task/)).toBeTruthy();
+      expect(screen.getByRole("button", { name: "New task" })).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "Continue" })).toBeNull();
+      fireEvent.keyDown(input(), { key: "Enter", metaKey: true });
+      expect(bridge.agent.sendInstruction).toHaveBeenCalledTimes(1);
+      expect(bridge.agent.resume).not.toHaveBeenCalled();
+    });
+
     it("shows an instruction that never reached the agent as not sent, with a Remove the person clicks", () => {
       const bridge = fakeBridge();
       render(
