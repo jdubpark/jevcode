@@ -241,7 +241,8 @@ export async function runAuto(input: AutoOptions): Promise<AutoOutcome> {
     if (!options.dryRun && outcome.action === "run") await recordSuccess(directory, now());
     if (!options.dryRun && outcome.action === "failed") await recordFailure(directory, outcome.reason, now());
   } catch (error) {
-    if (!options.dryRun) await recordFailure(directory, error instanceof Error ? error.message : String(error), now());
+    // An unwritable state directory must not hide the error itself.
+    if (!options.dryRun) await recordFailure(directory, error instanceof Error ? error.message : String(error), now()).catch(() => {});
     throw error;
   } finally {
     if (!options.dryRun) {
