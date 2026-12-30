@@ -1,9 +1,10 @@
-import { agentStateLabel, displayUntrusted } from "@jevcode/trace-viewer/model";
+import { displayUntrusted } from "@jevcode/trace-viewer/model";
 import { useEffect, useRef, useState, type Dispatch } from "react";
 
 import type { AgentInstructionStatePayload, JevcodeApi } from "../../shared/api.js";
 import { traceNoteTarget, traceNoteTargetTitle, type ComposerEvent, type ComposerState } from "../components/composer-prefill.js";
 import { Glyph } from "../components/glyph.js";
+import { sessionStateLabel } from "../components/session-state-label.js";
 import type { SessionStatePayload } from "../payload-types.js";
 
 export type InstructionMode = "steer" | "queue";
@@ -23,6 +24,8 @@ export interface PromptDockProps {
    * offers no input, Continue or Resume, which would all fail, and one New task button.
    */
   resumable: boolean;
+  /** The agent has ended its turn and its last edits are being read: there is nothing left to pause. */
+  finishing: boolean;
   /** Git could not be read before a turn, so the person's own earlier edits may be among the changes shown. */
   baselineMissing: boolean;
   onNewTask: () => void;
@@ -46,6 +49,9 @@ export function PromptDock(props: PromptDockProps) {
   const [error, setError] = useState<string | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const continuing = continuesSession(state);
+  // A stored instruction that certainly has not run: Continue runs it, so the box may be empty.
+  const canContinueStored = continuing && pending.some((item) => item.mayHaveRun !== true);
+  const canSend = !sending && (composer.draft.trim().length > 0 || canContinueStored);
   const note = composer.held;
 
   useEffect(() => {
@@ -77,15 +83,18 @@ export function PromptDock(props: PromptDockProps) {
   }, [composer.focusPending, sending, sessionId, dispatch]);
 
   const send = async (): Promise<void> => {
-    const text = composer.draft.trim();
-    if (text.length === 0 || sending) return;
+    if (!canSend) return;
     const sentDraft = composer.draft;
+    const text = sentDraft.trim();
     setSending(true);
     setError(null);
     try {
-      await bridge.agent.sendInstruction(sessionId, text, continuing ? "queue" : mode);
+      if (text.length > 0) {
+        await bridge.agent.sendInstruction(sessionId, text, continuing ? "queue" : mode);
+        // Main has stored it. The box is empty from here on, so a second try resumes with the stored one and adds no copy.
+        dispatch({ type: "sent", text: sentDraft });
+      }
       if (continuing) await bridge.agent.resume(sessionId);
-      dispatch({ type: "sent", text: sentDraft });
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
@@ -111,7 +120,7 @@ export function PromptDock(props: PromptDockProps) {
     });
   };
 
-  const canPause = state === "running" || state === "starting";
+  const canPause = (state === "running" || state === "starting") && !props.finishing;
   const { resumable } = props;
   return (
     <section className="prompt-dock" aria-label="Prompt">
@@ -195,7 +204,7 @@ export function PromptDock(props: PromptDockProps) {
             {state !== null ? (
               <span className={`dock-status dock-status-${state}`}>
                 <span className="dock-status-dot" aria-hidden="true" />
-                {agentStateLabel(state)}
+                {sessionStateLabel({ state, finishing: props.finishing })}
               </span>
             ) : null}
             {canPause || state === "paused" ? (
@@ -206,7 +215,7 @@ export function PromptDock(props: PromptDockProps) {
             <button
               type="button"
               className="dock-send"
-              disabled={composer.draft.trim().length === 0 || sending}
+              disabled={!canSend}
               onClick={() => void send()}
             >
               {sending ? "Sending…" : continuing ? "Continue" : mode === "steer" ? "Steer agent" : "Add to queue"}
@@ -222,7 +231,7 @@ export function PromptDock(props: PromptDockProps) {
           {state !== null ? (
             <span className={`dock-status dock-status-${state}`}>
               <span className="dock-status-dot" aria-hidden="true" />
-              {agentStateLabel(state)}
+              {sessionStateLabel({ state, finishing: props.finishing })}
             </span>
           ) : null}
           <button type="button" className="dock-send" onClick={props.onNewTask}>

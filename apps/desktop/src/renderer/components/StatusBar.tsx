@@ -17,7 +17,7 @@ export function StatusBar(props: StatusBarProps) {
           ? "no active session"
           : (sessionState.prompt ?? "") === ""
             ? "no task yet"
-            : `${sessionState.state.replaceAll("_", " ")} · ${sessionState.changeUnitCount} changes · ${sessionState.decisionCount} decisions`}
+            : `${sessionState.finishing === true ? "finishing" : sessionState.state.replaceAll("_", " ")} · ${sessionState.changeUnitCount} changes · ${sessionState.decisionCount} decisions`}
       </span>
     </footer>
   );

@@ -111,6 +111,7 @@ export function WorkspaceHost(props: WorkspaceHostProps) {
         sessionId={sessionId}
         state={props.sessionState?.state ?? null}
         resumable={resumable}
+        finishing={props.sessionState?.finishing === true}
         baselineMissing={props.sessionState?.baselineMissing === true}
         // The new task starts from this one; a review note written for it goes along.
         onNewTask={() => {
