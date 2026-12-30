@@ -4,11 +4,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { DEFAULT_AGENT_PREFERENCES } from "../../shared/prefs.js";
 import { App } from "../App.js";
+import { installDialogShim } from "../test-support/dialog-shim.js";
 import { installFakeBridge } from "../test-support/fake-bridge.js";
 import type { FakeBridge } from "../test-support/fake-bridge.js";
 
 let bridge: FakeBridge;
 beforeEach(() => {
+  // The Inspect panel is a modal dialog, which jsdom cannot open.
+  installDialogShim();
   bridge = installFakeBridge();
   vi.mocked(bridge.api.prefs.get).mockResolvedValue({ ...DEFAULT_AGENT_PREFERENCES });
 });

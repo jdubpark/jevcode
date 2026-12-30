@@ -1741,16 +1741,33 @@ button:where(:not([data-trace-viewer], [data-trace-viewer] *), [data-host-view],
 }
 
 .debug-panel {
-  position: fixed;
-  z-index: 10;
-  inset: 6%;
-  display: flex;
-  flex-direction: column;
+  width: 88%;
+  max-width: none;
+  height: 88%;
+  max-height: none;
+  padding: 0;
   overflow: hidden;
   border: 1px solid var(--tv-fill-2);
   border-radius: 12px;
   background: var(--tv-panel);
+  color: var(--tv-ink);
   box-shadow: var(--tv-shadow);
+}
+
+/* Scoped to [open]: an unconditional display would show the closed dialog. */
+.debug-panel[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+.debug-panel:modal {
+  overscroll-behavior: contain;
+}
+
+.debug-panel::backdrop {
+  overflow: hidden;
+  background: transparent;
+  overscroll-behavior: contain;
 }
 
 .debug-header {

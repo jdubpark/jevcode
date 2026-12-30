@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import type { AgentInstructionStatePayload } from "../../shared/api.js";
 import type { DebugNarratorCallsPayload } from "../../shared/local-channels.js";
@@ -23,8 +23,30 @@ const LOG_EVENTS_READ = 500;
 /** While the agent works, the Events tab reads the store again at most this often. */
 const EVENTS_REFRESH_MS = 1000;
 
+/**
+ * The Inspect panel: a modal dialog. The browser moves focus into it, keeps the page behind it inert, closes it on
+ * Escape and returns focus to the Inspect button.
+ */
 export function DebugPanel(props: DebugPanelProps) {
   const [tab, setTab] = useState<DebugTab>("events");
+  const dialog = useRef<HTMLDialogElement>(null);
+
+  // A layout effect: its cleanup closes the dialog while it is still in the document, which returns focus.
+  useLayoutEffect(() => {
+    const element = dialog.current;
+    if (element === null) return undefined;
+    element.showModal();
+    return () => element.close();
+  }, []);
+
+  // Window capture phase runs before the viewer's KeyboardLayer (window, bubble phase), so a key typed while the
+  // dialog is open never drives the viewer behind it. Typing, Tab and Escape are default actions and still work;
+  // App's own shortcuts listen in this phase too and still run.
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent): void => event.stopPropagation();
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, []);
 
   const tabs: { id: DebugTab; label: string }[] = [
     { id: "events", label: "Events" },
@@ -36,14 +58,23 @@ export function DebugPanel(props: DebugPanelProps) {
   ];
 
   return (
-    <div className="debug-panel">
+    <dialog
+      ref={dialog}
+      className="debug-panel"
+      aria-label="Inspect"
+      // The close event arrives a task after close(). One left over from an effect cleanup that React ran and then
+      // undid (development double-mount) finds the dialog open again and is not the person closing it.
+      onClose={(event) => {
+        if (!event.currentTarget.open) props.onClose();
+      }}
+    >
       <div className="debug-header">
         <div className="debug-tabs">
           {tabs.map((entry) => (
             <button
               key={entry.id}
               type="button"
-              className={tab === entry.id ? "active" : ""}
+              aria-pressed={tab === entry.id}
               onClick={() => setTab(entry.id)}
             >
               {entry.label}
@@ -62,7 +93,7 @@ export function DebugPanel(props: DebugPanelProps) {
         {tab === "telemetry" && <TelemetryTab sessionId={props.sessionId} />}
         {tab === "instructions" && <InstructionsTab sessionId={props.sessionId} />}
       </div>
-    </div>
+    </dialog>
   );
 }
 
