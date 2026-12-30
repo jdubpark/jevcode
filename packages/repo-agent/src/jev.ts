@@ -38,6 +38,8 @@ export interface GateSignals {
   newActivityBytes: number;
   recentActivity: string[];
   minutesSinceBrief: number | null;
+  /** The commit that changes are compared with is not the one the brief used. */
+  baseMoved: boolean;
   previous: Brief | null;
   /** What changed in each file since the brief: line counts and a few added/removed lines. */
   changes: { path: string; added: number; removed: number; lines: string[] }[];
@@ -76,7 +78,7 @@ function gateState(signals: GateSignals): unknown {
   const brief = signals.previous;
   return {
     task: "A generated repository brief helps a human understand a codebase and recent agent work. Decide whether it should be refreshed now.",
-    minutesSinceBrief: signals.minutesSinceBrief,
+    minutesSinceBrief: signals.minutesSinceBrief, comparisonBaseMoved: signals.baseMoved,
     changedSinceBrief: signals.changedSinceBrief.slice(0, 60), changedCount: signals.changedSinceBrief.length,
     removedSinceBrief: signals.removedSinceBrief.slice(0, 30), componentCount: signals.componentCount,
     touchedComponents: signals.touchedComponents.slice(0, 15),

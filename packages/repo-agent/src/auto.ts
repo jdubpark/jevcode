@@ -11,7 +11,7 @@ import { heuristicGate, jevGate, type GateJudgment, type GateSignals, type JevTr
 import { appendLedger, calibrate, churn, foldWriterUsage, newId, readLedger, readTuning, saveTuning, type Decision, type Run } from "./learning.js";
 import { buildPrompt, SECTIONS } from "./prompt.js";
 import { renderBrief } from "./report.js";
-import { previousContext, readCheckpoint, readSnapshot, renderedPath, resolveStateDirectory, saveCheckpoint, saveSnapshot, type Checkpoint, type Snapshot } from "./state.js";
+import { inheritCheckpoint, previousContext, readCheckpoint, readSnapshot, renderedPath, resolveStateDirectory, saveCheckpoint, saveSnapshot, type Checkpoint, type Snapshot } from "./state.js";
 
 const MIN_ACTIVITY_BYTES = 2048;
 
@@ -195,6 +195,7 @@ export function gateSignals(context: RepoContext, checkpoint: Checkpoint | null,
     touchedComponents: [...touched.values()].sort((a, b) => b.changed - a.changed), componentCount: context.components.length,
     newActivityBytes, recentActivity: context.activity.flatMap((log) => log.records.slice(-8).map((entry) => entry.text)),
     minutesSinceBrief: checkpoint ? (now.getTime() - Date.parse(checkpoint.generatedAt)) / 60_000 : null,
+    baseMoved: checkpoint?.base !== undefined && checkpoint.base !== context.base,
     previous: checkpoint?.brief ?? null, changes,
   };
 }
@@ -270,7 +271,7 @@ async function evaluate(options: AutoOptions, repo: string, directory: string, n
       marks: { ...state.marks, ...mark }, briefMarks: briefed ? { ...state.briefMarks, ...mark } : state.briefMarks,
     });
   };
-  const checkpoint = await readCheckpoint(directory, repo);
+  const own = await readCheckpoint(directory, repo);
   const tuning = await readTuning(directory, repo);
   // Timing skips leave the state unseen so the next trigger re-evaluates the same change.
   const skip = async (reason: string, judge: Decision["judge"], fields: Partial<Decision> = {}, seen = true): Promise<AutoOutcome> => {
@@ -278,11 +279,12 @@ async function evaluate(options: AutoOptions, repo: string, directory: string, n
     if (seen) await remember();
     return { action: "skip", reason };
   };
-  // An explicitly requested base that differs from the checkpoint's rules out the cheap skip.
+  // A brief over another requested base answers a different question; it is rebuilt, never handed back.
+  // The configured base moves with every push or rebase, so that alone goes through the debounce and the gate.
   const requestedBase = options.base ? await git(repo, ["rev-parse", "--verify", "--end-of-options", `${options.base}^{commit}`]).then((value) => value.trim(), () => undefined) : undefined;
-  const baseMoved = checkpoint !== null && requestedBase !== undefined && checkpoint.base !== undefined && checkpoint.base !== requestedBase;
+  const rebuild = own !== null && requestedBase !== undefined && own.base !== undefined && own.base !== requestedBase;
   // Unseen, so small turns add up across checks instead of each resetting the baseline.
-  if (checkpoint && !baseMoved && state.quickKey === key && newActivityBytes < MIN_ACTIVITY_BYTES) return skip("no source or activity change since the last check", "deterministic", {}, false);
+  if (own && !rebuild && state.quickKey === key && newActivityBytes < MIN_ACTIVITY_BYTES) return skip("no source or activity change since the last check", "deterministic", {}, false);
   // Back off after a failed run so an unavailable provider is not retried at every agent stop.
   // Provider failures back off. A checkout that moved mid-run is retried on the immediate re-check and
   // once more, then backs off too, so an agent that keeps editing does not pay for a doomed run per stop.
@@ -296,21 +298,21 @@ async function evaluate(options: AutoOptions, repo: string, directory: string, n
 
   const base = options.base ?? await resolveBase(repo, options.config.base);
   const context = await collectRepository({ repo, base, logs: options.logs, activityText: options.activityText, activityTail: true });
+  // A new worktree starts from its repository's newest brief.
+  const checkpoint = own ?? await inheritCheckpoint(directory, context, { sameBase: options.base !== undefined, save: !options.dryRun });
   const activitySinceBrief = grown(state.briefActivity, state.briefMarks);
-  // A brief over another base answers a different question; it is rebuilt, never handed back.
-  const baseChanged = checkpoint !== null && checkpoint.base !== undefined && checkpoint.base !== context.base;
   const signals = gateSignals(context, checkpoint, activitySinceBrief, now());
   const counts = { changedFiles: signals.changedSinceBrief.length + signals.removedSinceBrief.length, newActivityBytes: activitySinceBrief, minutesSinceBrief: signals.minutesSinceBrief };
   if (!checkpoint && context.changed.length === 0 && activitySinceBrief < MIN_ACTIVITY_BYTES) return skip("no changes or agent activity to brief yet", "deterministic", { signals: counts });
-  if (checkpoint && !baseChanged && counts.changedFiles === 0 && activitySinceBrief < MIN_ACTIVITY_BYTES) return skip("source matches the last brief", "deterministic", { signals: counts });
-  if (!recheck && !baseChanged && checkpoint && (signals.minutesSinceBrief ?? Infinity) < tuning.debounceMinutes && counts.changedFiles < 5 * tuning.minFiles) {
+  if (checkpoint && !rebuild && counts.changedFiles === 0 && activitySinceBrief < MIN_ACTIVITY_BYTES) return skip(`source matches the last brief${signals.baseMoved ? "; only the comparison base moved" : ""}`, "deterministic", { signals: counts });
+  if (!recheck && !rebuild && checkpoint && (signals.minutesSinceBrief ?? Infinity) < tuning.debounceMinutes && counts.changedFiles < 5 * tuning.minFiles) {
     return skip(`last brief is under ${tuning.debounceMinutes} minutes old`, "deterministic", { signals: counts }, false);
   }
 
-  if (options.judge && checkpoint && !baseChanged) signals.changes = await changesSinceBrief(repo, checkpoint, await readSnapshot(directory, repo), signals.changedSinceBrief, signals.removedSinceBrief);
+  if (options.judge && checkpoint && !rebuild) signals.changes = await changesSinceBrief(repo, checkpoint, await readSnapshot(directory, repo), signals.changedSinceBrief, signals.removedSinceBrief);
   let judgment: GateJudgment;
   try {
-    judgment = baseChanged ? { worthwhile: 1, scope: "full", stale: [...SECTIONS], judge: "heuristic", usage: null }
+    judgment = rebuild ? { worthwhile: 1, scope: "full", stale: [...SECTIONS], judge: "heuristic", usage: null }
       : options.judge ? await jevGate(options.judge, signals) : heuristicGate(signals, tuning.minFiles);
   }
   catch (error) { judgment = { ...heuristicGate(signals, tuning.minFiles), error: error instanceof Error ? clean(error.message) : "Jev was unavailable" }; }
@@ -321,12 +323,16 @@ async function evaluate(options: AutoOptions, repo: string, directory: string, n
   }
   if (options.dryRun) return { action: "run", reason: `would run a ${judgment.scope} brief for ${judgment.stale.join(", ")}`, judgment };
 
-  const update = judgment.scope === "update" && checkpoint !== null && judgment.stale.length > 0;
-  const stale = update ? SECTIONS.filter((section) => judgment.stale.includes(section) || unstableSections(checkpoint.brief, checkpoint.fileHashes, context).includes(section)) : [...SECTIONS];
-  const chosen = decision("run", `${judgment.judge} judged ${judgment.scope === "update" ? "an" : "a"} ${judgment.scope} refresh worthwhile (${judgment.worthwhile.toFixed(2)})`, judgment.judge, { quickKey: key, ...judged, stale });
+  const update = judgment.scope === "update" && checkpoint !== null && (judgment.stale.length > 0 || signals.baseMoved);
+  // The old change list was written against the old base, so it cannot be carried under a new one.
+  const unstable = update ? new Set([...judgment.stale, ...unstableSections(checkpoint.brief, checkpoint.fileHashes, context), ...(signals.baseMoved ? ["changes", "diagrams"] : [])]) : null;
+  const stale = unstable ? SECTIONS.filter((section) => unstable.has(section)) : [...SECTIONS];
+  const why = rebuild ? "another comparison base was requested"
+    : `${judgment.judge} judged ${judgment.scope === "update" ? "an" : "a"} ${judgment.scope} refresh worthwhile (${judgment.worthwhile.toFixed(2)})${signals.baseMoved ? "; the comparison base moved" : ""}`;
+  const chosen = decision("run", why, judgment.judge, { quickKey: key, ...judged, stale });
   await record(chosen);
   const prompt = buildPrompt(context, undefined, previousContext(checkpoint, context),
-    update ? { previous: checkpoint.brief, stale, changedSinceBrief: signals.changedSinceBrief, evidence: checkpoint.evidence } : undefined);
+    update ? { previous: checkpoint.brief, stale, changedSinceBrief: signals.changedSinceBrief, baseMoved: signals.baseMoved, evidence: checkpoint.evidence } : undefined);
   const started = Date.now();
   const abort = new AbortController();
   // Stop the writer as soon as the checkout moves; its brief would fail the freshness check anyway.

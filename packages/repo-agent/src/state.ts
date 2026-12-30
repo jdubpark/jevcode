@@ -1,9 +1,9 @@
-import { mkdir, open, readFile, realpath, rename, rm, stat, type FileHandle } from "node:fs/promises";
+import { copyFile, mkdir, open, readFile, realpath, rename, rm, stat, type FileHandle } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
-import { BriefSchema, referencedEvidence, REMOVAL_NOTE, type Brief } from "./report.js";
+import { BriefSchema, referencedEvidence, REMOVAL_NOTE, renderBrief, type Brief } from "./report.js";
 import { contextFingerprint, type RepoContext } from "./collect.js";
-import { clean, hash, readSource } from "./io.js";
+import { clean, git, hash, readSource } from "./io.js";
 
 const CheckpointSchema = z.object({
   version: z.literal(1), repo: z.string(), generatedAt: z.string(), fingerprint: z.string(), head: z.string().nullable(),
@@ -12,6 +12,8 @@ const CheckpointSchema = z.object({
   // Absent in checkpoints written before automatic runs could be requested over a fixed base.
   base: z.string().nullable().optional(),
   coverage: z.array(z.string()).optional(),
+  // The checkout this brief was written for, when it came from another worktree of the same repository.
+  inheritedFrom: z.string().optional(),
 });
 export type Checkpoint = z.infer<typeof CheckpointSchema>;
 const statePath = (directory: string, repo: string): string => path.join(directory, `${hash(repo)}.json`);
@@ -35,11 +37,7 @@ export async function saveSnapshot(directory: string, context: RepoContext): Pro
     total += cleaned.length;
   }
   await mkdir(directory, { recursive: true, mode: 0o700 });
-  const target = snapshotPath(directory, context.repo);
-  const temporary = `${target}.${process.pid}.tmp`;
-  const handle = await open(temporary, "w", 0o600);
-  try { await handle.writeFile(JSON.stringify({ head: context.head, files })); } finally { await handle.close(); }
-  await rename(temporary, target).finally(() => rm(temporary, { force: true }));
+  await replaceFile(snapshotPath(directory, context.repo), JSON.stringify({ head: context.head, files }));
 }
 
 export async function readSnapshot(directory: string, repo: string): Promise<Snapshot | null> {
@@ -110,12 +108,56 @@ async function openLock(file: string): Promise<FileHandle> {
   throw new Error("Another briefing is saving this repository's checkpoint. The current brief was not checkpointed.");
 }
 
+async function replaceFile(target: string, content: string): Promise<void> {
+  const temporary = `${target}.${process.pid}.tmp`;
+  try {
+    const file = await open(temporary, "w", 0o600);
+    try { await file.writeFile(content); } finally { await file.close(); }
+    await rename(temporary, target);
+  } finally { await rm(temporary, { force: true }); }
+}
+
+/** Names the checkout that has the newest brief of a repository; all its worktrees share one Git directory. */
+const FamilySchema = z.object({ repo: z.string() });
+async function familyPath(directory: string, repo: string): Promise<string> {
+  const common = (await git(repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim();
+  return path.join(directory, `${hash(await realpath(common))}.family.json`);
+}
+
+/** Below this share of identical files, another worktree's brief describes a different system. */
+const MIN_SHARED = 0.8;
+
+/**
+ * Gives a checkout without a brief the newest brief of another worktree of the same repository, so that
+ * only its own differences are weighed and paid for. File hashes, base and time stay those of the
+ * original, and links point into this checkout. Returns null when there is none, or it is too different.
+ * With `sameBase`, a brief over another base counts as none.
+ */
+export async function inheritCheckpoint(directory: string, context: RepoContext, { sameBase, save }: { sameBase: boolean; save: boolean }): Promise<Checkpoint | null> {
+  const source = await familyPath(directory, context.repo).then((file) => readFile(file, "utf8")).then((text) => FamilySchema.parse(JSON.parse(text)).repo, () => null);
+  const original = source === null ? null : await readCheckpoint(directory, source).catch(() => null);
+  if (!original || (sameBase && original.base !== context.base)) return null;
+  const files = Object.entries(context.files);
+  const shared = files.filter(([file, info]) => original.fileHashes[file] === info.hash).length;
+  if (shared < MIN_SHARED * Math.max(files.length, Object.keys(original.fileHashes).length)) return null;
+  const checkpoint: Checkpoint = {
+    ...original, repo: context.repo, inheritedFrom: original.repo,
+    coverage: [`This brief was written for another worktree of this repository, ${original.repo}.`, ...(original.coverage ?? [])],
+  };
+  if (save) {
+    const rendered = renderBrief(checkpoint.brief, { ...context, base: checkpoint.base ?? null, head: checkpoint.head, limitations: checkpoint.coverage ?? [] }, checkpoint.evidence);
+    await copyFile(snapshotPath(directory, original.repo), snapshotPath(directory, context.repo)).catch(() => {});
+    await replaceFile(renderedPath(directory, context.repo), rendered);
+    await replaceFile(statePath(directory, context.repo), JSON.stringify(checkpoint));
+  }
+  return checkpoint;
+}
+
 /** Atomic, per-worktree state; concurrent or older runs cannot overwrite a newer checkpoint. */
 export async function saveCheckpoint(directory: string, context: RepoContext, brief: Brief, rendered?: string): Promise<void> {
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const target = statePath(directory, context.repo);
   const lock = await openLock(target + ".lock");
-  const temporary = `${target}.${process.pid}.tmp`;
   try {
     const previous = await readCheckpoint(directory, context.repo);
     if (previous && previous.generatedAt > context.generatedAt) return;
@@ -123,17 +165,12 @@ export async function saveCheckpoint(directory: string, context: RepoContext, br
       version: 1, repo: context.repo, generatedAt: context.generatedAt, fingerprint: contextFingerprint(context), head: context.head, base: context.base, coverage: context.limitations,
       fileHashes: Object.fromEntries(Object.entries(context.files).map(([file, info]) => [file, info.hash])), brief, evidence: referencedEvidence(brief, context),
     };
-    const file = await open(temporary, "wx", 0o600);
-    try { await file.writeFile(JSON.stringify(checkpoint)); } finally { await file.close(); }
-    await rename(temporary, target);
-    if (rendered !== undefined) {
-      const markdown = await open(temporary, "wx", 0o600);
-      try { await markdown.writeFile(rendered); } finally { await markdown.close(); }
-      await rename(temporary, renderedPath(directory, context.repo));
-    }
+    await replaceFile(target, JSON.stringify(checkpoint));
+    if (rendered !== undefined) await replaceFile(renderedPath(directory, context.repo), rendered);
+    // Without this pointer the brief is still complete; only a later worktree loses its head start.
+    await familyPath(directory, context.repo).then((file) => replaceFile(file, JSON.stringify({ repo: context.repo }))).catch(() => {});
   } finally {
     await lock.close();
     await rm(target + ".lock", { force: true });
-    await rm(temporary, { force: true });
   }
 }

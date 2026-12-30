@@ -99,7 +99,8 @@ export function referencedEvidence(report: Brief, context: RepoContext): Evidenc
   });
 }
 
-export function renderBrief(report: Brief, context: RepoContext): string {
+/** `evidence` is given for a brief whose patch and activity excerpts are no longer in the context. */
+export function renderBrief(report: Brief, context: RepoContext, evidence = referencedEvidence(report, context)): string {
   const refs = (items: Citation[]): string => items.map((ref) => {
     if (ref.source.startsWith("activity:") || ref.source.startsWith("patch:")) return `[^${ref.source.replace(":", "-")}-${ref.line}]`;
     const target = path.join(context.repo, ref.source).split(path.sep).map(encodeURIComponent).join("/");
@@ -119,8 +120,8 @@ export function renderBrief(report: Brief, context: RepoContext): string {
   section("Guide the agents", report.guidance.map((entry) => `**${entry.basis}.** ${prose(entry.text)} ${refs(entry.citations)}`));
   section("Open questions", report.unknowns.map(prose));
   section("Coverage", context.limitations.map(prose));
-  for (const evidence of referencedEvidence(report, context)) {
-    lines.push(`[^${evidence.source.replace(":", "-")}-${evidence.line}]: ${evidence.path ? prose(evidence.path) + ", " : "Supplied activity, "}line ${evidence.line}: ${prose(evidence.text)}`, "");
+  for (const item of evidence) {
+    lines.push(`[^${item.source.replace(":", "-")}-${item.line}]: ${item.path ? prose(item.path) + ", " : "Supplied activity, "}line ${item.line}: ${prose(item.text)}`, "");
   }
   return lines.join("\n").trimEnd() + "\n";
 }

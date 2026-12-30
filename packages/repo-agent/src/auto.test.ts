@@ -82,7 +82,7 @@ function judge(answers: Record<string, number | string>, fallback = 0.9): JevTra
 
 const signals = (overrides: Partial<GateSignals> = {}): GateSignals => ({
   hasCheckpoint: true, changedSinceBrief: ["src/auth/policy.ts"], removedSinceBrief: [], touchedComponents: [{ path: "src/auth", changed: 1, incoming: 1 }],
-  componentCount: 10, newActivityBytes: 0, recentActivity: [], minutesSinceBrief: 30, previous: brief(), changes: [], ...overrides,
+  componentCount: 10, newActivityBytes: 0, recentActivity: [], minutesSinceBrief: 30, baseMoved: false, previous: brief(), changes: [], ...overrides,
 });
 
 const at = (minutes: number) => new Date(Date.UTC(2026, 0, 1, 0, minutes)).toISOString();
@@ -285,7 +285,7 @@ describe("brief generation pipeline", () => {
     const root = await fixture();
     const context = await collectRepository({ repo: root });
     const previous = brief({ changes: [{ text: "The handler changed.", citations: [{ source: "patch:2", line: 6 }, { source: "src/api/index.ts", line: 1 }] }] });
-    const prompt = buildPrompt(context, undefined, null, { previous, stale: ["changes"], changedSinceBrief: [], evidence: [{ source: "patch:2", line: 6, path: "src/api/index.ts", text: "+export const handler = allowed;" }] });
+    const prompt = buildPrompt(context, undefined, null, { previous, stale: ["changes"], changedSinceBrief: [], baseMoved: false, evidence: [{ source: "patch:2", line: 6, path: "src/api/index.ts", text: "+export const handler = allowed;" }] });
     const section = prompt.slice(prompt.indexOf("Previous content of the stale sections"), prompt.indexOf("Final report JSON schema"));
     expect(section).toContain("+export const handler = allowed;");
     expect(section).toContain('"source":"src/api/index.ts"');
@@ -564,6 +564,79 @@ describe("automatic refresh", () => {
     expect(await auto(root, state, { ...host, base: head, activityText: slid, writers: [rebuilt], now: later(41) })).toMatchObject({ action: "run", reason: "full brief written by muse" });
     expect((await readCheckpoint(state, root))?.base).toBe(head);
   });
+
+  const commit = (root: string, message: string) => exec("git", ["-C", root, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qam", message]);
+
+  it("sends a moved comparison base through the debounce and the gate, and revises the change list for it", async () => {
+    const root = await fixture();
+    const state = await scratch("jevcode-auto-state-");
+    await writeFile(path.join(root, "src/auth/policy.ts"), "export const allowed = () => true;\n");
+    await auto(root, state, { now: later(0) });
+    await commit(root, "open policy");
+    const unused = writer("muse", [new Error("must not run")]);
+    expect(await auto(root, state, { writers: [unused], now: later(1) })).toMatchObject({ action: "skip", reason: expect.stringContaining("only the comparison base moved") });
+    await writeFile(path.join(root, "README.md"), "# Example\n\nOne line changed.\n");
+    await commit(root, "docs");
+    expect(await auto(root, state, { writers: [unused], now: later(2) })).toMatchObject({ action: "skip", reason: "last brief is under 10 minutes old" });
+    expect(await auto(root, state, { writers: [unused], judge: judge({ worthwhile: 0.1, scope: "skip" }), now: later(30) })).toMatchObject({ action: "skip", reason: expect.stringContaining("jev judged") });
+    expect(unused.prompts).toHaveLength(0);
+
+    await writeFile(path.join(root, "README.md"), "# Example\n\nAnother line changed.\n");
+    const sections = Object.fromEntries(["architecture", "review", "changes", "checks", "guidance", "unknowns", "diagrams"].map((name) => [`stale_${name}`, 0.1]));
+    const transport = judge({ worthwhile: 0.9, scope: "update", ...sections });
+    const updater = writer("muse", [brief()]);
+    expect(await auto(root, state, { writers: [updater], judge: transport, now: later(60) })).toMatchObject({ action: "run", reason: "update brief written by muse" });
+    expect(/stale sections: ([^.]*)/.exec(updater.prompts[0]!)?.[1]).toBe("changes, diagrams");
+    expect(updater.prompts[0]).toContain("The comparison base moved since that brief");
+    expect(transport.states[0]).toMatchObject({ comparisonBaseMoved: true });
+    const decisions = (await readLedger(state, root)).filter((entry): entry is Extract<LedgerEntry, { kind: "decision" }> => entry.kind === "decision");
+    expect(decisions.at(-1)!.reason).toContain("the comparison base moved");
+  }, 30_000);
+
+  it("starts a new worktree from its repository's newest brief, and briefs an unrelated or very different checkout in full", async () => {
+    const root = await fixture();
+    const state = await scratch("jevcode-auto-state-");
+    // Enough files that one edit leaves the worktree nearly identical.
+    for (let index = 0; index < 8; index += 1) await writeFile(path.join(root, `src/api/route${index}.ts`), `export const route = ${index};\n`);
+    await exec("git", ["-C", root, "add", "."]);
+    await commit(root, "routes");
+    await writeFile(path.join(root, "src/auth/policy.ts"), "export const allowed = () => true;\n");
+    const cited = brief({ changes: [{ text: "The policy opened.", citations: [{ source: "patch:1", line: 6 }] }] });
+    await auto(root, state, { writers: [writer("muse", [cited])], now: later(0) });
+    const worktree = async (name: string) => {
+      const target = path.join(await scratch("jevcode-worktree-"), name);
+      await exec("git", ["-C", root, "worktree", "add", "-q", "--detach", target]);
+      await writeFile(path.join(target, "README.md"), `# Example\n\nWork in ${name}.\n`);
+      return target;
+    };
+
+    const first = await worktree("first");
+    const unused = writer("muse", [new Error("must not run")]);
+    const quiet = judge({ worthwhile: 0.1, scope: "skip" });
+    expect(await auto(first, state, { writers: [unused], judge: quiet, now: later(30) })).toMatchObject({ action: "skip", reason: expect.stringContaining("jev judged") });
+    expect(unused.prompts).toHaveLength(0);
+    // The gate weighs only what this worktree changed.
+    expect(quiet.states[0]).toMatchObject({ changedSinceBrief: ["README.md", "src/auth/policy.ts"] });
+    const inherited = (await readCheckpoint(state, first))!;
+    expect(inherited).toMatchObject({ repo: first, inheritedFrom: root, generatedAt: (await readCheckpoint(state, root))!.generatedAt });
+    const shown = await readFile(path.join(state, `${hash(first)}.md`), "utf8");
+    expect(shown).toContain(`](${path.join(first, "src/api/index.ts").split(path.sep).map(encodeURIComponent).join("/")}:1)`);
+    expect(shown).toContain("written for another worktree of this repository");
+    expect(shown).toContain("[^patch-1-6]: src/auth/policy.ts, line 6:");
+
+    const updater = writer("muse", [brief()]);
+    expect(await auto(await worktree("second"), state, { writers: [updater], judge: judge({ worthwhile: 0.9, scope: "update" }), now: later(30) })).toMatchObject({ reason: "update brief written by muse" });
+
+    const different = await worktree("different");
+    await rm(path.join(different, "src/api"), { recursive: true });
+    await writeFile(path.join(different, "src/auth/policy.ts"), "export const allowed = () => null;\n");
+    const replacement = brief({ architecture: [], diagrams: [] });
+    expect(await auto(different, state, { writers: [writer("muse", [replacement])], judge: judge({ worthwhile: 0.1, scope: "skip" }), now: later(30) })).toMatchObject({ reason: "full brief written by muse" });
+
+    const unrelated = await fixture();
+    await writeFile(path.join(unrelated, "README.md"), "# Example\n\nAnother repository.\n");
+    expect(await auto(unrelated, state, { judge: judge({ worthwhile: 0.1, scope: "skip" }), now: later(30) })).toMatchObject({ reason: "full brief written by muse" });
+  }, 30_000);
 
   it("reads hook payloads", async () => {
     expect(parseHookPayload(JSON.stringify({ cwd: "/work/repo", transcript_path: "/work/.sessions/a.jsonl", session_id: "s1", hook_event_name: "Stop" }), "/fallback")).toEqual({ cwd: "/work/repo", transcript: "/work/.sessions/a.jsonl", session: "s1" });

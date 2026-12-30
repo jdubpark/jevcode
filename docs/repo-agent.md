@@ -156,6 +156,21 @@ available:
    seconds while the writer runs, and the writer is stopped as soon as it
    moves, since its brief would fail the freshness check anyway.
 
+The configured base moves with every push, pull or rebase. That alone does not
+force a run: the debounce and the gate decide as usual, and the ledger says that
+the comparison base moved. When the gate then chooses an update, the change list
+and the diagrams are always revised, because they described changes against the
+old base. Only an explicit `--base` that differs from the brief's base forces a
+full rebuild.
+
+A checkout without a brief starts from the newest brief of another worktree of
+the same repository, found through their shared Git directory
+(`<hash>.family.json` in the state directory). It is saved for the new worktree
+with links into it and a coverage note that names the original checkout, so
+`jevcode show` works after a skip, and only the files that differ are weighed.
+When fewer than 80% of the files are identical, or when `--base` asks for another
+base, the checkout gets a full brief of its own.
+
 One run per checkout holds a lock. The lock file is linked into place fully
 written and records its owner's PID and the owner's own expiry, refreshed at
 each pass (the writer timeout plus five minutes); a lock whose owner is gone,
@@ -339,8 +354,8 @@ Successful briefs save source hashes, the generated report and cited activity/di
 each checkpoint are the rendered brief (`.md`), the outcome ledger
 (`.ledger.jsonl`), tuning (`.tuning.json`), the redacted snapshot of dirty
 files the refresh gate diffs against (`.snapshot.json`) and automatic-run state
-(`.auto.json`, `.auto.lock`); detached hook runs log to `auto.log`. Worktrees
-remain separate. The next run receives changed/removed paths and unresolved
+(`.auto.json`, `.auto.lock`); detached hook runs log to `auto.log`. Each worktree
+keeps its own state. The next run receives changed/removed paths and unresolved
 questions from that brief. This is a comparison with the last generated brief,
 not the last human review; it does not advance the Git diff base or retain old
 source text. `--no-state` disables reads and writes. `--state-dir` overrides the

@@ -37,6 +37,8 @@ export interface UpdateRequest {
   previous: Brief;
   stale: Section[];
   changedSinceBrief: string[];
+  /** The previous brief describes changes against another commit. */
+  baseMoved: boolean;
   /** Excerpts the previous brief cited by patch/activity id (its checkpoint evidence). */
   evidence: { source: string; line: number; path: string | null; text: string }[];
 }
@@ -68,7 +70,7 @@ function updateInstructions(update: UpdateRequest): string {
   };
   // A previous run's removal disclosure is history, not an open question to keep.
   const current = Object.fromEntries(update.stale.map((section) => [section, (update.previous[section] as unknown[]).filter((entry) => !(typeof entry === "string" && REMOVAL_NOTE.test(entry))).map(recite)]));
-  return `UPDATE MODE. A previous generated brief exists and most of it still matches the source. Revise only these stale sections: ${update.stale.join(", ") || "none"}. Return an empty array for ${kept.join(", ") || "no other section"}; Jevcode carries those forward from the previous brief and rechecks their citations. Always return a current summary. Start from the previous content of each stale section, keep entries that are still accurate, and change what the new evidence contradicts or extends. Paths changed since that brief are listed in changedSinceBrief; inspect them first. Previous patch and activity citations were removed because those ids are renumbered every run; previousEvidence shows the excerpt an entry used to cite. Cite the current packet's ids or real source lines.\n\nPrevious content of the stale sections (historical, not approval):\n${JSON.stringify(cleanData(current))}`;
+  return `UPDATE MODE. A previous generated brief exists and most of it still matches the source. Revise only these stale sections: ${update.stale.join(", ") || "none"}. Return an empty array for ${kept.join(", ") || "no other section"}; Jevcode carries those forward from the previous brief and rechecks their citations. Always return a current summary. Start from the previous content of each stale section, keep entries that are still accurate, and change what the new evidence contradicts or extends. Paths changed since that brief are listed in changedSinceBrief; inspect them first.${update.baseMoved ? " The comparison base moved since that brief: describe only changes against the current base, and drop entries about changes it already contains." : ""} Previous patch and activity citations were removed because those ids are renumbered every run; previousEvidence shows the excerpt an entry used to cite. Cite the current packet's ids or real source lines.\n\nPrevious content of the stale sections (historical, not approval):\n${JSON.stringify(cleanData(current))}`;
 }
 
 /** A smaller packet for incremental runs: changed components, their edges, and only the patches that moved. */
@@ -81,7 +83,7 @@ function updatePacket(context: RepoContext, update: UpdateRequest): unknown {
     version: context.version, repo: context.repo, generatedAt: context.generatedAt, head: context.head, base: context.base,
     components, edges: context.edges.filter((edge) => ids.has(edge.from) || ids.has(edge.to)).slice(0, 40),
     changed: context.changed.slice(0, 120), changedSinceBrief: update.changedSinceBrief.slice(0, 120),
-    patches: patches.length ? patches : context.patches, activity: context.activity, focus: context.focus, limitations: context.limitations,
+    patches: patches.length && !update.baseMoved ? patches : context.patches, activity: context.activity, focus: context.focus, limitations: context.limitations,
     inventoryCount: Object.keys(context.files).length,
     packetLimits: "Incremental packet: at most 20 changed components, 40 related import edges and 120 changed paths. Documentation excerpts are omitted because the previous brief already covers them. Read source and docs directly when a stale section needs them.",
   };
