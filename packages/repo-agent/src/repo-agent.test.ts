@@ -8,6 +8,7 @@ import { collectRepository } from "./collect.js";
 import { readActivity } from "./activity.js";
 import { renderBrief, validateBrief, type Brief } from "./report.js";
 import { readCheckpoint, saveCheckpoint, previousContext, resolveStateDirectory } from "./state.js";
+import { isSecretName } from "@jevcode/codebase-map";
 import { isSecretPath } from "@jevcode/evidence-engine/redactor";
 import { OPENCODE_CONFIG, READ_RULES, parseOpenCodeEvents, resolveOpenCodeCommand, runCodex, runOpenCode } from "./runner.js";
 
@@ -166,6 +167,11 @@ describe("repository briefing boundary", () => {
     const valid = await validateBrief(withSecret, context);
     expect(valid.summary).not.toContain("must-not-appear");
     expect(renderBrief(valid, context)).toContain("Review first");
+    // A backslash from the writer must not cancel the escape in front of its own markup.
+    const hostile = { ...valid, summary: String.raw`\<img src="https://host.invalid/p.png" alt=\> \[open\](https://host.invalid) \\<b>` };
+    const markup = [...renderBrief(hostile, context).split("\n")[0]!.matchAll(/(\\*)[<>[\]]/g)];
+    expect(markup).toHaveLength(6);
+    for (const [, slashes] of markup) expect(slashes!.length % 2).toBe(1);
     const invalid = report();
     invalid.architecture[0]!.citations[0]!.line = 900;
     await expect(validateBrief(invalid, context)).rejects.toThrow("unavailable source");
@@ -331,6 +337,7 @@ process.stdin.on('end', () => {
     expect(permission).toMatchObject({ "*": "deny", glob: "allow", read: { "*": "allow", "*/.env*": "deny", "*.pem": "deny" } });
     expect(permission.bash ?? permission.edit ?? permission.webfetch).toBeUndefined();
     expect(call.env.config.mcp).toEqual({});
+    expect(call.env.config.agent.title).toEqual({ disable: true });
     // The per-run config home and session database are removed afterwards.
     await expect(readdir(path.dirname(call.env.XDG_CONFIG_HOME))).rejects.toThrow();
   });
@@ -417,17 +424,43 @@ process.stdin.on('end', () => {
     expect(envelope).not.toHaveProperty("usage");
   });
 
-  it("denies exactly the secret paths Jevcode excludes, and grep entirely", () => {
-    // OpenCode semantics: "*" matches any run of characters including "/", and the last matching rule wins.
-    const decide = (file: string) => Object.entries(READ_RULES).filter(([pattern]) => new RegExp(`^${pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".")}$`).test(file)).at(-1)?.[1];
+  /** OpenCode semantics: "*" matches any run of characters including "/", and the last matching rule wins. */
+  const decide = (file: string, rules: Record<string, string> = READ_RULES) => Object.entries(rules).filter(([pattern]) => new RegExp(`^${pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".")}$`).test(file)).at(-1)?.[1];
+
+  it("denies exactly the secret paths evidence collection excludes, and grep entirely", () => {
     const samples = [".env", "config/.env.local", ".env.example", "deploy/server.pem", "certs/tls.key", "id_rsa", "id_rsa.pub", "home/.ssh/id_ed25519", "home/.ssh/id_ed25519.pub", "keys/store.jks", "a/b.p12", ".npmrc", "a/.netrc", "aws/credentials",
+      "home/.git-credentials", "web/.htpasswd", "gcp/credentials.json", "service-account.json", "gcp/service-account-prod.json", "infra/terraform.tfvars", "AuthKey_ABC.p8", "backup.gpg", "private.asc", ".ENV", "deploy/SERVER.PEM",
       "src/index.ts", "README.md", "docs/credentials.md", "src/env.ts", "keys/public.pem.txt"];
     for (const file of samples) {
-      for (const candidate of [file, `/work/repo/${file}`]) expect([candidate, decide(candidate)]).toEqual([candidate, isSecretPath(file) ? "deny" : "allow"]);
+      for (const candidate of [file, `/work/repo/${file}`]) expect([candidate, decide(candidate)]).toEqual([candidate, isSecretPath(file) || isSecretName(file) ? "deny" : "allow"]);
     }
     const permission = OPENCODE_CONFIG.agent["jevcode-brief"].permission as Record<string, unknown>;
     expect(permission.grep).toBeUndefined();
     expect(permission["*"]).toBe("deny");
+  });
+
+  it("denies links that lead out of the checkout or to a secret file, and no other link", async () => {
+    const root = await fixture();
+    const outside = await mkdtemp(path.join(tmpdir(), "jevcode-outside-"));
+    temporary.push(outside);
+    await writeFile(path.join(outside, "private.txt"), "outside\n");
+    await writeFile(path.join(root, ".env"), "NAME=value\n");
+    await symlink(path.join(outside, "private.txt"), path.join(root, "notes.md"));
+    await exec("git", ["-C", root, "add", "notes.md"]);
+    await symlink(outside, path.join(root, "src/ext"));
+    await symlink(path.join(outside, "later.txt"), path.join(root, "42"));
+    await symlink(".env", path.join(root, "settings.txt"));
+    await symlink("README.md", path.join(root, "guide.md"));
+    const record = await fakeOpenCode({ "meta/muse-spark-1.3#high": "{\"finished\":true}" });
+    await runOpenCode({ repo: root, prompt: "inspect", model: "meta/muse-spark-1.3", variant: "high" });
+    const { config } = JSON.parse((await readFile(record, "utf8")).trim()).env;
+    for (const read of [config.permission.read, config.agent["jevcode-brief"].permission.read]) {
+      const decisions = ["notes.md", "src/ext/private.txt", "42", "settings.txt", "guide.md", "src/auth/policy.ts"].map((file) => [file, decide(file, read), decide(path.join(root, file), read)]);
+      expect(decisions).toEqual([
+        ["notes.md", "deny", "deny"], ["src/ext/private.txt", "deny", "deny"], ["42", "deny", "deny"], ["settings.txt", "deny", "deny"],
+        ["guide.md", "allow", "allow"], ["src/auth/policy.ts", "allow", "allow"],
+      ]);
+    }
   });
 
   it("falls back from Muse to DeepSeek through the CLI and records the writer that succeeded", async () => {

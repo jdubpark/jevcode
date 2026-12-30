@@ -255,9 +255,10 @@ Check the provider's terms for how submitted content may be retained or used.
 The writer receives the prompt packet (source excerpts, diffs, component map,
 redacted agent activity and the previous brief) and can read any file in the
 checkout whose name Jevcode does not treat as secret (`.env*`, `*.pem`,
-`*.key`, private SSH keys, keystores, `.npmrc`, `.netrc`, `.pgpass`,
-`.pypirc`, `credentials`). Secrets inside other files are not filtered from
-what the writer reads. Jev receives the gate state (changed paths, component
+`*.key`, `*.p8`, `*.asc`, `*.gpg`, `*.tfvars`, SSH keys, keystores, `.npmrc`,
+`.netrc`, `.pgpass`, `.pypirc`, `.htpasswd`, `.git-credentials`, `credentials`,
+`credentials.json`, `service-account*.json`). Secrets inside other files are not
+filtered from what the writer reads. Jev receives the gate state (changed paths, component
 counts, recent activity excerpts and the previous brief's headlines) and the
 claim excerpts. Redaction is pattern-based: it covers the shapes and key names listed under
 "Redaction details" in `docs/security.md`, in YAML, JSON, source, commands and environment lines that a
@@ -313,7 +314,13 @@ database (`OPENCODE_DB`), plus `OPENCODE_PURE`, `OPENCODE_DISABLE_PROJECT_CONFIG
 directories are deleted after the run. Provider credentials stay under
 `XDG_DATA_HOME`, which is not changed. The single agent denies every
 permission, then allows `read` and `glob`. Read rules deny the same secret
-file names that evidence collection excludes (`isSecretPath`). `grep` is
+file names that evidence collection excludes (`isSecretPath` and `isSecretName`),
+in lower case and in capitals. OpenCode checks the path a model asks for, not
+where a link leads, so each run also denies every link in the checkout that ends
+outside it or at a secret file. Links that Git ignores, links created during the
+run and a mixed-case spelling on a case-insensitive disk are not covered.
+OpenCode's title agent is disabled, because it would send the whole assignment a
+second time. `grep` is
 denied: OpenCode checks it against the search pattern rather than the file
 and searches hidden files, so it could return lines from secret files.
 Denied tools are never offered to the model, and an MCP-free config means no

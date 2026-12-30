@@ -83,7 +83,7 @@ export async function validateBrief(value: unknown, context: RepoContext): Promi
   return BriefSchema.parse(cleanData(report));
 }
 
-const prose = (text: string): string => clean(text).replace(/[\r\n]+/g, " ").replace(/[<>[\]*_`]/g, "\\$&");
+const prose = (text: string): string => clean(text).replace(/[\r\n]+/g, " ").replace(/[\\<>[\]*_`]/g, "\\$&");
 
 /** Keep non-file citations inspectable after the original log or working diff changes. */
 interface EvidenceExcerpt { source: string; line: number; path: string | null; text: string }

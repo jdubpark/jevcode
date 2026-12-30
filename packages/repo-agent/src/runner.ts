@@ -1,8 +1,11 @@
 import { execFile, spawn } from "node:child_process";
 import { accessSync, constants, statSync } from "node:fs";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
+import { isSecretName } from "@jevcode/codebase-map";
+import { listRepoFiles } from "@jevcode/codebase-map/node";
+import { isSecretPath } from "@jevcode/evidence-engine/redactor";
 import type { Writer, WriterUsage } from "./brief.js";
 import type { AutoConfig } from "./config.js";
 import { NESTED_ENV } from "./io.js";
@@ -109,19 +112,43 @@ export async function runCodex(options: RunnerOptions): Promise<unknown> {
 }
 
 const OPENCODE_AGENT = "jevcode-brief";
-// Read rules mirror evidence-engine's isSecretPath basenames. OpenCode matches wildcards against the
-// path ("*" crosses "/") and the last matching rule wins, so the denials follow the allow.
-const SECRET_NAMES = [".env", ".env*", "*.pem", "*.key", "id_rsa*", "id_ed25519*", "id_ecdsa*", "id_dsa*", "*.p12", "*.pfx", "*.jks", "*.keystore", ".npmrc", ".netrc", ".pgpass", ".pypirc", "credentials"];
-const PUBLIC_KEYS = ["id_ed25519*.pub", "id_ecdsa*.pub", "id_dsa*.pub"];
-export const READ_RULES: Record<string, "allow" | "deny"> = Object.fromEntries([
+type ReadRules = Record<string, "allow" | "deny">;
+// The names that evidence collection excludes as secret (isSecretPath and isSecretName). OpenCode matches
+// wildcards against the path ("*" crosses "/") and the last matching rule wins, so the denials follow the
+// allow. It matches case, so each name is listed in capitals too.
+const SECRET_NAMES = [".env*", "*.pem", "*.key", "*.p8", "*.p12", "*.pfx", "*.jks", "*.keystore", "*.asc", "*.gpg", "*.tfvars",
+  "id_rsa*", "id_ed25519*", "id_ecdsa*", "id_dsa*", ".npmrc", ".netrc", ".pgpass", ".pypirc", ".htpasswd", ".git-credentials",
+  "credentials", "credentials.json", "service-account*.json"];
+export const READ_RULES: ReadRules = Object.fromEntries([
   ["*", "allow"],
-  ...SECRET_NAMES.flatMap((name) => [[name, "deny"], [name.startsWith("*") ? name : `*/${name}`, "deny"]]),
-  ...PUBLIC_KEYS.flatMap((name) => [[name, "allow"], [`*/${name}`, "allow"]]),
+  ...SECRET_NAMES.flatMap((name) => [name, name.toUpperCase()]).flatMap((name) => [[name, "deny"], [name.startsWith("*") ? name : `*/${name}`, "deny"]]),
 ]);
+
+/**
+ * OpenCode checks the path a model asks for, not where it leads. Deny each link in the checkout
+ * that leaves it or ends at a secret file, as evidence collection does.
+ */
+export async function linkRules(repo: string): Promise<ReadRules> {
+  const root = await realpath(repo);
+  const rules: ReadRules = {};
+  for (const file of await listRepoFiles(root)) {
+    const absolute = path.join(root, file);
+    if (!(await lstat(absolute).then((info) => info.isSymbolicLink(), () => false))) continue;
+    const target = path.relative(root, await realpath(absolute).catch(() => path.dirname(root)));
+    if (target !== ".." && !target.startsWith(`..${path.sep}`) && !isSecretPath(target) && !isSecretName(target)) continue;
+    // JavaScript moves an all-digit key in front of the "*" rule, where it has no effect.
+    const name = /^\d+$/.test(file) ? `${file.slice(0, -1)}?` : file;
+    for (const pattern of [name, `*/${name}`, `${name}/*`, `*/${name}/*`]) rules[pattern] = "deny";
+  }
+  return rules;
+}
 // Deny everything (including MCP tools), then allow path-checked reads and name-only glob. grep is denied:
 // it is permission-checked against the search pattern, not the file, and searches hidden files.
-const READ_ONLY = { "*": "deny", read: READ_RULES, glob: "allow", external_directory: "deny", doom_loop: "deny" };
-/** The only configuration the writer sees. Denied tools are not offered to the model at all. */
+const READ_ONLY = { "*": "deny", read: READ_RULES as ReadRules, glob: "allow", external_directory: "deny", doom_loop: "deny" };
+/**
+ * The only configuration the writer sees. Denied tools are not offered to the model at all. The title
+ * agent would send the whole prompt a second time, outside the usage that OpenCode reports.
+ */
 export const OPENCODE_CONFIG = {
   $schema: "https://opencode.ai/config.json",
   autoupdate: false, share: "disabled", snapshot: false, mcp: {},
@@ -129,7 +156,7 @@ export const OPENCODE_CONFIG = {
   permission: READ_ONLY,
   agent: {
     [OPENCODE_AGENT]: { description: "Read-only repository briefing agent", mode: "primary", steps: 50, permission: READ_ONLY },
-    build: { disable: true }, plan: { disable: true }, general: { disable: true }, explore: { disable: true },
+    build: { disable: true }, plan: { disable: true }, general: { disable: true }, explore: { disable: true }, title: { disable: true },
   },
 };
 
@@ -137,12 +164,14 @@ export const OPENCODE_CONFIG = {
  * OPENCODE_CONFIG_CONTENT alone merges over the user's global and project config, so global MCP
  * servers, plugins and instructions would still load. A private XDG config home and session
  * database, plus the disable flags, leave only the supplied config. Provider credentials live
- * under XDG_DATA_HOME, which is kept.
+ * under XDG_DATA_HOME, which is kept. `links` are the checkout's own denials from linkRules.
  */
-export function openCodeEnvironment(directory: string): Record<string, string> {
+export function openCodeEnvironment(directory: string, links: ReadRules = {}): Record<string, string> {
+  const permission = { ...READ_ONLY, read: { ...READ_RULES, ...links } };
+  const config = { ...OPENCODE_CONFIG, permission, agent: { ...OPENCODE_CONFIG.agent, [OPENCODE_AGENT]: { ...OPENCODE_CONFIG.agent[OPENCODE_AGENT], permission } } };
   return {
     XDG_CONFIG_HOME: path.join(directory, "config"), OPENCODE_DB: path.join(directory, "sessions.db"),
-    OPENCODE_CONFIG_CONTENT: JSON.stringify(OPENCODE_CONFIG), OPENCODE_PURE: "1",
+    OPENCODE_CONFIG_CONTENT: JSON.stringify(config), OPENCODE_PURE: "1",
     OPENCODE_DISABLE_PROJECT_CONFIG: "1", OPENCODE_DISABLE_CLAUDE_CODE: "1", OPENCODE_DISABLE_EXTERNAL_SKILLS: "1",
     OPENCODE_DISABLE_AUTOUPDATE: "1", OPENCODE_DISABLE_LSP_DOWNLOAD: "1",
   };
@@ -291,7 +320,7 @@ export function openCodeRunArgs(options: { repo: string; model: string; variant?
 export async function runOpenCode(options: OpenCodeOptions): Promise<{ value: unknown; usage: WriterUsage | null }> {
   const temporary = await mkdtemp(path.join(tmpdir(), "jevcode-opencode-"));
   try {
-    const env = childEnvironment(openCodeEnvironment(temporary));
+    const env = childEnvironment(openCodeEnvironment(temporary, await linkRules(options.repo)));
     const command = resolveOpenCodeCommand(env);
     const major = await detectOpenCodeMajor(command, env, options.signal);
     // run appends piped stdin to the message, so the full assignment never touches argv or disk.
