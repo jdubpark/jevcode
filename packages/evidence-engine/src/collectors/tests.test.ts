@@ -159,6 +159,80 @@ describe("parseTestOutput - pytest", () => {
   });
 });
 
+// Real output of failing runs, cut to the lines that matter.
+const FAILING_RUNS: [string, string, { runner: string; passed: number; failed: number; files: string[] }][] = [
+  ["pnpm -r with one failing package", `
+packages/a test$ vitest run
+packages/b test$ vitest run
+packages/a test:  Test Files  1 passed (1)
+packages/b test:  ❯ b.test.ts (1 test | 1 failed) 9ms
+packages/a test:       Tests  1 passed (1)
+packages/b test: ⎯⎯⎯⎯⎯⎯⎯ Failed Tests 1 ⎯⎯⎯⎯⎯⎯⎯
+packages/b test:  FAIL  b.test.ts > bad
+packages/a test:    Duration  3.47s
+packages/b test: AssertionError: expected 1 to be 2 // Object.is equality
+packages/b test:  Test Files  1 failed (1)
+packages/b test:       Tests  1 failed (1)
+packages/b test: Failed
+packages/a test: Done
+`, { runner: "vitest", passed: 1, failed: 1, files: ["packages/b/b.test.ts"] }],
+  ["pytest with every test failing", `
+=========================== short test summary info ============================
+FAILED test_all_fail.py::test_a - assert 1 == 2
+FAILED test_all_fail.py::test_b - assert 3 == 4
+============================== 2 failed in 0.20s ===============================
+`, { runner: "pytest", passed: 0, failed: 2, files: ["test_all_fail.py", "test_all_fail.py"] }],
+  ["pytest with a file that cannot be imported", `
+=========================== short test summary info ============================
+ERROR test_broken.py
+!!!!!!!!!!!!!!!!!!!! Interrupted: 1 error during collection !!!!!!!!!!!!!!!!!!!!
+=============================== 1 error in 0.51s ===============================
+`, { runner: "pytest", passed: 0, failed: 1, files: ["test_broken.py"] }],
+  ["pytest -q", `
+.F                                                                       [100%]
+FAILED test_mixed.py::test_bad - assert 1 == 2
+1 failed, 1 passed in 0.94s
+`, { runner: "pytest", passed: 1, failed: 1, files: ["test_mixed.py"] }],
+  ["vitest with a file that cannot load", `
+⎯⎯⎯⎯⎯⎯ Failed Suites 1 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  broken.test.ts [ broken.test.ts ]
+Error: Cannot find module './missing.js' imported from '/srv/repo/broken.test.ts'
+
+ Test Files  1 failed | 1 passed (2)
+      Tests  1 passed (1)
+`, { runner: "vitest", passed: 1, failed: 1, files: ["broken.test.ts"] }],
+  ["the last lines of that vitest run", `
+ Test Files  1 failed | 1 passed (2)
+      Tests  1 passed (1)
+`, { runner: "vitest", passed: 1, failed: 1, files: [] }],
+  ["jest with a suite that cannot run", `
+FAIL  src/broken.test.ts
+  ● Test suite failed to run
+    Cannot find module './missing'
+
+Test Suites: 1 failed, 1 passed, 2 total
+Tests:       3 passed, 3 total
+`, { runner: "jest", passed: 3, failed: 1, files: ["src/broken.test.ts"] }],
+  ["colored vitest output", `
+ \u001b[31mFAIL\u001b[39m  src/bad.test.ts > adds
+\u001b[2m Test Files \u001b[22m \u001b[1m\u001b[31m1 failed\u001b[39m\u001b[22m\u001b[90m (1)\u001b[39m
+\u001b[2m      Tests \u001b[22m \u001b[1m\u001b[31m1 failed\u001b[39m\u001b[22m\u001b[2m | \u001b[22m\u001b[1m\u001b[32m2 passed\u001b[39m\u001b[22m\u001b[90m (3)\u001b[39m
+`, { runner: "vitest", passed: 2, failed: 1, files: ["src/bad.test.ts"] }],
+  ["two vitest runs in one command", `${VITEST_OUTPUT}${VITEST_ALL_GREEN}`, { runner: "vitest", passed: 6, failed: 1, files: ["src/bad.test.ts"] }],
+];
+
+describe("parseTestOutput - failing runs", () => {
+  it.each(FAILING_RUNS)("%s", (_name, output, expected) => {
+    const { failures, ...counts } = parseTestOutput(output)!;
+    expect({ ...counts, files: failures.map((failure) => failure.file) }).toEqual({ skipped: 0, ...expected });
+  });
+
+  it("does not take prose that mentions tests for a run", () => {
+    expect(parseTestOutput("Tests are run with pnpm test.\nTest Files live next to the source.\n")).toBeNull();
+  });
+});
+
 describe("parseTestOutput - forced runner", () => {
   it("uses the forced runner parser", () => {
     const parsed = parseTestOutput("Tests:       0 failed, 1 passed, 0 total", "jest");

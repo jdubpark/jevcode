@@ -33,7 +33,7 @@ import type {
   Role,
   ValidationResult,
 } from "@jevcode/contracts";
-import { newId, nowIso, classifyDestructive } from "@jevcode/contracts";
+import { newId, nowIso, classifyDestructive, testRunFailed } from "@jevcode/contracts";
 
 import {
   CommandRecordSchema,
@@ -1290,7 +1290,7 @@ export class JevcodeDb {
 
     if (parsed.type === "test_result") {
       const validationId = `${parsed.runner}|${parsed.command}|${parsed.ts}`;
-      const status = parsed.failed > 0 ? "failed" : parsed.passed > 0 ? "passed" : "skipped";
+      const status = testRunFailed(parsed) ? "failed" : parsed.passed > 0 ? "passed" : "skipped";
       const validationPayload = JSON.stringify({
         id: validationId,
         kind: "test",

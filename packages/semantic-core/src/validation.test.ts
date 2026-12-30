@@ -32,6 +32,13 @@ describe("validation extraction", () => {
     expect(failed.validation.status).toBe("failed");
   });
 
+  it("marks status failed when the command exited with an error or listed a failure, whatever the counts say", () => {
+    const status = (opts: Parameters<typeof testResult>[1]) => extractTestResult(testResult(tsOf(0), opts), SESSION).validation.status;
+    expect(status({ passed: 5, exitCode: 0 })).toBe("passed");
+    expect(status({ passed: 5, exitCode: 1 })).toBe("failed");
+    expect(status({ failures: [{ file: "f", testName: "t", message: "m" }] })).toBe("failed");
+  });
+
   it("extracts one failure row per failing test", () => {
     const fact = testResult(tsOf(0), {
       failed: 2,

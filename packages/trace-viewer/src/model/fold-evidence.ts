@@ -71,7 +71,8 @@ function foldCallFact(state: FoldState, turn: TurnDraft, ctx: RowContext, fact: 
   step.tests = {
     runner: fact.runner,
     passed: fact.passed,
-    failed: fact.failed,
+    // Results stored before 2026-12-30 can list failures and still count none.
+    failed: fact.failed || fact.failures.length,
     skipped: fact.skipped,
     failures: fact.failures.slice(0, MAX_FAILURES).map((failure) => ({
       file: failure.file,

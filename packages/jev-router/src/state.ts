@@ -1,9 +1,10 @@
-import type {
-  AttentionDecision,
-  ChangeUnit,
-  EvidenceFact,
-  SemanticEventKind,
-  UIIntent,
+import {
+  testRunFailed,
+  type AttentionDecision,
+  type ChangeUnit,
+  type EvidenceFact,
+  type SemanticEventKind,
+  type UIIntent,
 } from "@jevcode/contracts";
 
 import { isDestructiveCommand, isSchemaPath, isSecurityPath, isTestPath } from "./patterns.js";
@@ -138,7 +139,7 @@ function testResultsFor(files: readonly string[], facts: readonly EvidenceFact[]
         fact.type === "test_result",
     )
     .filter((fact) => {
-      if (fact.failed > 0) {
+      if (testRunFailed(fact)) {
         if (fact.failures.length === 0) return true;
         return fact.failures.some((failure) => fileSet.has(failure.file));
       }
@@ -149,6 +150,7 @@ function testResultsFor(files: readonly string[], facts: readonly EvidenceFact[]
       passed: fact.passed,
       failed: fact.failed,
       skipped: fact.skipped,
+      runFailed: testRunFailed(fact),
       failureFiles: fact.failures.map((failure) => failure.file),
     }));
 }

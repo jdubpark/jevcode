@@ -29,7 +29,7 @@ export interface EvidenceSession {
   stop(): Promise<void>;
   // sourceCallId: command_completed.callId of the agent call (R2).
   observeCommand(command: string, exitCode: number, sourceCallId?: string): void;
-  observeTestOutput(command: string, output: string, sourceCallId?: string): void;
+  observeTestOutput(command: string, output: string, sourceCallId?: string, exitCode?: number): void;
   observeReset(files: readonly string[]): void;
   collectGit(): Promise<EvidenceFact[]>;
 }
@@ -147,8 +147,8 @@ export function createEvidenceSession(
     observeCommand(command: string, exitCode: number, sourceCallId?: string): void {
       commandCollector.observe(command, exitCode, sourceCallId);
     },
-    observeTestOutput(command: string, output: string, sourceCallId?: string): void {
-      testCollector.collect(output, command, undefined, sourceCallId);
+    observeTestOutput(command: string, output: string, sourceCallId?: string, exitCode?: number): void {
+      testCollector.collect(output, command, undefined, sourceCallId, exitCode);
     },
     observeReset(files: readonly string[]): void {
       revertDetector.observeReset(files);

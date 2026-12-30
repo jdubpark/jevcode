@@ -36,7 +36,7 @@ function passingTestsOnly(input: AttentionInput): boolean {
   return (
     h.autoCollapsePassingTests &&
     h.testResults.length > 0 &&
-    h.testResults.every((t) => t.failed === 0) &&
+    h.testResults.every((t) => !t.runFailed) &&
     h.diffStats.added === 0 &&
     h.diffStats.removed === 0
   );

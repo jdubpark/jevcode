@@ -877,7 +877,7 @@ export class PipelineRuntime {
     if (event.type === "command_completed") {
       session.evidence.observeCommand(event.command, event.exitCode, event.callId);
       if (event.stdout.trim().length > 0) {
-        session.evidence.observeTestOutput(event.command, event.stdout, event.callId);
+        session.evidence.observeTestOutput(event.command, event.stdout, event.callId, event.exitCode);
       }
     }
   }

@@ -161,7 +161,7 @@ describe("pre-clamp: rule 5 suppression (PRD section 34 formatting example)", ()
   it("suppresses passing-only test results when auto-collapse is on", () => {
     const input = makeInput({
       hints: {
-        testResults: [{ runner: "vitest", passed: 12, failed: 0, skipped: 0, failureFiles: [] }],
+        testResults: [{ runner: "vitest", passed: 12, failed: 0, skipped: 0, runFailed: false, failureFiles: [] }],
         autoCollapsePassingTests: true,
         diffStats: { added: 0, removed: 0 },
       },
@@ -174,7 +174,7 @@ describe("pre-clamp: rule 5 suppression (PRD section 34 formatting example)", ()
   it("does not suppress passing tests when the preference is off", () => {
     const input = makeInput({
       hints: {
-        testResults: [{ runner: "vitest", passed: 12, failed: 0, skipped: 0, failureFiles: [] }],
+        testResults: [{ runner: "vitest", passed: 12, failed: 0, skipped: 0, runFailed: false, failureFiles: [] }],
         autoCollapsePassingTests: false,
         diffStats: { added: 0, removed: 0 },
       },
@@ -451,7 +451,7 @@ describe("isSuppressed and hasSurfaceFloor", () => {
       isSuppressed(
         makeInput({
           hints: {
-            testResults: [{ runner: "vitest", passed: 1, failed: 0, skipped: 0, failureFiles: [] }],
+            testResults: [{ runner: "vitest", passed: 1, failed: 0, skipped: 0, runFailed: false, failureFiles: [] }],
             autoCollapsePassingTests: true,
           },
         }),
@@ -463,7 +463,7 @@ describe("isSuppressed and hasSurfaceFloor", () => {
   it("does not suppress passing tests when the unit also has diff line changes", () => {
     const withDiff = makeInput({
       hints: {
-        testResults: [{ runner: "vitest", passed: 8, failed: 0, skipped: 0, failureFiles: [] }],
+        testResults: [{ runner: "vitest", passed: 8, failed: 0, skipped: 0, runFailed: false, failureFiles: [] }],
         autoCollapsePassingTests: true,
         diffStats: { added: 6, removed: 2 },
       },
@@ -471,7 +471,7 @@ describe("isSuppressed and hasSurfaceFloor", () => {
     expect(isSuppressed(withDiff).reason).toBeNull();
     const withAddedOnly = makeInput({
       hints: {
-        testResults: [{ runner: "vitest", passed: 8, failed: 0, skipped: 0, failureFiles: [] }],
+        testResults: [{ runner: "vitest", passed: 8, failed: 0, skipped: 0, runFailed: false, failureFiles: [] }],
         autoCollapsePassingTests: true,
         diffStats: { added: 1, removed: 0 },
       },

@@ -107,6 +107,8 @@ export const EvidenceFactSchema = z.discriminatedUnion("type", [
     failed: z.number().int().nonnegative(),
     skipped: z.number().int().nonnegative(),
     failures: z.array(TestFailureSchema),
+    // Exit code of the command that printed the result. Absent when unknown.
+    exitCode: z.number().int().nonnegative().optional(),
     sourceCallId: z.string().min(1).optional(),
   }),
   z.object({
@@ -127,3 +129,12 @@ export const EvidenceFactSchema = z.discriminatedUnion("type", [
 export type EvidenceFact = z.infer<typeof EvidenceFactSchema>;
 
 export type EvidenceFactType = EvidenceFact["type"];
+
+/** A test run failed when a test failed, when it lists a failure, or when its command exited with an error. */
+export function testRunFailed(run: {
+  failed: number;
+  failures: readonly unknown[];
+  exitCode?: number | undefined;
+}): boolean {
+  return run.failed > 0 || run.failures.length > 0 || (run.exitCode ?? 0) > 0;
+}

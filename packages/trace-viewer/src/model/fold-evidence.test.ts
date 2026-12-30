@@ -74,6 +74,15 @@ describe("evidence attach", () => {
     expect(step.tests?.resultSeq).toBe(result);
   });
 
+  it("fails a run stored with listed failures and a count of zero", () => {
+    const b = new TraceBuilder();
+    b.agent({ type: "agent_started", prompt: "p" });
+    b.agent({ type: "command_started", command: "pytest", callId: "t:1" });
+    b.agent({ type: "command_completed", command: "pytest", exitCode: -1, stdout: "", stderr: "", callId: "t:1" });
+    b.fact({ type: "test_result", runner: "pytest", command: "pytest", passed: 1, failed: 0, skipped: 0, failures: [{ file: "a.py", testName: "t", message: "x" }], sourceCallId: "t:1" });
+    expect(stepAt(fold(b), 2)).toMatchObject({ status: "failed", tests: { failed: 1 }, problems: ["tests_failed"] });
+  });
+
   it("keeps at most 20 failures and makes a check command a check", () => {
     const b = new TraceBuilder();
     b.agent({ type: "agent_started", prompt: "p" });

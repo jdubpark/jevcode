@@ -425,6 +425,7 @@ Node types: `Task`, `ChangeUnit`, `File`, `Symbol`, `Dependency`, `Decision`, `V
 ### 6.3 Validation / Failure extraction
 
 - `test_result` facts → `Validation` rows keyed by `runner+command+ts`, plus `Failure` rows per failing test.
+- A run failed when a test failed, when it lists a failure, or when its command exited with a known non-zero code (`testRunFailed` in contracts). Every reader uses that one rule.
 - Run attachment works per idle bucket and compares 500ms batch windows, not sequence numbers, so reordering facts within a bucket changes nothing (§6.1). Runs are taken in window order, and every run in a window is decided from earlier windows only.
   - Every run, passing or failing, reaches the units with a file changed in its range. Failing runs are scoped the same way as passing ones.
   - If the run's command (the trimmed command string) already ran earlier in the bucket, the range is the windows after the previous run of any command, up to and including the run's own window.
@@ -445,7 +446,7 @@ Node types: `Task`, `ChangeUnit`, `File`, `Symbol`, `Dependency`, `Decision`, `V
 | FileWatcher | chokidar on repo root | `file_changed` | 300ms debounce, ignores `.git`, drop policy merges same-file |
 | SymbolCollector (worker) | tree-sitter parse of changed files | `symbol_delta` | vs. base parse snapshot, signature hash identity |
 | DependencyCollector | `package.json` (+ `pnpm-lock.yaml`/`yarn.lock`/`package-lock.json` for resolution) | `dependency_change` | lockfile-only changes → still emit, guardrail suppresses UI |
-| TestCollector | PTY + command log parsing (vitest/jest/pytest formats) | `test_result` | regex suite v0, runner registry for extension; `sourceCallId` = the agent call's `callId` |
+| TestCollector | PTY + command log parsing (vitest/jest/pytest formats) | `test_result` | regex suite v0, runner registry for extension; adds up every summary in the output, reads `pnpm -r` output per package, counts a suite that cannot load as one failure; `exitCode` = the call's exit code when known; `sourceCallId` = the agent call's `callId` |
 | CommandCollector | PTY log | `command_executed` | destructive classifier (§8.3.1); `sourceCallId` = the agent call's `callId` |
 | RevertDetector | git status/reset observation | `revert_detected` | |
 

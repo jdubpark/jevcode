@@ -1425,6 +1425,7 @@ describe("PipelineRuntime evidence provenance (R2)", () => {
         runner: "vitest",
         passed: 2,
         failed: 1,
+        exitCode: 1,
         sourceCallId: "turn_a:item_7",
       });
     } finally {

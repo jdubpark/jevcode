@@ -41,7 +41,7 @@ export function degradeCategory(input: AttentionInput): SemanticEventKind {
   const h = input.hints;
   if (h.destructiveCommands.length > 0) return "decision_candidate";
   if (h.decisionIds.length > 0) return "decision_candidate";
-  const failingResults = h.testResults.filter((t) => t.failed > 0);
+  const failingResults = h.testResults.filter((t) => t.runFailed);
   const failingInUnit = failingResults.some((result) =>
     result.failureFiles.some((file) => input.files.includes(file)),
   );
@@ -93,7 +93,7 @@ export function degradeImportance(input: AttentionInput): number {
   if (h.securityPaths.length > 0) return 0.9;
   if (h.schemaPaths.length > 0) return 0.9;
   const failingInUnit = h.testResults.some(
-    (t) => t.failed > 0 && t.failureFiles.some((file) => input.files.includes(file)),
+    (t) => t.runFailed && t.failureFiles.some((file) => input.files.includes(file)),
   );
   if (failingInUnit) return 0.6;
   if (h.behaviorChange) return 0.8;
@@ -111,7 +111,7 @@ export function degradeRelevance(input: AttentionInput): number {
   if (suppressed.forced.shouldSurface === false) return 0.02;
   if (h.destructiveCommands.length > 0) return 0.99;
   const failingInUnit = h.testResults.some(
-    (t) => t.failed > 0 && t.failureFiles.some((file) => input.files.includes(file)),
+    (t) => t.runFailed && t.failureFiles.some((file) => input.files.includes(file)),
   );
   if (failingInUnit) return 0.9;
   if (h.decisionIds.length > 0) return 0.9;
@@ -131,7 +131,7 @@ export function degradeInterruption(input: AttentionInput): number {
   if (h.destructiveCommands.length > 0) return 0.98;
   if (h.decisionIds.length > 0) return 0.8;
   if (h.behaviorChange) return 0.35;
-  if (h.testResults.some((t) => t.failed > 0)) return 0.2;
+  if (h.testResults.some((t) => t.runFailed)) return 0.2;
   return 0.1;
 }
 
