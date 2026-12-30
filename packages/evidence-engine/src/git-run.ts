@@ -7,6 +7,8 @@ export interface GitRunOptions {
   maxBuffer?: number;
   timeout?: number;
   signal?: AbortSignal;
+  /** Text for the command's standard input. */
+  input?: string;
 }
 
 /**
@@ -39,7 +41,7 @@ function gitEnvironment(config: readonly (readonly [string, string])[]): NodeJS.
 }
 
 /** Content filters that the repository defines. The user's own, such as Git LFS, stay on. */
-async function repositoryFilters(cwd: string, options: GitRunOptions): Promise<[string, string][]> {
+async function repositoryFilters(cwd: string, options: Omit<GitRunOptions, "input">): Promise<[string, string][]> {
   const listed = await exec(
     "git",
     ["-C", cwd, "config", "--show-scope", "--includes", "--name-only", "-z", "--get-regexp", String.raw`^filter\..*\.(clean|process)$`],
@@ -75,7 +77,7 @@ async function repositoryFilters(cwd: string, options: GitRunOptions): Promise<[
  * Git enters a submodule with the submodule's own settings to look for uncommitted
  * edits, so those edits are not reported. A moved submodule commit still is.
  */
-export async function runGit(cwd: string, args: readonly string[], options: GitRunOptions = {}): Promise<string> {
+export async function runGit(cwd: string, args: readonly string[], { input, ...options }: GitRunOptions = {}): Promise<string> {
   const [command = "", ...rest] = args;
   const readsFiles = command === "status" || command === "diff";
   const guards = [
@@ -83,10 +85,15 @@ export async function runGit(cwd: string, args: readonly string[], options: GitR
     ...(command === "diff" || command === "show" || command === "log" ? ["--no-ext-diff", "--no-textconv"] : []),
   ];
   const config = readsFiles ? [...SAFE_CONFIG, ...(await repositoryFilters(cwd, options))] : SAFE_CONFIG;
-  const { stdout } = await exec("git", ["-C", cwd, command, ...guards, ...rest], {
+  const running = exec("git", ["-C", cwd, command, ...guards, ...rest], {
     ...options,
     encoding: "utf8",
     env: gitEnvironment(config),
   });
-  return stdout;
+  if (input !== undefined) {
+    // A command that stops early closes its input. The promise reports why it stopped.
+    running.child.stdin?.on("error", () => {});
+    running.child.stdin?.end(input);
+  }
+  return (await running).stdout;
 }

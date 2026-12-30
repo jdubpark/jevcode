@@ -1,9 +1,10 @@
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 
 import { watch, type FSWatcher } from "chokidar";
 
 import type { EvidenceFact } from "@jevcode/contracts";
 
+import { runGit } from "../git-run.js";
 import {
   resolveCollectorConfig,
   sinkFacts,
@@ -11,6 +12,7 @@ import {
   type CollectorOptions,
   type FactSink,
 } from "../sink.js";
+import { splitNul } from "./git.js";
 
 export type FileChangeKind = "added" | "modified" | "deleted";
 
@@ -96,6 +98,11 @@ export function createFileWatcher(
   const debounceMs = opts.debounceMs ?? 300;
   const ignoreInitial = opts.ignoreInitial ?? true;
   const buffer = new FileEventBuffer(debounceMs);
+  // Absolute paths that Git ignores. The watcher never opens them.
+  const ignoredPaths = new Set<string>();
+  let flushed: FileEventInput[] = [];
+  let emitting: Promise<void> = Promise.resolve();
+  let running = false;
   let watcher: FSWatcher | null = null;
   let readyPromise: Promise<void> | null = null;
   let violations = 0;
@@ -112,6 +119,79 @@ export function createFileWatcher(
     cfg.sink.push(fact);
   };
 
+  const isIgnored = (absPath: string): boolean => {
+    for (let path = resolve(absPath); isPathInsideRoot(repoRoot, path); path = dirname(path)) {
+      if (ignoredPaths.has(path)) return true;
+    }
+    return false;
+  };
+
+  /** The events whose file Git does not ignore. A tracked file is never ignored. */
+  const visible = async (events: readonly FileEventInput[]): Promise<readonly FileEventInput[]> => {
+    const names = new Set<string>();
+    for (const { path } of events) {
+      names.add(path);
+      for (let end = path.indexOf("/"); end !== -1; end = path.indexOf("/", end + 1)) names.add(path.slice(0, end + 1));
+    }
+    let output: string;
+    try {
+      output = await runGit(repoRoot, ["check-ignore", "-z", "--stdin"], { input: [...names].join("\0"), timeout: 60_000 });
+    } catch {
+      // Exit code 1: nothing is ignored. Any other failure, such as a folder without Git, hides nothing.
+      return events;
+    }
+    const ignored = new Set(splitNul(output));
+    // A folder made during the session, such as a new virtual environment: open no more of its files.
+    for (const name of ignored) if (name.endsWith("/")) ignoredPaths.add(resolve(repoRoot, name));
+    return events.filter((event) => !ignored.has(event.path));
+  };
+
+  /** Events that arrive while Git answers wait for the next question, so there is one per batch. */
+  const onFlush = (event: FileEventInput): void => {
+    flushed.push(event);
+    if (flushed.length > 1) return;
+    emitting = emitting.then(async () => {
+      const batch = flushed;
+      flushed = [];
+      for (const visibleEvent of await visible(batch)) emit(visibleEvent);
+    });
+  };
+
+  const open = async (): Promise<void> => {
+    const listed = await runGit(
+      repoRoot,
+      ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"],
+      { maxBuffer: 64 * 1024 * 1024, timeout: 60_000 },
+    ).catch(() => "");
+    for (const name of splitNul(listed)) ignoredPaths.add(resolve(repoRoot, name));
+    if (!running || watcher) return;
+    const opened = watch(resolve(repoRoot), {
+      ignoreInitial,
+      // Git does not look behind a link either.
+      followSymlinks: false,
+      ignored: [
+        /(^|[\\/])\.git([\\/]|$)/,
+        /(^|[\\/])node_modules([\\/]|$)/,
+        /(^|[\\/])\.jevcode([\\/]|$)/,
+        isIgnored,
+      ],
+    });
+    watcher = opened;
+    opened.on("add", (path) => handle(path, "added"));
+    opened.on("change", (path) => handle(path, "modified"));
+    opened.on("unlink", (path) => handle(path, "deleted"));
+    await new Promise<void>((resolveReady) => opened.once("ready", resolveReady));
+  };
+
+  const handle = (absPath: string, kind: FileChangeKind): void => {
+    const relPath = toRelativePath(repoRoot, absPath);
+    if (relPath === null) {
+      violations++;
+      return;
+    }
+    buffer.enqueue({ path: relPath, kind }, onFlush);
+  };
+
   return {
     repoRoot,
     sink: cfg.sink,
@@ -122,38 +202,21 @@ export function createFileWatcher(
       return violations;
     },
     start(): void {
-      if (watcher) return;
-      watcher = watch(resolve(repoRoot), {
-        ignoreInitial,
-        ignored: [
-          /(^|[\\/])\.git([\\/]|$)/,
-          /(^|[\\/])node_modules([\\/]|$)/,
-          /(^|[\\/])\.jevcode([\\/]|$)/,
-        ],
-      });
-      watcher.on("add", (path) => this.handle(path, "added"));
-      watcher.on("change", (path) => this.handle(path, "modified"));
-      watcher.on("unlink", (path) => this.handle(path, "deleted"));
-      readyPromise = new Promise<void>((resolveReady) => {
-        watcher?.once("ready", () => resolveReady());
-      });
+      if (running) return;
+      running = true;
+      readyPromise = open();
     },
     ready(): Promise<void> {
       return readyPromise ?? Promise.resolve();
     },
-    handle(absPath: string, kind: FileChangeKind): void {
-      const relPath = toRelativePath(repoRoot, absPath);
-      if (relPath === null) {
-        violations++;
-        return;
-      }
-      buffer.enqueue({ path: relPath, kind }, emit);
-    },
+    handle,
     async stop(): Promise<void> {
+      running = false;
       const active = watcher;
       watcher = null;
       if (active) await active.close();
-      buffer.flushAll(emit);
+      buffer.flushAll(onFlush);
+      await emitting;
     },
   };
 }
