@@ -114,6 +114,7 @@ describe("validatePayload", () => {
 
   it("round-trips action:invoke", () => {
     const result = validatePayload("toMain", "action:invoke", {
+      sessionId: "sess_1",
       action: "answer_decision",
       params: { decisionId: "dec_1", decision: { policy: "fail_open" } },
       surfaceId: "decision:dec_1",
@@ -121,21 +122,32 @@ describe("validatePayload", () => {
     expect(result.ok).toBe(true);
   });
 
+  it("rejects an action:invoke that does not name the session it acts on", () => {
+    const result = validatePayload("toMain", "action:invoke", {
+      action: "answer_decision",
+      params: { decisionId: "dec_1", decision: { policy: "fail_open" } },
+    });
+    expect(result.ok).toBe(false);
+  });
+
   it("round-trips catalog actions with their discriminated params", () => {
     expect(
       validatePayload("toMain", "action:invoke", {
+        sessionId: "sess_1",
         action: "continue_task",
         params: {},
       }).ok,
     ).toBe(true);
     expect(
       validatePayload("toMain", "action:invoke", {
+        sessionId: "sess_1",
         action: "pin_surface",
         params: { surfaceId: "changeunit:cu_1" },
       }).ok,
     ).toBe(true);
     expect(
       validatePayload("toMain", "action:invoke", {
+        sessionId: "sess_1",
         action: "show_exact_diff",
         params: { files: ["src/app.ts"] },
         surfaceId: "changeunit:cu_1",
@@ -145,18 +157,21 @@ describe("validatePayload", () => {
 
   it("rejects unknown actions and params that fail the action schema", () => {
     const unknownAction = validatePayload("toMain", "action:invoke", {
+      sessionId: "sess_1",
       action: "sudo_rm_rf",
       params: {},
     });
     expect(unknownAction.ok).toBe(false);
 
     const invalidParams = validatePayload("toMain", "action:invoke", {
+      sessionId: "sess_1",
       action: "answer_decision",
       params: { decisionId: "dec_1" },
     });
     expect(invalidParams.ok).toBe(false);
 
     const wrongParamsShape = validatePayload("toMain", "action:invoke", {
+      sessionId: "sess_1",
       action: "show_exact_diff",
       params: { files: [] },
     });
@@ -166,8 +181,8 @@ describe("validatePayload", () => {
   it("round-trips terminal and surface control payloads", () => {
     expect(validatePayload("toMain", "terminal:input", { sessionId: "sess_1", data: "ls\n" }).ok).toBe(true);
     expect(validatePayload("toMain", "terminal:resize", { sessionId: "sess_1", cols: 120, rows: 40 }).ok).toBe(true);
-    expect(validatePayload("toMain", "surface:pin", { surfaceId: "changeunit:cu_1", pinned: true }).ok).toBe(true);
-    expect(validatePayload("toMain", "surface:dismiss", { surfaceId: "changeunit:cu_1" }).ok).toBe(true);
+    expect(validatePayload("toMain", "surface:pin", { sessionId: "sess_1", surfaceId: "changeunit:cu_1", pinned: true }).ok).toBe(true);
+    expect(validatePayload("toMain", "surface:dismiss", { sessionId: "sess_1", surfaceId: "changeunit:cu_1" }).ok).toBe(true);
     expect(validatePayload("toMain", "agent:sendInstruction", { id: "ins_1", sessionId: "sess_1", text: "continue" }).ok).toBe(true);
     expect(validatePayload("toMain", "agent:cancelInstruction", { sessionId: "sess_1", instructionId: "ins_1" }).ok).toBe(true);
     expect(validatePayload("toMain", "agent:interrupt", { sessionId: "sess_1" }).ok).toBe(true);
@@ -189,6 +204,7 @@ describe("validatePayload", () => {
     expect(wrongShape.ok).toBe(false);
 
     const badAction = validatePayload("toMain", "action:invoke", {
+      sessionId: "sess_1",
       action: "",
       params: {},
     });

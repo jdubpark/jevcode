@@ -96,6 +96,19 @@ export const SessionStatePayloadSchema = z.object({
   state: AgentStateSchema,
   changeUnitCount: z.number().int().nonnegative(),
   decisionCount: z.number().int().nonnegative(),
+  /** Decisions still waiting for an answer. Absent from a sender that does not count them. */
+  openDecisionCount: z.number().int().nonnegative().optional(),
+  /**
+   * Whether the session's agent can still be reached: Continue, Resume and a decision answer work only when true.
+   * False for a session from an earlier app run or a closed repository, and for one whose resume budget is spent.
+   */
+  resumable: z.boolean().optional(),
+  /** The task. Empty for a repository's draft session, which was opened and has no task yet. */
+  prompt: z.string().optional(),
+  /** When the task started (its prompt was stored). */
+  startedAt: z.string().optional(),
+  /** When the last turn ended. Absent while a turn runs and for a session with no recorded end. */
+  endedAt: z.string().optional(),
   agentThreadId: z.string().optional(),
   ts: z.string(),
 });
@@ -126,8 +139,10 @@ export const AgentStatePayloadSchema = z.object({
   state: AgentStateSchema,
 });
 
+/** sessionId: the session the window shows. Main acts on that session, never on one it picks itself. */
 export const ActionInvokePayloadSchema = ActionRefSchema.and(
   z.object({
+    sessionId: z.string().min(1),
     surfaceId: z.string().optional(),
   }),
 );
@@ -154,11 +169,13 @@ export const TerminalScrollbackPayloadSchema = z.object({
 });
 
 export const SurfacePinPayloadSchema = z.object({
+  sessionId: z.string().min(1),
   surfaceId: z.string().min(1),
   pinned: z.boolean(),
 });
 
 export const SurfaceDismissPayloadSchema = z.object({
+  sessionId: z.string().min(1),
   surfaceId: z.string().min(1),
 });
 
