@@ -1,11 +1,12 @@
-import type {
-  ChangeUnit,
-  Citation,
-  Component,
-  Decision,
-  ExplainerRecord,
-  NarrativeSentence,
-  NormalizedAgentEvent,
+import {
+  testRunOutcome,
+  type ChangeUnit,
+  type Citation,
+  type Component,
+  type Decision,
+  type ExplainerRecord,
+  type NarrativeSentence,
+  type NormalizedAgentEvent,
 } from "@jevcode/contracts";
 import {
   NarratorUnavailableError,
@@ -100,7 +101,10 @@ export function latestTestRuns(session: TraceSession): Step[] {
   const latest = new Map<string, Step>();
   for (const step of session.steps) {
     if (step.tests === undefined || step.status === "running") continue;
-    latest.set(step.target ?? step.id, step);
+    const target = step.target ?? step.id;
+    // A run without a single test leaves the earlier result standing.
+    if (step.status !== "failed" && testRunOutcome(step.tests) === "skipped" && latest.has(target)) continue;
+    latest.set(target, step);
   }
   return [...latest.values()].sort((a, b) => a.firstSeq - b.firstSeq);
 }

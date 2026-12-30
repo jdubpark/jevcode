@@ -171,6 +171,17 @@ describe("pre-clamp: rule 5 suppression (PRD section 34 formatting example)", ()
     expect(pre.clamps).toContain("suppress_passing_tests");
   });
 
+  it("does not take a run without a test for a passing one", () => {
+    const input = makeInput({
+      hints: {
+        testResults: [{ runner: "pytest", passed: 0, failed: 0, skipped: 3, runFailed: false, failureFiles: [] }],
+        autoCollapsePassingTests: true,
+        diffStats: { added: 0, removed: 0 },
+      },
+    });
+    expect(preClampAttention(input).forced.shouldSurface).toBeUndefined();
+  });
+
   it("does not suppress passing tests when the preference is off", () => {
     const input = makeInput({
       hints: {

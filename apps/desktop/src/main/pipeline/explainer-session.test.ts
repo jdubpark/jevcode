@@ -144,11 +144,11 @@ class World {
     sqlite.prepare("UPDATE sessions SET lastEventSeq = ? WHERE id = ?").run(next, SESSION);
   }
 
-  tests(failed: number, file = "tests/a.test.ts"): void {
+  tests(failed: number, file = "tests/a.test.ts", passed = 14): void {
     this.agent({ type: "test_started", command: "pnpm test" });
     this.agent({ type: "test_completed", command: "pnpm test", exitCode: failed > 0 ? 1 : 0 });
     this.db.appendEvidenceFact(SESSION, {
-      type: "test_result", repoId: REPO, sessionId: SESSION, runner: "vitest", command: "pnpm test", passed: 14, failed, skipped: 0,
+      type: "test_result", repoId: REPO, sessionId: SESSION, runner: "vitest", command: "pnpm test", passed, failed, skipped: 0,
       failures: failed > 0 ? [{ file, testName: "returns 503", message: "expected 200" }] : [], ts: this.ts(),
     });
   }
@@ -1298,6 +1298,17 @@ describe("session explainer: sessions and restarts", () => {
     await explainer.idle();
     expect(w.rows("story")).toEqual([]);
     expect(w.rows(undefined, OTHER)).toEqual([]);
+  });
+
+  it("keeps the failed run when the same command later runs no test", async () => {
+    const w = new World();
+    w.agent({ type: "agent_started", prompt: PROMPT });
+    w.tests(1);
+    w.tests(0, undefined, 0);
+    const explainer = createSessionExplainer(w.deps(null));
+    explainer.onPipelineSync(w.sync([], []));
+    await explainer.idle();
+    expect(storyOf(w.rows("story")[0]).sentences.map((s) => s.text)).toContain("Latest tests: 14 passed, 1 failed.");
   });
 
   it("setNarrator(null) aborts the story in flight, writes the rule story and asks for nothing more until it is back", async () => {
