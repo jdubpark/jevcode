@@ -23,7 +23,7 @@ import type {
 import { CodexAdapter, type InstructionDelivery } from "@jevcode/agent-codex";
 import type { CodingAgentAdapter } from "@jevcode/agent-core";
 import { InMemorySink } from "@jevcode/evidence-engine";
-import { openInstructions, type InstructionDeliveryResult } from "./instruction-router.js";
+import { openInstructions, waitingInstructions, type InstructionDeliveryResult } from "./instruction-router.js";
 import { createJevClient } from "@jevcode/jev-router";
 import type { JevClient } from "@jevcode/jev-router";
 import { PipelineCoordinator } from "@jevcode/semantic-core";
@@ -452,22 +452,27 @@ export class PipelineRuntime {
   private instructionDelivery(session: ActiveSession): InstructionDelivery {
     const { db, emit } = this.opts;
     const { sessionId } = session;
-    const changed = (starting: string | null, write?: () => void): void => {
-      session.startingInstruction = starting;
+    const show = (): void =>
+      emit(MainToRendererChannels.agentInstructionState, { sessionId, pending: openInstructions(db, sessionId, session.startingInstruction) });
+    const settled = (id: string, write?: () => void): void => {
+      // A steer is claimed before the launch that it replaces is settled.
+      if (session.startingInstruction === id) session.startingInstruction = null;
       // The app is quitting: the database is closed or closes next.
       if (session.stopping && !session.draining) return;
       write?.();
-      emit(MainToRendererChannels.agentInstructionState, { sessionId, pending: openInstructions(db, sessionId, starting) });
+      show();
     };
     return {
+      waiting: () => waitingInstructions(db, sessionId),
       claim: (id) => {
         if (!db.claimInstruction(sessionId, id)) return false;
-        changed(id);
+        session.startingInstruction = id;
+        show();
         return true;
       },
-      delivered: (id) => changed(null, () => db.markInstructionDelivered(sessionId, id)),
-      release: (id) => changed(null, () => db.releaseInstruction(sessionId, id)),
-      unknown: () => changed(null),
+      delivered: (id) => settled(id, () => db.markInstructionDelivered(sessionId, id)),
+      release: (id) => settled(id, () => db.releaseInstruction(sessionId, id)),
+      unknown: (id) => settled(id),
     };
   }
 

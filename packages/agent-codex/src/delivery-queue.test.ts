@@ -258,6 +258,7 @@ describe("CodexAdapter instruction delivery semantics", () => {
     const adapter = new CodexAdapter({
       binPath: FAKE_BIN,
       delivery: {
+        waiting: () => [],
         claim: (id) => {
           log.push(`claim ${id}`);
           return id !== "cancelled";
@@ -355,6 +356,7 @@ describe("an instruction whose process ends before Codex reports the turn", () =
       binPath: FAKE_BIN,
       env,
       delivery: {
+        waiting: () => [],
         claim: (id) => {
           log.push(`claim ${id}`);
           if (taken.has(id)) return false;
