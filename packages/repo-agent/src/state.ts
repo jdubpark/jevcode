@@ -2,7 +2,7 @@ import { mkdir, readFile, realpath } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import { BriefSchema, referencedEvidence, REMOVAL_NOTE, renderBrief, type Brief } from "./report.js";
-import { contextFingerprint, hashesOf, quotedChanges, sourceHashes, type RepoContext } from "./collect.js";
+import { contextFingerprint, hashesOf, modeChanges, quotedChanges, sourceHashes, type RepoContext } from "./collect.js";
 import { clean, git, hash, readSource, replaceFile } from "./io.js";
 import { withLock } from "./lock.js";
 
@@ -20,6 +20,8 @@ const CheckpointSchema = z.object({
   checkoutKey: z.string().optional(),
   // What the patched paths held (see RepoContext). Absent in older checkpoints.
   quoted: z.record(z.string().nullable()).optional(),
+  // Which paths had another mode than in the base (see RepoContext). Absent in older checkpoints, which say nothing about it.
+  modes: z.record(z.string()).optional(),
   // Redacted content of the files that differed from the base, so the refresh gate can show what changed since.
   // Older versions kept it in a file of its own.
   snapshot: z.record(z.string()).optional(),
@@ -41,14 +43,14 @@ export async function checkpointOf(context: RepoContext, brief: Brief): Promise<
   for (const file of context.changed) {
     const text = await readSource(context.repo, file);
     if (text === null) continue;
-    const cleaned = clean(text);
+    const cleaned = clean(text, file);
     if (total + cleaned.length > 1_500_000) break;
     snapshot[file] = cleaned;
     total += cleaned.length;
   }
   return {
     version: 1, repo: context.repo, generatedAt: context.generatedAt, fingerprint: contextFingerprint(context), head: context.head, base: context.base, coverage: context.limitations,
-    fileHashes: hashesOf(context), quoted: context.quoted, snapshot, brief, evidence: referencedEvidence(brief, context),
+    fileHashes: hashesOf(context), quoted: context.quoted, modes: context.modes, snapshot, brief, evidence: referencedEvidence(brief, context),
   };
 }
 
@@ -86,7 +88,9 @@ export async function readCheckpoint(directory: string, repo: string): Promise<C
 export async function changesSince(checkpoint: Checkpoint, repo: string, current?: Record<string, string>): Promise<{ changed: string[]; removed: string[] }> {
   const hashes = current ?? await sourceHashes(repo);
   const removed = Object.keys(checkpoint.fileHashes).filter((file) => hashes[file] === undefined);
-  const changed = [...Object.keys(hashes).filter((file) => checkpoint.fileHashes[file] !== hashes[file]), ...await quotedChanges(repo, checkpoint.quoted ?? {})];
+  // A base that Git no longer has cannot be compared with; the content still can.
+  const modes = checkpoint.modes === undefined ? [] : await modeChanges(repo, checkpoint.base ?? null, checkpoint.modes).catch(() => []);
+  const changed = [...Object.keys(hashes).filter((file) => checkpoint.fileHashes[file] !== hashes[file]), ...await quotedChanges(repo, checkpoint.quoted ?? {}), ...modes];
   return { changed: [...new Set(changed)].filter((file) => !removed.includes(file)), removed };
 }
 
@@ -130,16 +134,21 @@ export async function inheritCheckpoint(directory: string, context: RepoContext,
   };
 }
 
-/** Atomic, per-worktree state; concurrent or older runs cannot overwrite a newer checkpoint, and an inherited one replaces none. */
-export async function saveCheckpoint(directory: string, checkpoint: Checkpoint): Promise<void> {
+/**
+ * Atomic, per-worktree state; concurrent or older runs cannot overwrite a newer checkpoint, and an inherited one
+ * replaces none. `last` makes the last checks and returns what to store, or throws. It runs when nothing but the
+ * write is left to wait for.
+ */
+export async function saveCheckpoint(directory: string, repo: string, last: () => Promise<Checkpoint>): Promise<void> {
   await mkdir(directory, { recursive: true, mode: 0o700 });
-  const target = statePath(directory, checkpoint.repo);
+  const target = statePath(directory, repo);
   await withLock(target + ".lock", async () => {
-    const previous = await readCheckpoint(directory, checkpoint.repo);
+    const previous = await readCheckpoint(directory, repo);
+    const checkpoint = await last();
     if (previous && (checkpoint.inheritedFrom !== undefined || previous.generatedAt > checkpoint.generatedAt)) return;
-    await replaceFile(renderedPath(directory, checkpoint.repo), `Written ${checkpoint.generatedAt}. This is a copy; \`jevcode show\` says how current the brief is.\n\n${renderCheckpoint(checkpoint)}`);
+    await replaceFile(renderedPath(directory, repo), `Written ${checkpoint.generatedAt}. This is a copy; \`jevcode show\` says how current the brief is.\n\n${renderCheckpoint(checkpoint)}`);
     await replaceFile(target, JSON.stringify(checkpoint));
     // Without this pointer the brief is still complete; only a later worktree loses its head start.
-    if (checkpoint.inheritedFrom === undefined) await familyPath(directory, checkpoint.repo).then((file) => replaceFile(file, JSON.stringify({ repo: checkpoint.repo }))).catch(() => {});
+    if (checkpoint.inheritedFrom === undefined) await familyPath(directory, repo).then((file) => replaceFile(file, JSON.stringify({ repo }))).catch(() => {});
   });
 }

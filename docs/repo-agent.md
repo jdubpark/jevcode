@@ -33,8 +33,9 @@ DeepSeek alone; `--runner codex` keeps the original Codex runner (`exec`,
 `--model` and `--variant` override the selected runner's model. The model time
 limit is 600 seconds, configurable with `--timeout`; schema repairs, fallback
 writers and evidence repairs share that budget, and so does the scan for links
-before each OpenCode attempt. Cancellation and timeout terminate the process
-group. Raw agent transcripts are not printed.
+before each OpenCode attempt. Cancellation, timeout and the end of the `jevcode`
+process, also when it is killed, terminate the writer's process group. Raw agent
+transcripts are not printed.
 
 `--base` is an exact commit-to-working-tree comparison. Resolve a merge base
 yourself if that is the desired scope. The default is HEAD: only uncommitted
@@ -157,10 +158,11 @@ available:
    seconds while the writer runs. When something moved, the freshness check runs,
    and the writer is stopped only when HEAD or a file whose text went into the
    brief changed: the collected source, and every path with a change excerpt,
-   also when it is too large for the scan. Staging files, a database or a lockfile
-   does not stop it. The same check runs once more after the claim check, right
-   before the brief is saved. A run that was cancelled, or that lost its lock,
-   saves nothing.
+   also when it is too large for the scan. The kind and the executable bit of a
+   changed file count as Git sees them. Staging files, a database or a lockfile
+   does not stop it. The same check runs once more after the claim check, when the
+   stored brief is locked and nothing is left to do but write it. A run that was
+   cancelled, or that lost its lock, saves nothing.
 
 The configured base moves with every push, pull or rebase. That alone does not
 force a run: the debounce and the gate decide as usual, and the ledger says that
@@ -393,8 +395,11 @@ not the last human review; it does not advance the Git diff base or retain old
 source text. `--no-state` disables reads and writes. `--state-dir` overrides the
 directory and must be outside the target repository. Delete that repository's
 checkpoint to reset its history. Atomic writes and a per-checkout lock prevent
-partially written or older reports replacing newer state. A `.lock` file left by
-a crash names its owner and expiry, and the next run replaces it.
+partially written or older reports replacing newer state. On macOS the operating
+system holds the lock for as long as the run exists, also while the run is
+suspended. The `.lock` files stay behind and mean nothing by themselves. On Linux
+a `.lock` file names its owner and expiry, and the next run replaces one that a
+crash left.
 
 The collector reuses `codebase-map` and `evidence-engine` for layout, import
 resolution and redaction. JavaScript/TypeScript have static import edges;
@@ -420,7 +425,8 @@ review assignment; the CLI is not a general-purpose hostile-code sandbox.
 The final report is schema-checked. Source references must resolve to collected
 files and actual lines, retained activity records, or supplied patch excerpts.
 The collected source hashes and HEAD are rechecked before output, including
-uncited files and deletions within the scan scope. This validates provenance and
+uncited files and deletions within the scan scope, and so are the kind and the
+executable bit that Git sees for each changed file. This validates provenance and
 snapshot freshness; it does not prove that every natural language assertion
 follows from its citation or cover files excluded by collection limits.
 Failed, timed-out or invalid reports do not

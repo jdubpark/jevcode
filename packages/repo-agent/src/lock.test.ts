@@ -1,54 +1,53 @@
-import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { spawn, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { acquireLock, withLock, type Lock } from "./lock.js";
+import { acquireLock, withLock } from "./lock.js";
 
 let directory: string;
 let file: string;
+const children: ChildProcess[] = [];
 beforeEach(async () => { directory = await mkdtemp(path.join(tmpdir(), "jevcode-lock-")); file = path.join(directory, "x.lock"); });
-afterEach(async () => { await rm(directory, { recursive: true, force: true }); });
+afterEach(async () => {
+  for (const child of children.splice(0)) child.kill("SIGKILL");
+  await rm(directory, { recursive: true, force: true });
+});
 
-/** What a process leaves behind when it dies, when its lock expires, and when a lock is unreadable. */
-const STALE = [
-  JSON.stringify({ pid: 2 ** 30, token: "gone", expiresAt: Date.now() + 60_000 }),
-  JSON.stringify({ pid: process.pid, token: "expired", expiresAt: 1 }),
-  "12345",
-];
+/** Another process that asks for the lock for 50 ms and keeps what it gets. Its first line says what it got. */
+async function contender(): Promise<{ child: ChildProcess; got: boolean }> {
+  const lock = new URL("../dist/lock.js", import.meta.url).href;
+  const child = spawn(process.execPath, ["--input-type=module", "-e", `import { acquireLock } from ${JSON.stringify(lock)}; const lock = await acquireLock(${JSON.stringify(file)}, 50); console.log(lock !== null); if (lock) setInterval(() => {}, 1000);`], { stdio: ["ignore", "pipe", "inherit"] });
+  children.push(child);
+  const [line] = await once(child.stdout!, "data") as [Buffer];
+  return { child, got: line.toString().trim() === "true" };
+}
 
 describe("lock file", () => {
-  it("lets one of many processes replace a stale lock", async () => {
-    for (let round = 0; round < 60; round += 1) {
-      await writeFile(file, STALE[round % STALE.length]!);
-      const locks = (await Promise.all(Array.from({ length: 8 }, () => acquireLock(file, 60_000)))).filter((lock): lock is Lock => lock !== null);
-      expect(locks).toHaveLength(1);
-      expect(await locks[0]!.held()).toBe(true);
-      await locks[0]!.release();
-      expect(await readdir(directory)).toEqual([]);
-    }
-  });
+  it.runIf(process.platform === "darwin")("belongs to one process until that process ends, also while it is stopped, whatever the file holds", async () => {
+    // What an older version leaves behind: a lease that says a live process has it for another hour.
+    await writeFile(file, JSON.stringify({ pid: process.pid, token: "old", expiresAt: Date.now() + 3_600_000 }));
+    const both = await Promise.all([contender(), contender()]);
+    expect(both.filter(({ got }) => got)).toHaveLength(1);
+    const owner = both.find(({ got }) => got)!.child;
+    owner.kill("SIGSTOP");
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect((await contender()).got).toBe(false);
+    owner.kill("SIGCONT");
+    expect((await contender()).got).toBe(false);
+    owner.kill("SIGKILL");
+    await once(owner, "exit");
+    expect((await contender()).got).toBe(true);
+  }, 30_000);
 
-  it("keeps the lock for work that takes longer than its expiry", async () => {
-    const lock = (await acquireLock(file, 1500))!;
-    await new Promise((resolve) => setTimeout(resolve, 2000));
-    expect(await acquireLock(file, 60_000)).toBeNull();
+  it("is no longer held once another file is in its place", async () => {
+    const lock = (await acquireLock(file, 60_000))!;
     expect(await lock.held()).toBe(true);
-    expect(lock.lost.aborted).toBe(false);
+    await rm(file);
+    await writeFile(file, "");
+    expect(await lock.held()).toBe(false);
     await lock.release();
-    expect(await readdir(directory)).toEqual([]);
-  });
-
-  it("tells an owner that could not renew its lock to stop, and leaves the new owner's lock alone", async () => {
-    const first = (await acquireLock(file, 50))!;
-    // A suspended process renews nothing.
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 80);
-    expect(await first.held()).toBe(false);
-    const second = (await acquireLock(file, 60_000))!;
-    await new Promise((resolve) => { if (first.lost.aborted) resolve(null); else first.lost.addEventListener("abort", resolve, { once: true }); });
-    expect(await acquireLock(file, 60_000)).toBeNull();
-    await first.release();
-    expect(await second.held()).toBe(true);
-    await second.release();
   });
 
   it("loses no update when many writers change one file", async () => {

@@ -2,15 +2,21 @@ import type { RedactionResult } from "./redactor.js";
 
 // ---------------------------------------------------------------------------
 // Named values: `password: x`, `"client_secret": "x"`, `dbPassword = "x"`,
-// `DB_PASSWORD=x`, `--token x`. The key decides whether a value is a secret and
-// the value's shape decides whether it is a literal or code, so source such as
-// `password: string` and `token = getToken()` stays readable. When the two
-// cannot be told apart, the value is redacted.
+// `DB_PASSWORD=x`, `--token x`. The key decides whether a value is a secret.
+//
+// What stays visible is listed here, and everything else is hidden. In a
+// configuration file that is an empty value, true, false, null and a reference
+// such as `${NAME}`. Anywhere else it is also code: a value that is made of
+// names, types, calls and operators from its first character to its last. The
+// text in quotes inside such code is hidden on its own.
 //
 // A value is hidden whole, over all the lines its format gives it. Text is read
 // line by line: a value that goes on after its line is an `OpenValue`, and the
 // next line is first asked how much of it belongs to that value.
 // ---------------------------------------------------------------------------
+
+/** Files in which an unquoted value is a literal, never code. */
+const CONFIG_FILE = /(?:^|[\\/])(?:\.env[^\\/]*|[^\\/]*\.(?:ya?ml|json|jsonc|json5|jsonl|toml|env|properties|ini|cfg|conf|tfvars)(?:\.(?:example|sample|template|tmpl|dist|local|j2|bak))*)$/i;
 
 const NAMED = /(?<![\w-])[\w-]*(?:pass|pwd|secret|token|key)[\w-]*/gi;
 const PASSWORD_KEY = /(?:password|passwd|passphrase|pwd)$/i;
@@ -25,26 +31,39 @@ const PLAIN_ENV_KEY =
 // After the key: its closing quote or bracket, then a typed declaration
 // (`: string =`), another operator, or the space of a command-line flag.
 const OPERATOR =
-  /\\*["'`]?\]?(?:[ \t]*(\??(?::|[ \t])[ \t]*(?:&?(?:string|str|String)|Optional\[str\]|[A-Z]\w*)(?:[ \t]*\|[ \t]*(?:null|undefined|None))?[ \t]*=(?![=>])|:=|=>|={1,3}|!==?|\??:(?!:))[ \t]*|[ \t]+)/y;
+  /\\*["'`]?\]?(?:[ \t]*(\??(?::|[ \t])[ \t]*(?:&?(?:string|str|String)|Optional\[str\]|[A-Z]\w*)(?:[ \t]*\|[ \t]*(?:null|undefined|None))?[ \t]+=(?=[ \t])|:=|=>|={1,3}|!==?|\??:(?!:))[ \t]*|[ \t]+)/y;
 // What may precede a key that starts its line: a file name and line number from
 // a numbered read or a search, a diff or list marker, `export` and a quote.
 const LINE_LEAD =
   /^(?:[^\s=]*[:-])?(?:[ \t]*L?\d+[ \t]*[→:|-]?)?[ \t+\-#/*>]*(?:(?:export|set|ENV|ARG|declare|typeset|local|readonly)[ \t]+(?:-\w+[ \t]+)*)?["'`]?(?:[\w-]+\.)*$/;
 
 const TYPE_WORD =
-  /^(?:string|str|String|number|boolean|bool|int|float|bytes|bigint|symbol|object|any|unknown|never|void|null|undefined|nil|None|true|false|True|False)(?![\w-])/;
-// `${NAME}`, `$NAME`, `${{ secrets.NAME }}`, `{{ name }}`, `$(command)`, `<your-token>`.
-// A `${NAME:-default}` carries a literal, so it is not a reference.
-const REFERENCE =
-  /^(?:(?:[Bb]earer|[Bb]asic|token)[ \t]+)?(?:\$\{\{?[\w.()[\]?! ]*\}?\}|\{\{[^{}"']*\}\}|\$[A-Z_]\w*|\$\([^)]*\)|<[^<>]+>)(?=$|[\s,;)}\]"'`&])/;
-const PATH = String.raw`[A-Za-z_$][\w$]*(?:(?:\?\.|!?\.|::|->)#?[A-Za-z_$][\w$]*)*`;
-const CALL = new RegExp(
-  String.raw`^(?:(?:await|new|typeof)[ \t]+)?${PATH}[!?]?\.?(?:\((?:.*\)|[ \t]*$)|\[["'\x60\w$. ]+\]|<[\w \t,.|[\]<>]+>)|^await[ \t]+${PATH}`,
-);
-const DOTTED = /^[A-Za-z_$][\w$]*(?:(?:\?\.|!?\.|::|->)#?[A-Za-z_$][\w$]*)+[!?]?$/;
-// A name made of words. The case of a random token changes far more often.
-const NAME =
-  /^[_$#]*(?:[A-Z][A-Z_]*|(?:[a-z]{2,16}|[A-Z][a-z]{2,15})(?:[A-Z][a-z]{2,15}|(?:ID|UR[IL]|API|HTTP|JWT|JSON|UI|DB|IO|IP)(?![a-z])|_[a-z]{1,16})*)$/;
+  /^(?:string|str|String|number|boolean|bool|int|float|bytes|bigint|symbol|object|any|unknown|never|void|null|undefined|nil|None|true|false|True|False)$/;
+// `${NAME}`, `$NAME`, `${{ secrets.NAME }}` and `{{ name }}`. A `${NAME:-default}` carries a literal, so it is not a reference.
+const REFERENCES = /\$\{\{?[\w.()[\]?! ]*\}?\}|\{\{[^{}"']*\}\}|\$[A-Z]+\d?(?:_[A-Z]+\d?)*(?!\w)/g;
+const REFERENCE = new RegExp(String.raw`^(?:(?:[Bb]earer|[Bb]asic|[Tt]oken)[ \t]+)?(?:${REFERENCES.source}|\$\([A-Z_]+\))$`);
+// Outside a configuration file also `$(command)` and `<your-token>`, made of words.
+const PLACEHOLDER = /^(?:\$\((?!echo|printf)[a-z][\w./~ \t:$-]*\)|<[a-z][a-z _-]*>)$/;
+
+// A name made of words. The case of a random token changes far more often, and it holds digits.
+const NAME = String.raw`[_$#]*(?:[A-Z][A-Z_]*|(?:[A-Z]{2,4}(?=[A-Z][a-z]{2}))?(?:[a-z]{2,16}|[A-Z][a-z]{2,15})(?:[A-Z][a-z]{2,15}|(?:UU?ID|ID|UR[IL]|API|HTTP|JWT|JSON|UI|DB|IO|IP|To|Or|By|Of|In|On|At|Is|As|Id|No|Up)(?![a-z])|_[a-z]{1,16}|_\d(?!\d))*|[A-Za-z]\d?)(?!\w)`;
+const MEMBER = String.raw`(?:\?\.|!?\.|::|->)#?${NAME}`;
+// In the text that the grammar reads, these stand for a literal and for brackets with valid content.
+const LITERAL = "\u0001";
+const GROUP = "\u0002";
+const PREFIX = String.raw`(?:(?:await|new|typeof|keyof|not|return|async|function|void|yield|throw|const|let|var|lambda|readonly)[ \t]+|\.\.\.|[!*&~-])*`;
+const OPERAND = new RegExp(String.raw`^${PREFIX}(?:\d{1,4}|(?:${NAME}|${LITERAL}+|${GROUP})(?:(?:\?\.)?${GROUP}|[!?]|${MEMBER})*)$`);
+// Operators between operands. Formatted code has spaces around them, and a password seldom does.
+const BINARY = String.raw`[ \t](?:\|\||\?\?|&&|===?|!==?|=>|->|[<>+*/-]=|[|&+*/%<>=?:-]|or|and|if|else|in|is|as)(?=[ \t])`;
+const TOP_LEVEL = new RegExp(BINARY);
+const INSIDE = new RegExp(String.raw`${BINARY}|(?<=[\w)\]${LITERAL}${GROUP}])[+*/%-](?!>)|[,;]|:(?!:)|=(?![=>])|=>`);
+const AFTER = new RegExp(String.raw`${BINARY}|:(?!:)|=(?![=>])|=>`);
+const BRACKETS = new RegExp(String.raw`\(([^()[\]{}]*)\)|\[([^()[\]{}]*)\]|\{([^()[\]{}]*)\}|(?<=\w)<([^()[\]{}<>]*)>`, "g");
+/** What reads a value by its name: `environ["X"]`, `getenv("X"`, `config.get("X"`. */
+const LOOKUP = /(?:[\w)\]]\[|(?:get|env|item|input|header|cookie|param|secret|config)\()[ \t]*$/i;
+const CALLED_WITH = /\w\([ \t]*$/;
+const ARGUMENT_NAME = /^(?:[A-Z]{2,}(?:_[A-Z]{2,})+|hex|base64(?:url)?|utf-?8|sha\d+)$/;
+const LOOKUP_NAME = new RegExp(String.raw`^${NAME}(?:[-.:/]${NAME})*$`);
 const CODE_ROOT =
   /^(?:process|env|os|config|cfg|settings|options|opts|props|this|self|req|request|ctx|context|args|params|input|secrets|var|local|module|data|each)\b/;
 const DECLARED = /\b(?:const|let|var|val|final)[ \t]+$|\b(?:this|self)\.$/;
@@ -77,6 +96,8 @@ interface SecretKey {
   leads: boolean;
   flag: boolean;
   before: string;
+  /** The line is from a configuration file, and the key is not in a string of it. */
+  config: boolean;
   /** The quote that is still open before the key: `"TOKEN=x"`. The value ends where it closes. */
   within: string | null;
   declared: boolean;
@@ -94,20 +115,31 @@ interface Margin {
 
 /** How a value that goes on after its line is told from what follows it. */
 type Until =
-  /** Lines indented more than the key: YAML block, folded and plain text. */
+  /** Lines indented more than the key: YAML block and folded text. */
   | { type: "indent" }
-  /** Everything up to the closing quote. */
-  | { type: "mark"; mark: string }
   /** Lines, as long as each one ends in a backslash. */
   | { type: "backslash" }
   /** Lines up to the word that ends a here-document. */
   | { type: "word"; word: string }
   /** The value, or a list of values, starts on the next line. */
   | { type: "next"; list: boolean }
-  /** The literals up to the closing bracket. */
-  | { type: "bracket"; stack: string }
-  /** Code that can go on with a literal: a fallback, an argument or another part of a string. */
-  | { type: "code"; said: string; parts: boolean };
+  | ({ type: "value" } & Unfinished);
+
+/** A value that a bracket, a quote or an operator can carry to the next line. */
+interface Unfinished {
+  /** The brackets that are still open. */
+  stack: string;
+  /** The quote that is still open. */
+  mark: string | null;
+  /** The value starts with a bracket: a list, not the arguments of a call. */
+  list: boolean;
+  /** The line ended in an operator. */
+  more: boolean;
+  /** Text that is not code was found in the value. */
+  hidden: boolean;
+  /** Lines indented more than the key belong to the value: YAML plain text. */
+  plain: boolean;
+}
 
 interface OpenValue {
   key: SecretKey;
@@ -123,85 +155,24 @@ interface Judged {
 }
 
 const ENCODED = /\\[n"]/;
-const BLOCK_MARK = /^[|>][+-]?\d?$/;
+// With a tag or an anchor in front: `!vault |`.
+const BLOCK_MARK = /^(?:(?:!!?|&)[a-z]+[ \t]+)*[|>][+-]?\d?$/;
 const GUTTER = /^(?:[^\s=]*?[:-])?[ \t]*L?\d+(?:\t|[ ]*[→:|]|-)/;
 // `<<EOF`, `<<~'EOF'`, `<< EOF` and PHP's `<<<EOF`. `a << b` is a shift, and `<<< "x"` is a value on the same line.
 const HERE_DOCUMENT = /(?<!<)<<(?:<(?=["']?\w+["']?$)|[-~]?[ \t]*(?=\\?["'A-Z_])|[-~]?(?=[a-z]))\\?["']?([A-Za-z_]\w*)/;
 const WHOLE_REDACTION = /^(?:(?:Bearer|Basic)[ \t]+)?\[REDACTED:\w+\]$/i;
-// One part of a shell word: a plain character, an escape, quoted text or a substitution.
-const SHELL_PART = /\\.|"(?:\\.|[^"\\])*"|'[^']*'|`[^`]*`|\$\([^)]*\)|[^\s"'`\\]/y;
 const MAPPING = /^["'`]?[\w.$/-]+["'`]?[ \t]*:(?:[ \t]|$)/;
-const JOINED_AFTER = /(?:\|\||\?\?|[+(,=\\?:]|\bor)$/;
-const JOINED_BEFORE = /^(?:\|\||\?\?|or\b|[+.?:])/;
-
-interface NamedValue {
-  key: string;
-  /** The value up to its first space or closing punctuation. */
-  value: string;
-  /** The value and what follows it on the line. */
-  rest: string;
-  password: boolean;
-  /** Assigned by `const`, `let`, `this.` and the like, where a bare word is an identifier. */
-  declared: boolean;
-  /** `key=value` without spaces: a shell word, a URL or a connection string more often than code. */
-  tight: boolean;
-}
-
-/** An unquoted value that a program names, declares or computes. */
-function readsAsCode({ key, value, rest, password, declared, tight }: NamedValue): boolean {
-  if (TYPE_WORD.test(rest) || CALL.test(rest)) return true;
-  if (/^\d/.test(value)) return !password && /^\d{1,4}$/.test(value);
-  if (declared) return true;
-  const parts = value.replace(/[!?]$/, "").split(/[!?]?\.|::|->/);
-  const wordy = parts.every((part) => NAME.test(part));
-  const last = parts.at(-1) ?? "";
-  const namesSecret = NAME.test(last) && (PASSWORD_KEY.test(last) || TOKEN_KEY.test(last));
-  if (DOTTED.test(value)) {
-    return CODE_ROOT.test(value) || namesSecret || (!password && wordy);
-  }
-  if (!/^[A-Za-z_$][\w$]*$/.test(value)) return false;
-  if (value.toLowerCase() === key.toLowerCase() && value !== value.toUpperCase()) return true;
-  const next = rest.slice(value.length);
-  if (/^[ \t]*(?:\|\||\?\?|&&)/.test(next)) return true;
-  const terminated = !tight && /^(?:[,;)}\]?](?=$|[\s,;)}\]])|[ \t]*[|&={}])/.test(next);
-  const compound = /[a-z][A-Z]/.test(value);
-  if (namesSecret && compound && (terminated || !password)) return true;
-  if (password || value.length > 24) return false;
-  return (
-    (namesSecret && value.includes("_")) ||
-    // A type name: `secret: SecretStore`.
-    (!tight && compound && wordy && /^[A-Z]/.test(value)) ||
-    // An identifier in an argument, property or statement: `token: value,`.
-    (terminated && wordy && !ENV_KEY.test(key)) ||
-    // A sentence: `token: the session token`.
-    (!tight && /^[a-z]+$/.test(value) && /^ [a-z(]/.test(next))
-  );
-}
-
-const isReference = (value: string): boolean => REFERENCE.exec(value)?.[0] === value;
-
-/**
- * The literal behind an environment lookup: `process.env.X || "literal"`, `getenv("X", "literal")`.
- * `after` skips what earlier lines said.
- */
-function fallbackLiteral(rest: string, after = 0): { from: number; to: number } | null {
-  for (const match of rest.matchAll(/(?:\|\||\?\?|\bor\b|,)[ \t]*(["'`])/g)) {
-    const from = match.index + match[0].length;
-    if (from <= after || match[1] === undefined) continue;
-    const lookup = rest.slice(0, match.index);
-    const comma = match[0].startsWith(",");
-    if (comma && !/env|config|setting|\.get\(/i.test(lookup)) return null;
-    const to = rest.indexOf(match[1], from);
-    // `secret: process.env.X, "timeout": 30`: outside a call the comma ends the value, and the string names the next property.
-    if (comma && openBrackets(lookup) <= 0 && to > 0 && /^[ \t]*:/.test(rest.slice(to + 1))) return null;
-    const literal = rest.slice(from, to < 0 ? rest.length : to);
-    if (literal.trim() === "" || literal.startsWith("[REDACTED:") || isReference(literal)) return null;
-    return { from, to: from + literal.length };
-  }
-  return null;
-}
-
-const openBrackets = (text: string): number => text.split(/[([{]/).length - text.split(/[)\]}]/).length;
+/** An object or a mapping: each key in it judges its own value. */
+const OBJECT = /^\{[ \t]*(?:$|\}(?![^\s,;)\]}])|["'`]?[\w.$-]+["'`]?[ \t]*(?::(?=$|[\s"'`{[])|=[ \t])|\.\.\.[a-z])/;
+const JOINED_AFTER = /(?:\|\||\?\?|&&|[+(,=\\?:|&]|\b(?:or|and))$/;
+const JOINED_BEFORE = /^(?:\|\|?|&&?|\?\?|(?:or|and)\b|\+(?=[ \t"'`])|[.?:])/;
+const TERMINATOR = /^[ \t]*[,;)\]}]/;
+/** `KEY = "a", "b"`: a list without brackets. */
+const MORE_VALUES = /^[ \t]*,[ \t]*[bfru]{0,2}(["'`])(?:\\.|(?!\1).)*\1[ \t]*(?:[,;)\]}]|$)/i;
+const COMMENT = /[ \t](?:#(?=[ \t!]|$)|\/\/|\/\*)/y;
+const QUOTE = /(\\*)("""|'''|```|["'`])/y;
+const TYPE_ARGUMENTS = /(?<=\w)<[\w\s,.|&[\]<>{}:?]{0,200}>/y;
+const REDACTION = /\[REDACTED:\w+\]/y;
 
 /** Whether a text goes on after its line: it ends in a backslash that is not escaped itself. */
 function endsInBackslash(text: string): boolean {
@@ -222,19 +193,6 @@ function openQuote(text: string, from: number, to: number, before: string | null
   return open;
 }
 
-/** The length of the shell word at the start of `text`. A word in quotes ends at `within`, spaces included. */
-function shellWord(text: string, within: string | null, quoted: boolean): number {
-  const close = within === null ? -1 : text.indexOf(within);
-  if (quoted && close >= 0) return close;
-  let end = 0;
-  while (end < text.length && text[end] !== within) {
-    SHELL_PART.lastIndex = end;
-    if (!SHELL_PART.test(text)) break;
-    end = SHELL_PART.lastIndex;
-  }
-  return end;
-}
-
 /** Where the text of a line starts, after its margin. */
 function textStart(line: string, { gutter, indent }: Margin): { from: number; indent: number } {
   const skipped = gutter ? (GUTTER.exec(line)?.[0].length ?? 0) : 0;
@@ -242,16 +200,8 @@ function textStart(line: string, { gutter, indent }: Margin): { from: number; in
   return { from: skipped + width, indent: width };
 }
 
-/** The index of the mark that closes a quoted text, or -1. */
-function closingMark(line: string, mark: string, from: number): number {
-  let to = line.indexOf(mark, from);
-  // Outside an escaped string, `\"` does not close the value.
-  while (mark.length === 1 && to > 0 && line[to - 1] === "\\" && line[to - 2] !== "\\") to = line.indexOf(mark, to + 1);
-  return to;
-}
-
 /** Reads the key that ends at `keyEnd`, or null when it names no secret. `at` is where its value starts. */
-function secretKey(line: string, keyStart: number, keyEnd: number, within: string | null): { key: SecretKey; at: number } | null {
+function secretKey(line: string, keyStart: number, keyEnd: number, within: string | null, config: boolean): { key: SecretKey; at: number } | null {
   let start = keyStart;
   // `\nDB_PASSWORD=x` inside a JSON-encoded string: the escape is not part of the key.
   const escaped = line[start - 1] === "\\" && /[nrt]/.test(line[start] ?? "");
@@ -264,13 +214,16 @@ function secretKey(line: string, keyStart: number, keyEnd: number, within: strin
   const env = ENV_KEY.test(key);
   if (!named && !env) return null;
 
-  OPERATOR.lastIndex = keyEnd;
-  const operator = OPERATOR.exec(line);
-  if (operator === null) return null;
-  const sign = operator[1]?.trim();
   const before = line.slice(Math.max(0, start - 400), start);
+  // `docker run -v $PWD:/app`: the folder, not a password.
+  if (key === "PWD" && before.endsWith("$")) return null;
   const leads = escaped || (start <= 400 && LINE_LEAD.test(before));
   const flag = /(?:^|\s)$/.test(before) && line.startsWith("--", start);
+  OPERATOR.lastIndex = keyEnd;
+  // `KEY==x` and `--token=>x` compare nothing: the value starts with the second sign.
+  const operator = /^=[=>]/.test(line.slice(keyEnd, keyEnd + 2)) && (flag || (leads && (env || config))) ? ["=", "="] : OPERATOR.exec(line);
+  if (operator?.[0] === undefined) return null;
+  const sign = operator[1]?.trim();
   if (sign === undefined && !flag) return null;
   // The second branch of `found ? "secret" : "secrets"` is not a mapping.
   if (sign === ":" && /\?[ \t]*["'`]$/.test(before)) return null;
@@ -280,14 +233,18 @@ function secretKey(line: string, keyStart: number, keyEnd: number, within: strin
   const number = GUTTER.exec(line.slice(0, Math.min(nameStart, 400)))?.[0].length;
   const gutter = number !== undefined;
   const front = line.slice(number ?? 0, nameStart);
+  const at = keyEnd + operator[0].length;
+  const open = within !== null && operator[0].includes(within) ? null : within;
+  // `"Found token:", token`: this quote closes the string that holds the key.
+  if (open !== null && line[at] === open && /^.[ \t]*(?:$|[,;)\]}](?=$|[\s,;)\]}])|\+[ \t])/.test(line.slice(at))) return null;
   const marks = /^[ \t+\-#/*>]*/.exec(front)?.[0] ?? "";
   return {
-    at: keyEnd + operator[0].length,
+    at,
     key: {
       key, password, named, env, sign, operator: operator[0], keyEnd, leads, flag, before,
-      within: within !== null && operator[0].includes(within) ? null : within,
+      config: config && open === null, within: open,
       kind: password ? "password" : named ? "token" : "env_value",
-      declared: sign !== undefined && /(?:^|[^=!])=$/.test(sign) && DECLARED.test(before),
+      declared: sign === ":=" || DECLARED.test(before),
       tight: operator[0] === "=",
       column: marks.length,
       margin: { gutter, indent: /[#/*>]/.test(marks) ? /^[ \t+\-#/*>]*/ : /^[+-]/.test(marks) ? /^[+-]?[ \t]*/ : /^[ \t]*/ },
@@ -295,236 +252,277 @@ function secretKey(line: string, keyStart: number, keyEnd: number, within: strin
   };
 }
 
-/**
- * What to hide of the value that starts at `at`, and how it goes on after the line. Only the first characters of a
- * value decide what it is, so one very long line costs no more than many short ones.
- */
-function judgeValue(
-  key: SecretKey, line: string, at: number, counts: { done: boolean }, outer: OpenValue | null, steps?: { left: number },
-): Judged {
-  const { sign, leads, password, named, env, flag, tight } = key;
-  const text = line.slice(at).trimEnd();
-  const rest = text.slice(0, 1_000);
-  const goesOn = (until: Until | null): OpenValue | null => (until === null ? outer : { key, until, counts, outer });
-  const hide = (from: number, to: number, until: Until | null = null, closing = ""): Judged => {
-    const open = goesOn(until);
-    if (WHOLE_REDACTION.test(text.slice(from, to))) return { spans: [], open };
-    return { spans: [{ start: at + from, end: at + to, text: `[REDACTED:${key.kind}]${closing}`, counts }], open };
-  };
-  const keep = (until: Until | null = null): Judged => ({ spans: [], open: goesOn(until) });
-  const comparison = sign !== undefined && /^(?:==|!=)/.test(sign);
-
-  if (sign === undefined && !(named && !FLAG_PROSE.test(rest))) return keep();
-  if (rest === "") return keep(sign === undefined || comparison || sign === "=>" ? null : { type: "next", list: false });
-  const redacted = /^(?:\\*["'`]{1,3})?(?:(?:Bearer|Basic)[ \t]+)?\[REDACTED:/i.test(rest);
-
-  /** How a value goes on that ends its line without a closing quote. */
-  const afterPlain = (): Until | null => {
-    const document = HERE_DOCUMENT.exec(rest)?.[1];
-    if (document !== undefined) return { type: "word", word: document };
-    // `--token x \` puts the next argument on the next line. `x\` goes on.
-    if (endsInBackslash(text) && ((leads && !flag) || /\S/.test(text.charAt(text.length - 2)))) return { type: "backslash" };
-    return leads && sign !== undefined ? { type: "indent" } : null;
-  };
-  const context: NamedValue = {
-    key: key.key, value: /^[^\s,;)}\]]*/.exec(rest)?.[0] ?? "", rest, password, declared: key.declared, tight,
-  };
-  /** Code shows its names; a literal behind a lookup is hidden, on this line or a later one. */
-  const code = (): Judged => {
-    const fallback = fallbackLiteral(rest);
-    const until: Until = { type: "code", said: rest, parts: false };
-    return fallback === null ? keep(until) : hide(fallback.from, fallback.to, until);
-  };
-
-  // An environment line keeps only its name: `export  X = 'a b' # c` becomes `export  X=[…]`.
-  if (env && leads && sign === "=" && !PLAIN_ENV_KEY.test(key.key) && !redacted) {
-    const literal = !/^["'`]/.test(rest);
-    if (!password && /^\d{1,4}[;,]?$/.test(rest)) return keep();
-    if (/^[{[(]$/.test(rest)) return keep(rest === "{" ? null : { type: "bracket", stack: rest });
-    if (isReference(rest.replace(/^(["'`])(.*)\1$/, "$2"))) return keep();
-    if (literal && readsAsCode({ ...context, password: true }) && !HERE_DOCUMENT.test(rest)) return code();
-    const quoted = literal ? null : quotedValue(key, line, at);
-    const until = quoted === null ? afterPlain() : quoted.until;
-    const hidden = hide(0, text.length, until);
-    const opening = until?.type === "mark" ? until.mark : "";
-    if (key.keyEnd !== null) for (const span of hidden.spans) Object.assign(span, { start: key.keyEnd, text: `=${opening}[REDACTED:env_value]` });
-    return hidden;
-  }
-
-  const quote = /^[bfru@$]{0,2}(\\*)["'`]/i.exec(rest);
-  // A key such as STRIPE_KEY names a secret in an environment, and a storage key in code.
-  if (!named) {
-    const quotedKey = /["'`]/.test(key.operator);
-    const yaml = leads && sign === ":" && !text.endsWith(",");
-    if (!(tight || (quotedKey && (quote !== null || rest.startsWith("["))) || yaml)) return keep();
-    if (/^["'`]?\d{1,6}["'`]?,?$/.test(rest)) return keep();
-  }
-  if (comparison && (quote === null || !password)) return keep();
-  if (sign === "=>" && (quote === null || !/["'`]/.test(key.operator))) return keep();
-
-  if (quote !== null) {
-    // `"Found token:", token`: this quote closes the string that holds the key.
-    if (/^["'`][ \t]*(?:[,;)\]}](?=$|[\s,;)\]}])|\+[ \t])/.test(rest)) return keep();
-    const { from, to, until, closing } = quotedValue(key, line, at);
-    const literal = text.slice(from, to);
-    if (literal.trim() === "" || isReference(literal) || TYPE_WORD.exec(literal)?.[0] === literal) return keep(until);
-    return hide(from, to, until, closing);
-  }
-
-  // In an encoded string only the first part is this value: `encodedValues` reads the rest.
-  if (redacted) return ENCODED.test(rest) ? keep() : hide(0, plainEnd(key, rest, text), afterPlain());
-  // A YAML block marker: the text follows on lines of its own. In text whose lines were joined it follows at once.
-  if (BLOCK_MARK.test(rest)) return keep(leads && sign === ":" ? { type: "indent" } : null);
-  const joined = /^[|>][+\d-]{0,2}[ \t]+/.exec(rest)?.[0].length ?? 0;
-  if (sign === ":" && joined > 0 && TYPE_WORD.test(rest.slice(joined))) return keep();
-  if (sign === ":" && joined > 0 && named) return hide(0, text.length, afterPlain());
-
-  const list = /^[[(]/.test(rest) ? bracketItems(key, line, at, "", counts, outer, steps) : null;
-  // An opening bracket, a JSX expression or nothing at all.
-  if (/^(?:[,;)\]}]|[{[(](?:$|[\s"'`{[(.)\]}]|[A-Za-z_$.]+[\s:)}\](,]))/.test(rest)) return list ?? keep();
-  const document = HERE_DOCUMENT.test(rest);
-  if (REFERENCE.test(rest) && !document) return keep();
-  const length = plainEnd(key, rest, text);
-  if (length === 0) return keep();
-  if (!(flag || /[?&]$/.test(key.before)) && !document && readsAsCode(context)) return code();
-  const plain = hide(0, length, afterPlain());
-  return list === null ? plain : { spans: [...plain.spans, ...list.spans], open: list.open ?? plain.open };
+/** The index of the mark that closes a quoted text, or -1. */
+function closingMark(line: string, mark: string, from: number): number {
+  let to = line.indexOf(mark, from);
+  // Outside an escaped string, `\"` does not close the value.
+  while (mark.length === 1 && to > 0 && line[to - 1] === "\\" && line[to - 2] !== "\\") to = line.indexOf(mark, to + 1);
+  return to;
 }
 
-/** The length of a value without quotes. */
-function plainEnd({ sign, leads, password, flag, tight, before, within }: SecretKey, rest: string, text: string): number {
-  // A value on its own line may hold spaces and punctuation, so it runs to the end.
-  if (leads && sign !== undefined && password) return text.length;
-  // The rest of a word whose first part is hidden already.
-  const hidden = /^(?:(?:Bearer|Basic)[ \t]+)?\[REDACTED:\w+\][^\s"'`,;&)}\]\\]*/i.exec(rest)?.[0];
-  if (hidden !== undefined && !(leads && sign !== undefined && within === null)) return hidden.length;
-  // A mapping or argument ends at its punctuation; a shell word or URL ends at a space.
-  const property = sign !== undefined && sign.endsWith(":") && !leads;
-  const inFlow = property && /[{[][^}\]]*$/.test(before);
-  const word = leads && sign !== undefined && within === null ? text
-    : inFlow ? (/^(?:\[REDACTED:\w+\]|[^,;)}\]])+/.exec(rest)?.[0].trimEnd() ?? "")
-      : (property ? /^(?:(?:Bearer|Basic)[ \t]+)?(?:\[REDACTED:\w+\]|[^\s,;)}\]])+/i : /^(?:(?:Bearer|Basic)[ \t]+)?\S+/i).exec(rest)?.[0] ?? "";
-  const shell = flag || tight || leads ? rest.slice(0, shellWord(rest, within, /["'`]$/.test(before))) : "";
-  const ends = (part: string) => part.replace(/(\[REDACTED:\w+\])?[\\"'`,;)}\]]*$/, "$1").length;
-  return Math.max(ends(word), ends(shell));
-}
-
-/**
- * The text inside the quotes that start at `at`, with the parts joined to it, as offsets from `at`. `closing` is the
- * mark that the hidden text needs when the last part ended in another way.
- */
-function quotedValue(key: SecretKey, line: string, at: number): { from: number; to: number; end: number; until: Until | null; closing: string } {
-  const opening = /^[bfru@$]{0,2}(\\*)("""|'''|```|["'`])/i.exec(line.slice(at, at + 40)) ?? ["", "", ""];
-  const length = line.trimEnd().length - at;
-  const from = opening[0].length;
-  let mark = `${opening[1] ?? ""}${opening[2] ?? ""}`;
-  // `""`, not the start of `"""`.
-  if (mark.length === 3 && !mark.startsWith("\\") && line.indexOf(mark, at + from) < 0 && /^["'`]*[,;)\]}]/.test(line.slice(at + from))) mark = mark.slice(0, 1);
-  // Only text that can hold line breaks stays open: a template, a long string, and a value that has its line for itself.
-  const goesOn = (last: string): Until | null =>
-    !last.startsWith("\\") && key.within === null && (key.leads || last.length === 3 || last === "`") ? { type: "mark", mark: last } : null;
-  const start = mark.length === 1 && opening[2]?.length === 3 ? from - 2 : from;
-  const close = closingMark(line, mark, at + start);
-  if (close < 0) return { from: start, to: length, end: length, until: goesOn(mark), closing: "" };
-  const after = joinedParts(key, line, close, mark);
-  return { from: start, to: after.to - at, end: after.end - at, until: after.unclosed === null ? after.until : goesOn(after.unclosed), closing: after.closing };
-}
-
-interface JoinedParts {
+/** The part of a line that belongs to a value. */
+interface Region {
+  /** Where the value starts, or goes on after the braces that were open before this line. */
+  from: number;
   to: number;
-  end: number;
-  /** The mark of a last part that is still open. */
-  unclosed: string | null;
-  until: Until | null;
-  closing: string;
+  /** The brackets that are open at `from`, and at the end. */
+  before: string;
+  stack: string;
+  mark: string | null;
+  /** The texts in quotes: `start` and `stop` are outside the quotes, `from` and `to` inside. */
+  literals: { start: number; from: number; to: number; stop: number }[];
 }
 
-/** Follows a closed string over the parts joined to it: `'a''b'`, `"a"b`, `"a" "b"`, `"a" + "b"`. */
-function joinedParts(key: SecretKey, line: string, close: number, mark: string): JoinedParts {
-  let to = close;
-  let end = close + mark.length;
-  let last = mark;
-  while (!mark.startsWith("\\") && mark !== key.within) {
-    const word = key.tight ? /^(?:\\.|\/(?!>)|[^\s"'`\\/,;&|<>()[\]{}])+/.exec(line.slice(end))?.[0].length ?? 0 : 0;
-    if (word > 0) {
-      end += word;
-      to = end;
-      last = "";
+const CLOSING: Record<string, string> = { "(": ")", "[": "]", "{": "}" };
+const OPENING: Record<string, string> = { ")": "(", "]": "[", "}": "{" };
+const lengthAt = (pattern: RegExp, line: string, index: number): number => {
+  pattern.lastIndex = index;
+  return pattern.exec(line)?.[0].length ?? 0;
+};
+
+/**
+ * Follows a value to its end: over what its brackets and quotes hold, up to the punctuation or the comment after it.
+ * With `word` it is one word of a command or an address, which ends at a space.
+ */
+function readRegion(line: string, at: number, open: { stack: string; mark: string | null }, { config, within }: SecretKey, word: boolean): Region {
+  const length = line.trimEnd().length;
+  const region: Region = { from: at, to: at, before: open.stack, stack: open.stack, mark: open.mark, literals: [] };
+  let inBraces = !config && open.stack.includes("}");
+  let index = at;
+  const quoted = (start: number, from: number, mark: string): void => {
+    const close = closingMark(line, mark, from);
+    region.mark = close < 0 ? mark : null;
+    index = close < 0 ? length : close + mark.length;
+    region.literals.push({ start, from, to: close < 0 ? length : close, stop: index });
+    region.to = index;
+  };
+  if (open.mark !== null) quoted(at, at, open.mark);
+  while (index < length) {
+    const character = line.charAt(index);
+    const { stack } = region;
+    if (character === within && index > at) break;
+    if (/\s/.test(character)) {
+      if (word && stack === "") break;
+      if (!(config && stack === "") && lengthAt(COMMENT, line, index) > 0) break;
+      index += 1;
       continue;
     }
-    const joint = /^(?:[ \t]*[+.])?[ \t]*[bfru]{0,2}("""|'''|["'`])/i.exec(line.slice(end));
-    if (joint?.[1] === undefined || joint[1] === key.within) break;
-    const from = end + joint[0].length;
-    const next = closingMark(line, joint[1], from);
-    if (next < 0) return { to: line.trimEnd().length, end: line.length, unclosed: joint[1], until: null, closing: joint[1] === mark ? "" : mark + joint[1] };
-    // `"a" "b": 1` is the next property.
-    if (/^[ \t]*:/.test(line.slice(next + joint[1].length))) break;
-    to = next;
-    last = joint[1];
-    end = next + last.length;
+    const redacted = lengthAt(REDACTION, line, index);
+    const types = lengthAt(TYPE_ARGUMENTS, line, index);
+    const quote = lengthAt(QUOTE, line, index);
+    const letters = /(?:^|[^\w])([bfru@$]{1,2})$/i.exec(line.slice(Math.max(at, index - 3), index))?.[1]?.length ?? 0;
+    if (types > 0) index += types;
+    else if (redacted > 0) {
+      region.literals.push({ start: index, from: index, to: index + redacted, stop: index + redacted });
+      index += redacted;
+    }
+    // An apostrophe inside a word is not a quote.
+    else if (quote > 0 && (word || character !== "'" || letters > 0 || index === at || !/\w/.test(line.charAt(index - 1)))) {
+      let mark = line.slice(index, index + quote);
+      // `""`, not the start of `"""`.
+      if (mark.length === 3 && !mark.startsWith("\\") && line.indexOf(mark, index + 3) < 0 && /^["'`]*[,;)\]}]/.test(line.slice(index + 3, index + 10))) mark = mark.slice(0, 1);
+      quoted(index - letters, index + mark.length, mark);
+      if (mark === within) break;
+      continue;
+    } else if (CLOSING[character] !== undefined) {
+      region.stack += CLOSING[character];
+      index += 1;
+    } else if (/[)\]}]/.test(character) && stack !== "") {
+      region.stack = stack.slice(0, -1);
+      index += 1;
+      if (inBraces && !region.stack.includes("}")) {
+        inBraces = false;
+        region.from = index;
+        region.before = region.stack;
+        region.literals = [];
+      }
+    } else if (stack === "" && (config ? /[,\]}]/ : /[,;)\]}]/).test(character)) {
+      // `def connect(password=None):` ends a word as well.
+      if (!word || /^[)\]}]+[ \t]*[:{][ \t]*$/.test(line.slice(index, index + 20))) break;
+      index += 1;
+      continue;
+    } else if (word && stack === "" && /^\/?>(?:$|[\s<])/.test(line.slice(index, index + 3)) && /["'}]/.test(line.charAt(index - 1))) break;
+    else index += character === "\\" ? 2 : 1;
+    region.to = Math.min(index, length);
   }
-  // `"a"b` and `"a"'b'` do not end in the mark that opened the value.
-  if (last !== mark) to = end;
-  const said = line.slice(end).trim();
-  const more = said === "" || JOINED_BEFORE.test(said);
-  return { to, end, unclosed: null, until: more ? { type: "code", said, parts: true } : null, closing: last === mark ? "" : mark };
+  if (inBraces) {
+    region.from = region.to;
+    region.literals = [];
+  }
+  return region;
 }
 
-/** The literals between brackets. Inside braces each key judges its own value. A backslash is encoded text: see `encodedValues`. */
-function bracketItems(
-  key: SecretKey, line: string, at: number, opened: string, counts: { done: boolean }, outer: OpenValue | null, steps = { left: Infinity },
-): Judged & { end: number } {
-  const spans: Span[] = [];
-  const open = (stack: string): OpenValue => ({ key, until: { type: "bracket", stack }, counts, outer });
-  const bare: NamedValue = { key: key.key, value: "", rest: "", password: false, declared: false, tight: false };
-  let stack = opened;
-  let index = at;
-  while (index < line.length) {
-    steps.left -= 1;
-    // Lists inside lists on one endless line: the rest of it is hidden without another look.
-    if (steps.left < 0) {
-      spans.push({ start: index, end: line.length, text: `[REDACTED:${key.kind}]`, counts });
-      return { spans, open: open(stack), end: line.length };
-    }
-    const part = line.slice(index);
-    const redacted = /^\[REDACTED:\w+\]/.exec(part)?.[0].length;
-    const quote = /^[bfru]{0,2}("""|'''|["'`])/i.exec(part);
-    const literal = !stack.endsWith("{");
-    if (redacted !== undefined) index += redacted;
-    else if (/^[[({]/.test(part)) {
-      stack += part[0];
-      index += 1;
-    } else if (/^[\])}]/.test(part)) {
-      stack = stack.slice(0, -1);
-      index += 1;
-      if (stack === "") return { spans, open: outer, end: index };
-    } else if (quote?.[1] !== undefined) {
-      const from = index + quote[0].length;
-      const close = closingMark(line, quote[1], from);
-      const to = close < 0 ? line.trimEnd().length : close;
-      const content = line.slice(from, to);
-      const names = /^[ \t]*:/.test(line.slice(to + quote[1].length)) || TYPE_WORD.exec(content)?.[0] === content;
-      if (literal && !names && content.trim() !== "" && !isReference(content)) {
-        spans.push({ start: from, end: to, text: `[REDACTED:${key.kind}]`, counts });
-      }
-      if (close < 0) {
-        const long = quote[1].length === 3 || quote[1] === "`" || (key.tight && key.leads);
-        return { spans, end: line.length, open: long && literal ? { key, until: { type: "mark", mark: quote[1] }, counts, outer: open(stack) } : open(stack) };
-      }
-      index = to + quote[1].length;
-    } else if (part.startsWith("\\")) return { spans, open: outer, end: index };
-    else if (/^(?:#|\/\/)/.test(part)) break;
-    else {
-      const word = /^[^\s,()[\]{}"'`]+/.exec(part)?.[0] ?? part[0] ?? "";
-      const after = line.slice(index + word.length);
-      const shell = key.tight && key.leads;
-      const hidden = literal && /[\w]/.test(word) && !/^\d{1,4}$/.test(word) && !word.endsWith(":") && !isReference(word) && !/^[ \t]*\(/.test(after) && !DOTTED.test(word)
-        && (shell || !readsAsCode({ ...bare, value: word, rest: `${word},` }));
-      if (hidden && stack !== "") spans.push({ start: index, end: index + word.length, text: `[REDACTED:${key.kind}]`, counts });
-      index += word.length;
-    }
+const isReference = (value: string): boolean => REFERENCE.test(value);
+const CONSTANT = /^(?:true|false|null)$/i;
+/** A text in quotes that says nothing: it is empty, a reference or hidden already. */
+const isBlank = (value: string, config: boolean): boolean =>
+  value.trim() === "" || isReference(value) || WHOLE_REDACTION.test(value) || (config ? CONSTANT : TYPE_WORD).test(value);
+
+/** The value with a sign in place of each text in quotes and each reference. */
+function withoutLiterals(line: string, { from, to, literals }: Region): string {
+  let text = "";
+  let copied = from;
+  for (const { start, stop } of literals) {
+    text += line.slice(copied, start) + LITERAL;
+    copied = stop;
   }
-  return { spans, open: stack === "" ? outer : open(stack), end: line.length };
+  return (text + line.slice(copied, to)).replace(REFERENCES, LITERAL).trim();
+}
+
+/** What stands between the operators of a text, or null when one of these parts is not an operand of code. */
+function operands(text: string, separator: RegExp): string[] | null {
+  const parts = ` ${text} `.split(separator).map((part) => part.trim());
+  // An operator can end a line, or start one.
+  const found = parts.filter((part, index) => part !== "" || (index > 0 && index < parts.length - 1));
+  return found.every((part) => OPERAND.test(part)) ? found : null;
+}
+
+/** Whether a value is made of names, types, calls and operators, from its first character to its last. */
+function isCode(value: string, key: SecretKey, terminated: boolean): boolean {
+  if (value.length > 1_000) return false;
+  // Go writes a list type as `[]byte`.
+  let code = value.replace(/\[\](?=\w)/g, "");
+  for (let before = ""; before !== code; ) {
+    before = code;
+    code = code.replace(BRACKETS, (match, ...found) => {
+      const offset = found[4] as number;
+      const content = (found.slice(0, 4) as (string | undefined)[]).find((part) => part !== undefined) ?? "";
+      // The arguments of a call, and what they hold, may name anything. A list says as much as a value does.
+      const free = /[\w!?.]$/.test(code.slice(0, offset)) || code.slice(0, offset).endsWith(GROUP) || /[([{]/.test(code.slice(0, offset))
+        || (found[0] !== undefined && /^\s*(?:=>|[:{])/.test(code.slice(offset + match.length)));
+      const parts = found[2] === undefined && content.includes(";") ? null : operands(content, INSIDE);
+      return parts?.every((part) => free || isName(part, key, false)) === true ? GROUP : "\0";
+    });
+  }
+  const parts = operands(code, TOP_LEVEL);
+  return parts !== null && parts.length > 0 && parts.every((part) => isName(part, key, terminated));
+}
+
+/** Whether one operand can be told from a password. A bare word can not, unless something around it says that it is code. */
+function isName(operand: string, { key, password, named, declared, tight }: SecretKey, terminated: boolean): boolean {
+  if (operand.includes(LITERAL) || operand.includes(GROUP)) return true;
+  const name = operand.replace(new RegExp(`^${PREFIX}`), "").replace(/[!?]+$/, "");
+  if (TYPE_WORD.test(name)) return true;
+  if (/^\d/.test(name)) return !password && (!named || terminated || declared);
+  const parts = name.split(/[!?]?\.|::|->/);
+  const last = parts.at(-1) ?? "";
+  const secret = PASSWORD_KEY.test(last) || TOKEN_KEY.test(last);
+  if (declared) return true;
+  if (parts.length > 1) return CODE_ROOT.test(name) || secret || (!password && terminated);
+  if (!terminated) return false;
+  if (name.toLowerCase() === key.toLowerCase() && name !== name.toUpperCase()) return true;
+  const compound = /[a-z][A-Z]/.test(name);
+  if (secret && compound && !(password && tight)) return true;
+  if (password || name.length > 24) return false;
+  return (secret && name.includes("_")) || (!tight && (!ENV_KEY.test(key) || (compound && /^[A-Z]/.test(name))));
+}
+
+/** Whether the rest of a line, after a value that has the line for itself, shows that the value has ended. */
+function endsValue(after: string, { config, operator }: SecretKey): boolean {
+  if (after === "") return true;
+  // The end of the object, or the next key of a JSON text.
+  if (config) return /^[\s)\]}]*,?[\s)\]}]*$/.test(after) || (/["']/.test(operator) && /^[\s)\]}]*,\s*(?:["'][^"']*["']\s*:|\{)/.test(after));
+  if (lengthAt(COMMENT, after, 0) > 0) return true;
+  if (!TERMINATOR.test(after) || after.length > 1_000 || MORE_VALUES.test(after)) return false;
+  const code = after.replace(/[ \t](?:\/\/|\/\*|#).*$/, "").replace(/(["'`])(?:\\.|(?!\1)[^\\])*\1/g, LITERAL).replace(REFERENCES, LITERAL);
+  return code.split(/[()[\]{},;]+/).every((part) => operands(part, AFTER) !== null);
+}
+
+/** What to hide of a region, or null when it has to be hidden whole. */
+function literalsOf(line: string, region: Region, key: SecretKey, { list, terminated }: { list: boolean; terminated: boolean }): Region["literals"] | null {
+  const { config } = key;
+  const value = withoutLiterals(line, region);
+  const plain = line.slice(region.from, region.to).trim();
+  const context = [...region.before].map((bracket, index) => `${index === 0 && list ? "" : "f"}${OPENING[bracket] ?? ""}`).join("");
+  const closing = [...region.stack].reverse().join("");
+  if (config) {
+    const words = context !== "" || list ? value.split(/[\s,[\](){}]+/) : [value];
+    if (!isReference(plain) && !words.every((word) => word === "" || word === LITERAL || CONSTANT.test(word))) return null;
+  } else if (!isReference(plain) && !PLACEHOLDER.test(plain) && !isCode(context + value + closing, key, terminated)) return null;
+  return region.literals.filter(({ start, from, to }) => {
+    const literal = line.slice(from, to);
+    const before = line.slice(Math.max(0, start - 40), start);
+    const name = !config && ((LOOKUP.test(before) && LOOKUP_NAME.test(literal)) || (CALLED_WITH.test(before) && ARGUMENT_NAME.test(literal)));
+    return !name && !isBlank(literal, config);
+  });
+}
+
+/** How much text without a space goes on behind a value that is not code. The next key does not belong to it. */
+function restOfWord(line: string, from: number, within: string | null): number {
+  if (/^,["'`]?[\w$.-]+["'`]?[:=]/.test(line.slice(from, from + 100))) return 0;
+  const word = /^\S*/.exec(line.slice(from))?.[0] ?? "";
+  return (within === null ? word : (word.split(within, 1)[0] ?? "")).replace(/[,;)\]}"'`]+$/, "").length;
+}
+
+/** What to hide of the value that starts at `at`, and how it goes on after the line. */
+function judgeValue(key: SecretKey, line: string, at: number, counts: { done: boolean }, outer: OpenValue | null): Judged {
+  const { sign, leads, password, named, env, flag, tight, within, config } = key;
+  const text = line.slice(at).trimEnd();
+  const comparison = sign !== undefined && /^(?:==|!=)/.test(sign);
+  const quote = /^[bfru@$]{0,2}\\*["'`]/i.test(text);
+  const quotedKey = /["'`]/.test(key.operator);
+  const lineOwned = leads && sign !== undefined && within === null;
+  // An environment line keeps only its name: `export  X = 'a b' # c` becomes `export  X=[…]`.
+  const envLine = env && leads && sign === "=" && !PLAIN_ENV_KEY.test(key.key);
+  const goesOn = (until: Until | null): OpenValue | null => (until === null ? outer : { key, until, counts, outer });
+  const keep = (until: Until | null = null): Judged => ({ spans: [], open: goesOn(until) });
+  const hide = (from: number, to: number, until: Until | null, opening = ""): Judged => {
+    const start = envLine && key.keyEnd !== null ? key.keyEnd : at + from;
+    if (WHOLE_REDACTION.test(text.slice(from, to))) return keep(until);
+    return { spans: [{ start, end: at + to, text: start < at + from ? `=${opening}[REDACTED:env_value]` : `[REDACTED:${key.kind}]`, counts }], open: goesOn(until) };
+  };
+
+  if (sign === undefined && !(named && !FLAG_PROSE.test(text))) return keep();
+  if (text === "") return keep(sign === undefined || comparison || sign === "=>" ? null : { type: "next", list: false });
+  if (comparison && !(quote && password)) return keep();
+  if (sign === "=>" && !(quote && quotedKey)) return keep();
+  // A key such as STRIPE_KEY names a secret in an environment, and a storage key in code.
+  if (!named && !config) {
+    if (!(envLine || tight || (quotedKey && (quote || text.startsWith("["))) || (leads && sign === ":" && !text.endsWith(",")))) return keep();
+    if (/^(["'`]?)\d{1,4}\1[;,]?$/.test(text)) return keep();
+  }
+  if (BLOCK_MARK.test(text)) return keep(leads && sign === ":" ? { type: "indent" } : null);
+  if (OBJECT.test(text)) return keep();
+  const document = quote ? undefined : HERE_DOCUMENT.exec(text.slice(0, 1_000))?.[1];
+  if (document !== undefined) return hide(0, text.length, { type: "word", word: document });
+
+  const argument = flag || comparison || /[?&]$/.test(key.before);
+  const word = argument || (tight && !(config && leads));
+  const region = readRegion(line, at, { stack: "", mark: null }, key, word);
+  const { stack, mark, to } = region;
+  // A line can hold thousands of values, so what follows one of them is not read to its end.
+  const after = line.slice(to, to + 1_001).trimEnd();
+  // `x}y` and `x;y`: punctuation with text right behind it is part of the value. Code can have `token=x;y=1`.
+  const glued = (to === at ? /^[,;)\]}]+[\w$@#%^~\\/]/ : tight ? /^[)\]}]+[\w$@#%^~\\/]/ : /^[;)\]}]+[\w$@#%^~\\/]/).test(after);
+  if (to === at && !glued && !(lineOwned && /[^\s,;)\]}]/.test(text))) return keep();
+  const value = line.slice(at, to);
+  const terminated = TERMINATOR.test(after);
+  const single = region.literals.length === 1 && region.literals[0]?.start === at && region.literals[0].stop === to;
+  const list = /^[[(]/.test(value);
+  const joined = JOINED_AFTER.test(value) || /[{[]$/.test(value);
+  const literals = single || (argument ? isReference(value) || PLACEHOLDER.test(value) : stack === "" || joined) ? literalsOf(line, region, key, { list, terminated }) : null;
+  const safe = literals !== null && to > at && !glued && (!lineOwned || (single && !config && !MORE_VALUES.test(after)) || endsValue(after, key));
+  let whole = lineOwned && !safe ? text.length : to - at;
+  // A value that is not code goes on behind punctuation with no space after it: `x;y z`.
+  for (let rest = safe || lineOwned ? 0 : restOfWord(line, to, within); rest > 0; rest = restOfWord(line, at + whole, within)) {
+    whole = readRegion(line, at + whole + rest, { stack: "", mark: null }, key, word).to - at;
+  }
+
+  let until: Until | null = null;
+  const unfinished = { type: "value" as const, stack, mark: null, list, more: !config && joined, hidden: !safe, plain: false };
+  if (within !== null || comparison) until = null;
+  else if (mark !== null) {
+    // Only text that can hold line breaks stays open: a template, a long string, and a value that has its line for itself.
+    if (!mark.startsWith("\\") && (leads || mark.length === 3 || mark === "`")) until = { ...unfinished, mark };
+  } else if (endsInBackslash(text) && whole === text.length) until = { type: "backslash" };
+  else if (sign !== undefined && stack !== "" && (safe || list || joined)) until = unfinished;
+  else if (sign !== undefined && stack === "" && (safe ? !terminated : lineOwned)) until = { ...unfinished, plain: lineOwned && !quote };
+  if (!safe || (envLine && single && literals.length > 0)) {
+    // The mark of a quote that stays open is kept: without it the next lines would read as text.
+    const first = region.literals[0];
+    return hide(mark !== null && first?.start === at && line.slice(at, first.from).endsWith(mark) ? first.from - at : 0, whole, until, mark ?? "");
+  }
+  return { spans: literals.map(({ from, to: end }) => ({ start: from, end, text: `[REDACTED:${key.kind}]`, counts })), open: goesOn(until) };
 }
 
 /** How much of `line` belongs to an open value. Null when the value ended before it. `end` is where other text starts. */
@@ -533,69 +531,62 @@ function continueValue(open: OpenValue, line: string): (Judged & { end: number }
   const { from, indent } = textStart(line, key.margin);
   const length = line.trimEnd().length;
   const blank = from >= length;
-  const all = (next: OpenValue | null): Judged & { end: number } => ({
-    spans: blank ? [] : [{ start: from, end: length, text: `[REDACTED:${key.kind}]`, counts }],
-    open: next,
-    end: line.length,
-  });
+  const hidden = (start: number, end: number): Span[] => (start >= end ? [] : [{ start, end, text: `[REDACTED:${key.kind}]`, counts }]);
+  const all = (next: OpenValue | null): Judged & { end: number } => ({ spans: hidden(from, length), open: next, end: line.length });
   switch (until.type) {
     case "indent":
       return blank || indent > key.column ? all(open) : null;
     case "backslash":
       if (key.flag || !key.leads) {
         // Only the rest of the word belongs to an argument.
-        const word = /[ \t]/.test(line.slice(from - indent, from)) ? 0 : shellWord(line.slice(from, length), null, false);
-        if (word === 0) return null;
-        if (from + word < length) return { spans: [{ start: from, end: from + word, text: `[REDACTED:${key.kind}]`, counts }], open: outer, end: from + word };
+        const { to } = readRegion(line, from, { stack: "", mark: null }, key, true);
+        if (to === from || /[ \t]/.test(line.slice(from - indent, from))) return null;
+        if (to < length) return { spans: hidden(from, to), open: outer, end: to };
       }
       return all(endsInBackslash(line.trimEnd()) ? open : outer);
     case "word":
       return new RegExp(String.raw`^${until.word}\b[\s;,)"'\x60]*$`).test(line.slice(from)) ? { spans: [], open: outer, end: line.length } : all(open);
-    case "mark": {
-      const close = closingMark(line, until.mark, 0);
-      if (close < 0) return all(open);
-      const after = joinedParts(key, line, close, until.mark);
-      const to = after.to;
-      const next = after.unclosed !== null ? { ...open, until: { type: "mark" as const, mark: after.unclosed } } : after.until === null ? outer : { ...open, until: after.until };
-      const start = Math.min(from, to);
-      const hidden = line.slice(start, to).trim();
-      return { spans: hidden === "" ? [] : [{ start, end: to, text: `[REDACTED:${key.kind}]${after.closing}`, counts }], open: next, end: after.end };
-    }
-    case "bracket":
-      return bracketItems(key, line, from, until.stack, counts, outer);
     case "next": {
       if (blank) return { spans: [], open, end: line.length };
       const item = /^-[ \t]+/.exec(line.slice(from))?.[0].length ?? 0;
       const value = from + item;
-      if (item > 0 ? indent < key.column : until.list || !(indent > key.column || /^["'`]/.test(line.slice(from)))) return null;
-      if (item === 0 && /^[}\])]/.test(line.slice(from))) return null;
+      const quote = /^["'`]/.test(line.slice(from));
+      if (item > 0 ? indent < key.column : until.list || !(indent > key.column || quote)) return null;
+      // `if token:` has code below it, and no value.
+      if (item === 0 && (/^[}\])]/.test(line.slice(from)) || (key.sign === ":" && !key.leads && !quote))) return null;
       if (MAPPING.test(line.slice(value))) return item > 0 ? { spans: [], open, end: value } : null;
       const list: OpenValue | null = item > 0 ? { ...open, until: { type: "next", list: true } } : outer;
       return { ...judgeValue({ ...key, keyEnd: null }, line, value, item > 0 ? { done: false } : counts, list), end: line.length };
     }
-    case "code": {
+    case "value": {
+      if (blank) return { spans: [], open, end: line.length };
       const text = line.slice(from, length);
-      const before = until.said.length;
-      // `"a"` on one line and `"b"` on the next are one string in C and Python.
-      const adjacent = until.parts && until.said === "" && indent > key.column && /^[bfru]{0,2}(["'`]).*\1[ \t]*(?![ \t]*[:=])/i.test(text);
-      if (blank || before > 1_000 || !(adjacent || JOINED_BEFORE.test(text) || JOINED_AFTER.test(until.said) || openBrackets(until.said) > 0)) return null;
-      const said = `${until.said} ${text}`;
-      const next: OpenValue = { ...open, until: { ...until, said } };
-      const literal = fallbackLiteral(said, before);
-      const part = until.parts ? /^(?:\|\||\?\?|or\b|[+.])?[ \t]*(?=[bfru]{0,2}["'`])/i.exec(text)?.[0].length : undefined;
-      if (part === undefined && literal === null) return { spans: [], open: next, end: from };
-      const at = from + (part ?? (literal?.from ?? 0) - before - 2);
-      const quoted = quotedValue(key, line, at);
-      const content = line.slice(at + quoted.from, at + quoted.to);
-      const spans = content.trim() === "" || isReference(content) ? []
-        : [{ start: at + quoted.from, end: at + quoted.to, text: `[REDACTED:${key.kind}]${quoted.closing}`, counts }];
-      const goesOn = quoted.until?.type === "mark" ? quoted.until : { ...until, said };
-      return { spans, open: { ...open, until: goesOn }, end: at + quoted.end };
+      if (until.stack === "" && until.mark === null) {
+        if (until.plain && until.hidden) return indent > key.column ? all(open) : null;
+        // `"a"` on one line and `"b"` on the next are one string in C and Python.
+        const adjacent = indent > key.column && /^[bfru]{0,2}(["'`]).*\1[ \t]*(?![ \t]*[:=])/i.test(text);
+        if (key.config || !(until.more || adjacent || JOINED_BEFORE.test(text))) return until.plain && indent > key.column ? all(open) : null;
+      }
+      const region = readRegion(line, from, until, key, key.tight && !(key.config && key.leads));
+      const terminated = TERMINATOR.test(line.slice(region.to));
+      const literals = until.hidden ? null : literalsOf(line, region, key, { list: until.list, terminated });
+      const value = line.slice(region.from, region.to);
+      const spans = literals?.flatMap((literal) => hidden(literal.from, literal.to)) ?? [];
+      if (literals === null) {
+        // The quote that was open closes here, and its mark is kept as well.
+        const first = until.mark === null ? undefined : region.literals[0];
+        const rest = first === undefined ? region.from : first.stop;
+        if (first !== undefined) spans.push(...hidden(first.from, first.to));
+        if (/[^\s)\]},;]/.test(line.slice(rest, region.to))) spans.push(...hidden(rest + line.slice(rest).search(/\S/), region.to));
+      }
+      const ended = region.stack === "" && region.mark === null && terminated;
+      const next: Until = { ...until, stack: region.stack, mark: region.mark, more: !key.config && JOINED_AFTER.test(value), hidden: literals === null };
+      return { spans, open: ended ? outer : { ...open, until: next }, end: region.from === region.to ? from : region.to };
     }
   }
 }
 
-function scanLine(line: string, before: OpenValue | null): Judged {
+function scanLine(line: string, before: OpenValue | null, config: boolean): Judged {
   const spans: Span[] = [];
   let open = before;
   let end = 0;
@@ -610,29 +601,38 @@ function scanLine(line: string, before: OpenValue | null): Judged {
     end = found.end;
     break;
   }
+  const encoded = line.includes("\\") ? encodedStrings(line) : [];
+  for (const span of encodedValues(encoded)) spans.push(span);
   let quote: string | null = null;
   let read = 0;
-  const steps = { left: 4 * line.length + 1_000 };
   NAMED.lastIndex = 0;
   for (let match = NAMED.exec(line); match !== null; match = NAMED.exec(line)) {
     quote = openQuote(line, read, match.index, quote);
     read = match.index;
-    const found = secretKey(line, match.index, match.index + match[0].length, quote);
+    // `encodedValues` reads a string with escapes, as the text it holds.
+    while ((encoded[0]?.to ?? Infinity) <= match.index) encoded.shift();
+    if (quote === '"' && (encoded[0]?.from ?? Infinity) <= match.index) continue;
+    const found = secretKey(line, match.index, match.index + match[0].length, quote, config);
     if (found === null) continue;
-    const judged = judgeValue(found.key, line, found.at, { done: false }, null, steps);
+    const judged = judgeValue(found.key, line, found.at, { done: false }, null);
     for (const span of judged.spans) spans.push(span);
     if (judged.open !== null && match.index >= end) open = judged.open;
     const last = judged.spans.at(-1);
-    if (last !== undefined && judged.open?.until.type !== "bracket") NAMED.lastIndex = Math.max(NAMED.lastIndex, last.end);
+    if (last !== undefined) NAMED.lastIndex = Math.max(NAMED.lastIndex, last.end);
   }
-  return { spans: line.includes("\\") ? [...spans, ...encodedValues(line)] : spans, open };
+  return { spans, open };
+}
+
+/** The parts of a line between quotes that hold an escaped line break or quote. */
+function encodedStrings(line: string): { from: number; to: number; string: string }[] {
+  return [...line.matchAll(/(?:\\.|[^"\\])+/g)].map(({ 0: string, index }) => ({ from: index, to: index + string.length, string }))
+    .filter(({ string }) => ENCODED.test(string));
 }
 
 /** The values inside encoded strings, which are read as the text they hold: `"config": "password: |\\n  x"`. */
-function encodedValues(line: string): Span[] {
+function encodedValues(strings: ReturnType<typeof encodedStrings>): Span[] {
   const spans: Span[] = [];
-  for (const { 0: string, index } of line.matchAll(/(?:\\.|[^"\\])+/g)) {
-    if (!ENCODED.test(string)) continue;
+  for (const { string, from: index } of strings) {
     let text = "";
     const at: number[] = [];
     for (const { 0: unit, index: offset } of string.matchAll(/\\?[^]/g)) {
@@ -644,7 +644,7 @@ function encodedValues(line: string): Span[] {
     let open: OpenValue | null = null;
     let from = 0;
     for (const part of text.split("\n")) {
-      const found = scanLine(part, open);
+      const found = scanLine(part, open, false);
       open = found.open;
       for (const span of found.spans) {
         spans.push({ ...span, start: at[from + span.start] ?? 0, end: at[from + span.end] ?? 0, text: span.text.replace(/["\\]/g, "\\$&") });
@@ -681,6 +681,12 @@ function applySpans(line: string, spans: Span[]): RedactionResult {
  */
 export class NamedValueRedactor {
   private readonly open: { old: OpenValue | null; new: OpenValue | null } = { old: null, new: null };
+  private readonly config: boolean;
+
+  /** `file` names the file that the lines are from. Without it they are read as text that can hold code. */
+  constructor(file?: string) {
+    this.config = file !== undefined && CONFIG_FILE.test(file);
+  }
 
   /** The next line is not the one after the last line. */
   reset(): void {
@@ -691,12 +697,12 @@ export class NamedValueRedactor {
   redact(line: string, side: "+" | "-" | " " = " "): RedactionResult {
     const { open } = this;
     if (side !== " " || open.old === open.new) {
-      const { spans, open: next } = scanLine(line, side === "-" ? open.old : open.new);
+      const { spans, open: next } = scanLine(line, side === "-" ? open.old : open.new, this.config);
       if (side !== "+") open.old = next;
       if (side !== "-") open.new = next;
       return applySpans(line, spans);
     }
-    const [old, fresh] = [scanLine(line, open.old), scanLine(line, open.new)];
+    const [old, fresh] = [scanLine(line, open.old, this.config), scanLine(line, open.new, this.config)];
     open.old = old.open;
     open.new = fresh.open;
     return applySpans(line, [...old.spans, ...fresh.spans]);

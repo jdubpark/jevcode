@@ -124,9 +124,10 @@ function redactShapes(input: string): RedactionResult {
   return { text, count };
 }
 
-export function redactText(input: string): RedactionResult {
+/** `file` names the file that the text is from. In a configuration file an unquoted value is never taken for code. */
+export function redactText(input: string, file?: string): RedactionResult {
   const shaped = redactShapes(input);
-  const values = new NamedValueRedactor();
+  const values = new NamedValueRedactor(file);
   let count = shaped.count;
   let inHunk = false;
   const redact = (line: string, side?: Side): string => {
@@ -262,7 +263,7 @@ interface RedactedDiff {
  * Stops once the output passes `stopAfterBytes` UTF-8 bytes, because the cap
  * keeps no more; a 2 MiB lockfile diff costs about as much as a 32 KiB one.
  */
-function redactDiffLines(diff: string, stopAfterBytes: number): RedactedDiff {
+function redactDiffLines(file: string, diff: string, stopAfterBytes: number): RedactedDiff {
   const out: string[] = [];
   const redactionEnds: number[] = [];
   let outLength = 0;
@@ -270,7 +271,7 @@ function redactDiffLines(diff: string, stopAfterBytes: number): RedactedDiff {
   // header: before the first "@@" of a file; hunk: inside a hunk body while
   // its line counts last; after: past a hunk body.
   let state: "header" | "hunk" | "after" = "header";
-  const values = new NamedValueRedactor();
+  const values = new NamedValueRedactor(file);
   const redactLine = (line: string, side?: Side): RedactionResult => {
     const shaped = redactShapes(line);
     const named = values.redact(shaped.text, side);
@@ -428,7 +429,7 @@ export function prepareDiffForStorage(file: string, rawDiff: string): GitHunkDif
   if (isSecretPath(file)) {
     return { hash, bytes, truncated: false, redactions: 0, withheld: "secret_path" };
   }
-  const redacted = redactDiffLines(rawDiff, DIFF_TEXT_CAP_BYTES);
+  const redacted = redactDiffLines(file, rawDiff, DIFF_TEXT_CAP_BYTES);
   const capped = capDiffText(redacted.text);
   const kept = capped.text.length;
   return {

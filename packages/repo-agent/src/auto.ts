@@ -62,8 +62,8 @@ async function saveAutoState(directory: string, repo: string, state: AutoState):
   await rename(`${target}.${process.pid}.tmp`, target);
 }
 
-/** A run renews its lock, so this only bounds how long a dead or suspended run keeps others out. */
-const LOCK_MS = 5 * 60_000;
+/** Where the lock is a lease, its owner renews it, so this only bounds how long a dead or suspended run keeps others out. */
+const LEASE_MS = 5 * 60_000;
 
 interface CheckoutLock extends Lock {
   /** Ends a pass. True when a trigger arrived meanwhile: the lock is kept (or taken again) for one more pass. */
@@ -76,7 +76,7 @@ async function acquire(directory: string, repo: string): Promise<CheckoutLock | 
   const file = `${autoBase(directory, repo)}.auto.lock`;
   const pending = `${autoBase(directory, repo)}.pending`;
   const takeMarker = () => rm(pending).then(() => true, () => false);
-  const first = await acquireLock(file, LOCK_MS);
+  const first = await acquireLock(file, LEASE_MS);
   if (first === null) {
     await writeFile(pending, "", { mode: 0o600 });
     return null;
@@ -85,12 +85,12 @@ async function acquire(directory: string, repo: string): Promise<CheckoutLock | 
   return {
     held: () => lock.held(), get lost() { return lock.lost; }, release: () => lock.release(),
     async again() {
-      // A lock that expired is given up first, because another run may have taken it.
+      // A lock that was lost is given up first, because another run has it.
       if (await lock.held() && await takeMarker()) return true;
       await lock.release();
       // A marker left between the check and the release would otherwise be lost.
       if (await stat(pending).then(() => false, () => true)) return false;
-      const next = await acquireLock(file, LOCK_MS);
+      const next = await acquireLock(file, LEASE_MS);
       if (next === null) return false;
       lock = next;
       await takeMarker();
@@ -99,13 +99,13 @@ async function acquire(directory: string, repo: string): Promise<CheckoutLock | 
   };
 }
 
-/** HEAD, status and the size/mtime of dirty paths: detects "nothing changed" without scanning the repository. */
+/** HEAD, status and the size, mtime and executable bit of dirty paths: detects "nothing changed" without scanning the repository. */
 async function quickKey(repo: string): Promise<string> {
   const head = await git(repo, ["rev-parse", "--verify", "HEAD"]).catch(() => "");
   const status = await git(repo, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
   const stats = await Promise.all(status.split("\0").filter((entry) => entry.length > 3).map(async (entry) => {
     const info = await lstat(path.join(repo, entry.slice(3))).catch(() => null);
-    return info ? `${entry}:${info.size}:${info.mtimeMs}` : entry;
+    return info ? `${entry}:${info.size}:${info.mtimeMs}${info.isFile() && info.mode & 0o100 ? ":x" : ""}` : entry;
   }));
   return hash(head + "\0" + stats.join("\0"));
 }
@@ -143,7 +143,7 @@ async function changesSinceBrief(repo: string, checkpoint: Checkpoint, changed: 
     const before = checkpoint.snapshot?.[file] ?? (checkpoint.head ? await git(repo, ["show", `${checkpoint.head}:${file}`]).catch(() => "") : "");
     const after = await readSource(repo, file);
     if (after === null || before.includes("\0")) continue;
-    const delta = lineChanges(clean(before), clean(after));
+    const delta = lineChanges(clean(before, file), clean(after, file));
     out.push({ path: file, added: delta.added.length, removed: delta.removed.length, lines: [...delta.added.slice(0, 4).map((line) => `+ ${line.trim()}`), ...delta.removed.slice(0, 4).map((line) => `- ${line.trim()}`)] });
   }
   for (const file of removed.slice(0, Math.max(0, 8 - out.length))) out.push({ path: file, added: 0, removed: (checkpoint.snapshot?.[file] ?? "").split("\n").length, lines: [] });
@@ -307,7 +307,7 @@ async function evaluate(options: AutoOptions, repo: string, directory: string, n
   // A new worktree starts from its repository's newest brief.
   const checkpoint = own ?? await inheritCheckpoint(directory, context, { sameBase: options.base !== undefined });
   brief = checkpoint?.generatedAt ?? null;
-  /** The last check before a brief is stored or kept. Returns the quickKey of the checkout that it holds for. */
+  /** The last checks before a brief is stored. Returns the quickKey of the checkout that they hold for. */
   const assertCurrent = async (): Promise<string> => {
     // The key is read first: an unchanged context then describes the checkout that the key names.
     const current = await quickKey(repo);
@@ -319,9 +319,8 @@ async function evaluate(options: AutoOptions, repo: string, directory: string, n
   /** Skips with the brief that was weighed. One from another worktree is stored here first, so that `jevcode show` works. */
   const keep = async (...skipped: Parameters<typeof skip>): Promise<AutoOutcome> => {
     if (own === null && checkpoint !== null && !options.dryRun) {
-      try { await assertCurrent(); }
+      try { await saveCheckpoint(directory, repo, async () => { await assertCurrent(); return checkpoint; }); }
       catch (error) { return { action: "failed", reason: clean(error instanceof Error ? error.message : String(error)) }; }
-      await saveCheckpoint(directory, checkpoint);
     }
     const reason = ended();
     return reason === null ? skip(...skipped) : { action: "failed", reason };
@@ -398,10 +397,13 @@ async function evaluate(options: AutoOptions, repo: string, directory: string, n
       judge: options.judge, verifyThreshold: tuning.verifyThreshold, carry: update ? { previous: checkpoint.brief, stale } : undefined, spent, log: options.log,
     });
     const written = await checkpointOf(context, result.brief);
-    // The claim check ran after the last freshness check.
-    const published = await assertCurrent();
-    if (signal.aborted) throw new Error(CANCELLED);
-    await saveCheckpoint(directory, { ...written, checkoutKey: published });
+    let published = key;
+    await saveCheckpoint(directory, repo, async () => {
+      published = await assertCurrent();
+      // The watcher may have stopped the run as well.
+      if (signal.aborted) throw new Error(CANCELLED);
+      return { ...written, checkoutKey: published };
+    });
     const total = judgment.usage && result.jevUsage ? { input: judgment.usage.input + result.jevUsage.input, output: judgment.usage.output + result.jevUsage.output } : judgment.usage ?? result.jevUsage;
     brief = context.generatedAt;
     await record(run({ ok: true, writer: result.writer, model: result.model, attempts: result.attempts, writerUsage: foldWriterUsage(result.writerUsage), jevUsage: total, churn: churn(checkpoint?.brief ?? null, result.brief, update ? stale : undefined), weakClaims: result.weakClaims, removedClaims: result.removedClaims, unsupportedAtDefault: result.unsupportedAtDefault, removed: result.removed }));

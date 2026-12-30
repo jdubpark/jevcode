@@ -155,7 +155,7 @@ async function excerpt(ref: Citation, context: RepoContext, sources: Map<string,
   const lines = ref.source.startsWith("patch:")
     ? context.patches.find((entry) => entry.source === ref.source)?.text.split("\n") ?? []
     : await (async () => {
-      if (!sources.has(ref.source)) sources.set(ref.source, cleanLines(await readSource(context.repo, ref.source) ?? ""));
+      if (!sources.has(ref.source)) sources.set(ref.source, cleanLines(await readSource(context.repo, ref.source) ?? "", ref.source));
       return sources.get(ref.source) ?? [];
     })();
   return clip(lines.slice(Math.max(0, ref.line - 3), ref.line + 2).join("\n"), 500);
