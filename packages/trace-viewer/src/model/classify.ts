@@ -42,12 +42,13 @@ export function runKey(step: Step): string {
 }
 
 /**
- * Whether a run takes the place of the earlier result of its command. Only a settled one does: it failed, or it
- * passed and has a test result if the earlier run had one. A run that is still going, was cut off or ran no test
- * changes nothing.
+ * Whether a run takes the place of the earlier result of its command. Only a settled one does, so one that is still
+ * going, was cut off or ran no test changes nothing. A settled one without a test result says nothing about tests
+ * that ran before it, except that they no longer pass when it failed.
  */
 export function replacesRun(run: Step, earlier: Step | undefined): boolean {
-  return run.status === "failed" || (run.status === "ok" && (run.tests !== undefined || earlier?.tests === undefined));
+  if (run.status !== "failed" && run.status !== "ok") return false;
+  return run.tests !== undefined || earlier?.tests === undefined || (run.status === "failed" && earlier.status === "ok");
 }
 
 /** Equal, or one path ends with the other at a segment boundary (a runner may report absolute paths). */

@@ -214,7 +214,9 @@ describe("failing_tests", () => {
       expect(findingsOf(session, "failing_tests")).toMatchObject([{ severity: "critical" }]);
       expect(findingsOf(session, "claim_contradicted")).toHaveLength(1);
     }
-    // It ends without an error, but no test result was read.
+    // It ends with an error, and the next run without one, but no test result was read from either.
+    b.agent({ type: "command_completed", command: "pnpm test", exitCode: 1, stdout: "", stderr: "" });
+    b.agent({ type: "command_started", command: "pnpm test" });
     b.agent({ type: "command_completed", command: "pnpm test", exitCode: 0, stdout: "", stderr: "" });
     claim();
     expect(findingsOf(fold(b), "failing_tests")).toMatchObject([{ severity: "critical" }]);
