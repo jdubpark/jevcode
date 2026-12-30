@@ -1,5 +1,8 @@
-import { realpath } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { createReadStream } from "node:fs";
+import { lstat, readlink, realpath } from "node:fs/promises";
 import path from "node:path";
+import { pipeline } from "node:stream/promises";
 import { aggregateComponentEdges, componentize, componentOf, isTestPath } from "@jevcode/codebase-map";
 import { scanRepo } from "@jevcode/codebase-map/node";
 import { createImportExtractor, languageForPath, resolveSpecifier } from "@jevcode/evidence-engine";
@@ -27,6 +30,8 @@ export interface RepoContext {
   edges: { from: string; to: string; count: number; examples: string[] }[];
   changed: string[];
   patches: { source: string; path: string; text: string; truncated: boolean }[];
+  /** What each patched path held right before its patch was read. The scan leaves out large files and deleted ones. */
+  quoted: Record<string, string | null>;
   documents: { path: string; text: string }[];
   activity: ActivityLog[];
   focus: string[];
@@ -92,9 +97,11 @@ export async function collectRepository(options: CollectOptions): Promise<RepoCo
   const selected = [...changed].sort((a, b) => Number(focus.some((p) => b === p || b.startsWith(p + "/"))) - Number(focus.some((p) => a === p || a.startsWith(p + "/"))));
   const untrackedSet = new Set(untracked.split("\0").filter(Boolean));
   const patches: RepoContext["patches"] = [];
+  const quoted: RepoContext["quoted"] = {};
   let remaining = 48_000;
   for (const file of selected.slice(0, 30)) {
     if (remaining <= 0) break;
+    quoted[file] = await contentHash(repo, file);
     let raw: string;
     if (base === null || untrackedSet.has(file)) {
       const text = await readSource(repo, file);
@@ -131,13 +138,35 @@ export async function collectRepository(options: CollectOptions): Promise<RepoCo
   if (latestHead !== head) throw new Error("HEAD changed during collection. Retry against a stable checkout.");
   return {
     version: 1, repo, generatedAt: new Date().toISOString(), head, base, files, components,
-    edges: graph.edges, changed, patches, documents: documents.sort((a, b) => a.path.length - b.path.length).slice(0, 6), activity, focus, limitations,
+    edges: graph.edges, changed, patches, quoted, documents: documents.sort((a, b) => a.path.length - b.path.length).slice(0, 6), activity, focus, limitations,
   };
 }
 
+export const hashesOf = (context: RepoContext): Record<string, string> => Object.fromEntries(Object.entries(context.files).map(([file, info]) => [file, info.hash]));
+
 /** A deterministic identity for the collected source state; includes uncommitted files. */
 export function contextFingerprint(context: RepoContext): string {
-  return hash(JSON.stringify([context.head, Object.entries(context.files).sort(([a], [b]) => a.localeCompare(b))]));
+  const sorted = (files: Record<string, unknown>) => Object.entries(files).sort(([a], [b]) => a.localeCompare(b));
+  const unscanned = sorted(context.quoted).filter(([file]) => context.files[file] === undefined);
+  return hash(JSON.stringify([context.head, sorted(context.files), ...(unscanned.length ? [unscanned] : [])]));
+}
+
+/** Identifies what a path holds now, whatever its size or kind: a file, a link, or a submodule at a commit. Null when it is absent. */
+async function contentHash(repo: string, file: string): Promise<string | null> {
+  const absolute = path.join(repo, file);
+  const info = await lstat(absolute).catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT" || error.code === "ENOTDIR") return null; throw error; });
+  if (info === null) return null;
+  if (info.isSymbolicLink()) return `link ${await readlink(absolute)}`;
+  if (info.isDirectory()) return `commit ${(await git(absolute, ["rev-parse", "--verify", "HEAD"]).catch(() => "")).trim()}`;
+  if (!info.isFile()) return "special";
+  const digest = createHash("sha1");
+  return pipeline(createReadStream(absolute), digest).then(() => digest.digest("hex"), () => "unreadable");
+}
+
+/** The paths that no longer hold what a brief quoted. */
+export async function quotedChanges(repo: string, quoted: RepoContext["quoted"]): Promise<string[]> {
+  const current = await Promise.all(Object.keys(quoted).map((file) => contentHash(repo, file)));
+  return Object.keys(quoted).filter((file, index) => quoted[file] !== current[index]);
 }
 
 /** Hashes of the source files a brief covers, as they are now. */
@@ -149,12 +178,13 @@ export async function sourceHashes(repo: string): Promise<Record<string, string>
   return hashes;
 }
 
-/** Recheck the whole collected source scope, including uncited changes and deleted-file patches. */
+/** Recheck every file whose text went into the brief: the whole collected source scope, and each patched path. */
 export async function assertContextUnchanged(context: RepoContext): Promise<void> {
   const head = await git(context.repo, ["rev-parse", "--verify", "HEAD"]).then((value) => value.trim(), () => null);
   if (head !== context.head) throw new Error("HEAD changed during review. Run the brief again; no checkpoint was saved.");
   const files = Object.entries(await sourceHashes(context.repo));
-  if (files.length !== Object.keys(context.files).length || files.some(([file, current]) => context.files[file]?.hash !== current)) {
+  if (files.length !== Object.keys(context.files).length || files.some(([file, current]) => context.files[file]?.hash !== current)
+    || (await quotedChanges(context.repo, context.quoted)).length > 0) {
     throw new Error("Source changed during review. Run the brief again; no checkpoint was saved.");
   }
 }

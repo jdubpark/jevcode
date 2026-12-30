@@ -1,11 +1,12 @@
-import { copyFile, mkdir, readFile, realpath } from "node:fs/promises";
+import { mkdir, readFile, realpath } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import { BriefSchema, referencedEvidence, REMOVAL_NOTE, renderBrief, type Brief } from "./report.js";
-import { contextFingerprint, type RepoContext } from "./collect.js";
+import { contextFingerprint, hashesOf, quotedChanges, sourceHashes, type RepoContext } from "./collect.js";
 import { clean, git, hash, readSource, replaceFile } from "./io.js";
 import { withLock } from "./lock.js";
 
+/** A brief and everything that says how current it is. It is one file, so that one step replaces all of it. */
 const CheckpointSchema = z.object({
   version: z.literal(1), repo: z.string(), generatedAt: z.string(), fingerprint: z.string(), head: z.string().nullable(),
   fileHashes: z.record(z.string()), brief: BriefSchema,
@@ -15,42 +16,41 @@ const CheckpointSchema = z.object({
   coverage: z.array(z.string()).optional(),
   // The checkout this brief was written for, when it came from another worktree of the same repository.
   inheritedFrom: z.string().optional(),
-  // quickKey of the checkout this brief describes, when it was read right before the brief was saved. It is
-  // stored in the checkpoint so that another brief replaces it too.
+  // quickKey of the checkout this brief describes, when it was read right before the brief was saved.
   checkoutKey: z.string().optional(),
+  // What the patched paths held (see RepoContext). Absent in older checkpoints.
+  quoted: z.record(z.string().nullable()).optional(),
+  // Redacted content of the files that differed from the base, so the refresh gate can show what changed since.
+  // Older versions kept it in a file of its own.
+  snapshot: z.record(z.string()).optional(),
 });
 export type Checkpoint = z.infer<typeof CheckpointSchema>;
 const statePath = (directory: string, repo: string): string => path.join(directory, `${hash(repo)}.json`);
-const snapshotPath = (directory: string, repo: string): string => path.join(directory, `${hash(repo)}.snapshot.json`);
-const SnapshotSchema = z.object({ head: z.string().nullable(), files: z.record(z.string()) });
-export type Snapshot = z.infer<typeof SnapshotSchema>;
+const LegacySnapshotSchema = z.object({ files: z.record(z.string()) });
 
-/**
- * Redacted content of the files that differed from the base when the brief was written, so the refresh
- * gate can show what changed since. Kept in the state directory; nothing is written to the checkout.
- */
-export async function saveSnapshot(directory: string, context: RepoContext): Promise<void> {
-  const files: Record<string, string> = {};
+/** A copy of the latest brief for people to open. Jevcode never reads it: `jevcode show` renders the checkpoint. */
+export const renderedPath = (directory: string, repo: string): string => path.join(directory, `${hash(repo)}.md`);
+
+export const renderCheckpoint = (checkpoint: Checkpoint): string =>
+  renderBrief(checkpoint.brief, { repo: checkpoint.repo, base: checkpoint.base, head: checkpoint.head, limitations: checkpoint.coverage ?? [], patches: [], activity: [] }, checkpoint.evidence);
+
+/** The record of a brief. It reads the changed files, so build it before the last freshness check. */
+export async function checkpointOf(context: RepoContext, brief: Brief): Promise<Checkpoint> {
+  const snapshot: Record<string, string> = {};
   let total = 0;
   for (const file of context.changed) {
     const text = await readSource(context.repo, file);
     if (text === null) continue;
     const cleaned = clean(text);
     if (total + cleaned.length > 1_500_000) break;
-    files[file] = cleaned;
+    snapshot[file] = cleaned;
     total += cleaned.length;
   }
-  await mkdir(directory, { recursive: true, mode: 0o700 });
-  await replaceFile(snapshotPath(directory, context.repo), JSON.stringify({ head: context.head, files }));
+  return {
+    version: 1, repo: context.repo, generatedAt: context.generatedAt, fingerprint: contextFingerprint(context), head: context.head, base: context.base, coverage: context.limitations,
+    fileHashes: hashesOf(context), quoted: context.quoted, snapshot, brief, evidence: referencedEvidence(brief, context),
+  };
 }
-
-export async function readSnapshot(directory: string, repo: string): Promise<Snapshot | null> {
-  try { const parsed = SnapshotSchema.safeParse(JSON.parse(await readFile(snapshotPath(directory, repo), "utf8"))); return parsed.success ? parsed.data : null; }
-  catch { return null; }
-}
-
-/** The latest rendered brief, for humans and `jevcode show`. */
-export const renderedPath = (directory: string, repo: string): string => path.join(directory, `${hash(repo)}.md`);
 
 /** Resolve existing parent aliases without creating directories in the inspected checkout. */
 export async function resolveStateDirectory(directory: string, repo: string): Promise<string> {
@@ -74,17 +74,24 @@ export async function readCheckpoint(directory: string, repo: string): Promise<C
     const raw = await readFile(statePath(directory, repo), "utf8");
     const parsed = CheckpointSchema.safeParse(JSON.parse(raw));
     if (!parsed.success || parsed.data.repo !== repo) throw new Error("Invalid checkpoint");
-    return parsed.data;
+    const legacySnapshot = async () => LegacySnapshotSchema.parse(JSON.parse(await readFile(path.join(directory, `${hash(repo)}.snapshot.json`), "utf8"))).files;
+    return { ...parsed.data, snapshot: parsed.data.snapshot ?? await legacySnapshot().catch(() => undefined) };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
-    throw new Error("The previous briefing checkpoint is unreadable. Use --no-state for an independent brief.");
+    throw new Error(`The stored brief is unreadable. Delete ${statePath(directory, repo)} to start over, or run jevcode brief --no-state for one brief without it.`);
   }
 }
 
-export function previousContext(previous: Checkpoint | null, context: RepoContext): unknown {
+/** Files that no longer hold what the brief was written from. `current` holds the source hashes of the checkout now. */
+export async function changesSince(checkpoint: Checkpoint, repo: string, current?: Record<string, string>): Promise<{ changed: string[]; removed: string[] }> {
+  const hashes = current ?? await sourceHashes(repo);
+  const removed = Object.keys(checkpoint.fileHashes).filter((file) => hashes[file] === undefined);
+  const changed = [...Object.keys(hashes).filter((file) => checkpoint.fileHashes[file] !== hashes[file]), ...await quotedChanges(repo, checkpoint.quoted ?? {})];
+  return { changed: [...new Set(changed)].filter((file) => !removed.includes(file)), removed };
+}
+
+export function previousContext(previous: Checkpoint | null, { changed, removed }: { changed: string[]; removed: string[] }): unknown {
   if (previous === null) return null;
-  const changed = Object.entries(context.files).filter(([file, info]) => previous.fileHashes[file] !== info.hash).map(([file]) => file);
-  const removed = Object.keys(previous.fileHashes).filter((file) => context.files[file] === undefined);
   return {
     generatedAt: previous.generatedAt, head: previous.head,
     note: "This was generated, not reviewed or approved. File differences compare source hashes, not an exact previous working-tree patch. Current patches still use the explicit base/HEAD.",
@@ -108,42 +115,31 @@ const MIN_SHARED = 0.8;
  * Gives a checkout without a brief the newest brief of another worktree of the same repository, so that
  * only its own differences are weighed and paid for. File hashes, base and time stay those of the
  * original, and links point into this checkout. Returns null when there is none, or it is too different.
- * With `sameBase`, a brief over another base counts as none.
+ * With `sameBase`, a brief over another base counts as none. Nothing is stored here.
  */
-export async function inheritCheckpoint(directory: string, context: RepoContext, { sameBase, save }: { sameBase: boolean; save: boolean }): Promise<Checkpoint | null> {
+export async function inheritCheckpoint(directory: string, context: RepoContext, { sameBase }: { sameBase: boolean }): Promise<Checkpoint | null> {
   const source = await familyPath(directory, context.repo).then((file) => readFile(file, "utf8")).then((text) => FamilySchema.parse(JSON.parse(text)).repo, () => null);
   const original = source === null ? null : await readCheckpoint(directory, source).catch(() => null);
   if (!original || (sameBase && original.base !== context.base)) return null;
   const files = Object.entries(context.files);
   const shared = files.filter(([file, info]) => original.fileHashes[file] === info.hash).length;
   if (shared < MIN_SHARED * Math.max(files.length, Object.keys(original.fileHashes).length)) return null;
-  const checkpoint: Checkpoint = {
+  return {
     ...original, repo: context.repo, inheritedFrom: original.repo, checkoutKey: undefined,
     coverage: [`This brief was written for another worktree of this repository, ${original.repo}.`, ...(original.coverage ?? [])],
   };
-  if (save) {
-    const rendered = renderBrief(checkpoint.brief, { ...context, base: checkpoint.base ?? null, head: checkpoint.head, limitations: checkpoint.coverage ?? [] }, checkpoint.evidence);
-    await copyFile(snapshotPath(directory, original.repo), snapshotPath(directory, context.repo)).catch(() => {});
-    await replaceFile(renderedPath(directory, context.repo), rendered);
-    await replaceFile(statePath(directory, context.repo), JSON.stringify(checkpoint));
-  }
-  return checkpoint;
 }
 
-/** Atomic, per-worktree state; concurrent or older runs cannot overwrite a newer checkpoint. */
-export async function saveCheckpoint(directory: string, context: RepoContext, brief: Brief, rendered?: string, checkoutKey?: string): Promise<void> {
+/** Atomic, per-worktree state; concurrent or older runs cannot overwrite a newer checkpoint, and an inherited one replaces none. */
+export async function saveCheckpoint(directory: string, checkpoint: Checkpoint): Promise<void> {
   await mkdir(directory, { recursive: true, mode: 0o700 });
-  const target = statePath(directory, context.repo);
+  const target = statePath(directory, checkpoint.repo);
   await withLock(target + ".lock", async () => {
-    const previous = await readCheckpoint(directory, context.repo);
-    if (previous && previous.generatedAt > context.generatedAt) return;
-    const checkpoint: Checkpoint = {
-      version: 1, repo: context.repo, generatedAt: context.generatedAt, fingerprint: contextFingerprint(context), head: context.head, base: context.base, coverage: context.limitations,
-      fileHashes: Object.fromEntries(Object.entries(context.files).map(([file, info]) => [file, info.hash])), brief, evidence: referencedEvidence(brief, context), checkoutKey,
-    };
+    const previous = await readCheckpoint(directory, checkpoint.repo);
+    if (previous && (checkpoint.inheritedFrom !== undefined || previous.generatedAt > checkpoint.generatedAt)) return;
+    await replaceFile(renderedPath(directory, checkpoint.repo), `Written ${checkpoint.generatedAt}. This is a copy; \`jevcode show\` says how current the brief is.\n\n${renderCheckpoint(checkpoint)}`);
     await replaceFile(target, JSON.stringify(checkpoint));
-    if (rendered !== undefined) await replaceFile(renderedPath(directory, context.repo), rendered);
     // Without this pointer the brief is still complete; only a later worktree loses its head start.
-    await familyPath(directory, context.repo).then((file) => replaceFile(file, JSON.stringify({ repo: context.repo }))).catch(() => {});
+    if (checkpoint.inheritedFrom === undefined) await familyPath(directory, checkpoint.repo).then((file) => replaceFile(file, JSON.stringify({ repo: checkpoint.repo }))).catch(() => {});
   });
 }

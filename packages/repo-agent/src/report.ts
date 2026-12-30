@@ -88,7 +88,7 @@ const prose = (text: string): string => clean(text).replace(/[\r\n]+/g, " ").rep
 /** Keep non-file citations inspectable after the original log or working diff changes. */
 interface EvidenceExcerpt { source: string; line: number; path: string | null; text: string }
 
-export function referencedEvidence(report: Brief, context: RepoContext): EvidenceExcerpt[] {
+export function referencedEvidence(report: Brief, context: Pick<RepoContext, "patches" | "activity">): EvidenceExcerpt[] {
   const references = citedEntries(report).flatMap((item) => item.citations);
   const unique = new Map(references.map((ref) => [`${ref.source}:${ref.line}`, ref]));
   return [...unique.values()].flatMap<EvidenceExcerpt>((ref) => {
@@ -99,14 +99,17 @@ export function referencedEvidence(report: Brief, context: RepoContext): Evidenc
   });
 }
 
+/** What a rendered brief says about its origin. A stored brief from an older version can lack its base. */
+type Origin = Pick<RepoContext, "repo" | "head" | "limitations" | "patches" | "activity"> & { base?: string | null };
+
 /** `evidence` is given for a brief whose patch and activity excerpts are no longer in the context. */
-export function renderBrief(report: Brief, context: RepoContext, evidence = referencedEvidence(report, context)): string {
+export function renderBrief(report: Brief, context: Origin, evidence = referencedEvidence(report, context)): string {
   const refs = (items: Citation[]): string => items.map((ref) => {
     if (ref.source.startsWith("activity:") || ref.source.startsWith("patch:")) return `[^${ref.source.replace(":", "-")}-${ref.line}]`;
     const target = path.join(context.repo, ref.source).split(path.sep).map(encodeURIComponent).join("/");
     return `[${prose(ref.source)}:${ref.line}](${target}:${ref.line})`;
   }).join(" ");
-  const lines = [prose(report.summary), "", `Repository: ${prose(context.repo)} · Base: ${context.base?.slice(0, 12) ?? "initial working tree"} · Head: ${context.head?.slice(0, 12) ?? "unborn"}`, ""];
+  const lines = [prose(report.summary), "", `Repository: ${prose(context.repo)} · Base: ${context.base === undefined ? "unknown" : context.base?.slice(0, 12) ?? "initial working tree"} · Head: ${context.head?.slice(0, 12) ?? "unborn"}`, ""];
   const section = (title: string, entries: string[]) => { if (entries.length) lines.push(`## ${title}`, "", ...entries.map((entry) => `- ${entry}`), ""); };
   section("System shape", report.architecture.map((entry) => `${prose(entry.text)} ${refs(entry.citations)}`));
   // Checkpoints from older versions were validated with weaker diagram rules; recheck at render time.

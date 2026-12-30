@@ -155,32 +155,36 @@ available:
    carried forward verbatim, fresh open questions join the carried ones, and
    the claim check covers the merged brief. The checkout is polled every 15
    seconds while the writer runs. When something moved, the freshness check runs,
-   and the writer is stopped only when HEAD or collected source changed. Staging
-   files, a database or a lockfile does not stop it. The same check runs once
-   more after the claim check, right before the brief is saved. A run that was
-   cancelled, or that lost its lock, saves nothing.
+   and the writer is stopped only when HEAD or a file whose text went into the
+   brief changed: the collected source, and every path with a change excerpt,
+   also when it is too large for the scan. Staging files, a database or a lockfile
+   does not stop it. The same check runs once more after the claim check, right
+   before the brief is saved. A run that was cancelled, or that lost its lock,
+   saves nothing.
 
 The configured base moves with every push, pull or rebase. That alone does not
 force a run: the debounce and the gate decide as usual, and the ledger says that
 the comparison base moved. When the gate then chooses an update, the change list
 and the diagrams are always revised, because they described changes against the
-old base. Only an explicit `--base` that differs from the brief's base forces a
-full rebuild.
+old base. An older brief that does not name its base is treated the same way. Only
+an explicit `--base` forces a full rebuild, when the brief has another base or
+does not name one.
 
 A checkout without a brief starts from the newest brief of another worktree of
 the same repository, found through their shared Git directory
-(`<hash>.family.json` in the state directory). It is saved for the new worktree
-with links into it and a coverage note that names the original checkout, so
-`jevcode show` works after a skip, and only the files that differ are weighed.
+(`<hash>.family.json` in the state directory). Only the files that differ are
+weighed. When the decision is a skip, that brief is saved for the new worktree,
+after the same last check as a new brief, with links into it and a coverage note
+that names the original checkout, so `jevcode show` works.
 When fewer than 80% of the files are identical, or when `--base` asks for another
 base, the checkout gets a full brief of its own.
 
 One run per checkout holds a lock. The lock file is linked into place fully
-written and records its owner's PID and the owner's own expiry, refreshed at
-each pass (the writer timeout plus five minutes); a lock whose owner is gone,
-that expired, or that is unreadable is reclaimed, since PIDs are reused after a
+written and records its owner's PID and an expiry five minutes ahead, which the
+owner renews every minute while it works; a lock whose owner is gone, that
+expired, or that is unreadable is reclaimed, since PIDs are reused after a
 crash or reboot. Only one of the runs that find a stale lock can replace it, and
-a run whose lock was taken over stops its writer. A trigger that arrives
+a run that cannot renew its lock stops and saves nothing. A trigger that arrives
 meanwhile leaves a marker, and the
 active run re-checks once before it exits, without the debounce. A marker left
 during that re-check stays for the next run. A missing transcript counts as no
@@ -205,9 +209,8 @@ exclude rules are used. Every field is optional:
 `base` is `merge-base` (the merge base with the upstream default branch, or HEAD on
 the default branch itself), `head` (uncommitted work only), or a revision.
 `jevcode show` prints the latest brief below one line that says how old it is and
-how many source files changed since. The brief records the state of the checkout
-it was written for, so a manual brief never inherits the "up to date" mark of an
-automatic one. `jevcode status` prints global settings,
+how many source files changed since. Both come from one file that is replaced in
+one step, so a brief is never shown with the age of another one. `jevcode status` prints global settings,
 tuning and recent decisions, the writer tokens of all checkouts in the last day
 and week, and whether the API key is visible. Neither command calls a model.
 
@@ -238,11 +241,11 @@ jevcode auto --trigger host --format json --activity-stdin --session <id> \
 Stdin carries that session's bounded recorded chat
 as JSONL; a host usually sends a sliding window, so new activity is measured
 after the last record seen at the previous check and at the previous brief.
-`--base` fixes the comparison commit; a checkpoint built over another base is
-rebuilt rather than returned. The output is one JSON object: `decision`
+`--base` fixes the comparison commit; a checkpoint built over another base, or one
+that does not name its base, is rebuilt and never returned. The output is one JSON object: `decision`
 (`action`, `reason`, `judge`, `worthwhile`, `scope`) plus the current brief
 envelope (`repo`, `head`, `base`, `generatedAt`, `fingerprint`, `brief`,
-`evidence`, `coverage`), or `brief: null` when none exists yet. A skipped run
+`evidence`, `coverage`), or `brief: null` when none exists for that base. A skipped run
 returns the existing brief; `generatedAt` says which snapshot it describes.
 The exit code is non-zero only when a refresh was attempted and failed.
 SIGINT and SIGTERM stop the writer and its process group, release the lock and
@@ -374,11 +377,14 @@ lists what is available.
 
 ## State and source boundaries
 
-Successful briefs save source hashes, the generated report and cited activity/diff excerpts under
-`~/.local/state/jevcode/repo-agent/`, keyed by the real checkout path. Beside
-each checkpoint are the rendered brief (`.md`), the outcome ledger
-(`.ledger.jsonl`), tuning (`.tuning.json`), the redacted snapshot of dirty
-files the refresh gate diffs against (`.snapshot.json`) and automatic-run state
+Each successful brief is one checkpoint file, `<hash>.json`, under
+`~/.local/state/jevcode/repo-agent/`, keyed by the real checkout path. It holds the
+generated report, cited activity/diff excerpts, the hashes of the files it was
+written from, and the redacted snapshot of dirty files that the refresh gate diffs
+against. A `.snapshot.json` file is from an older version and is read only for a
+checkpoint of that version. Beside each checkpoint are a copy of the brief to open
+in an editor (`.md`, which Jevcode never reads), the outcome ledger
+(`.ledger.jsonl`), tuning (`.tuning.json`) and automatic-run state
 (`.auto.json`, `.auto.lock`); detached hook runs log to `auto.log`, and
 `health.json` covers all checkouts. Each worktree
 keeps its own state. The next run receives changed/removed paths and unresolved

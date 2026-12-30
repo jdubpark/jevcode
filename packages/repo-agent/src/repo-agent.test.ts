@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { collectRepository } from "./collect.js";
 import { readActivity } from "./activity.js";
 import { renderBrief, validateBrief, type Brief } from "./report.js";
-import { readCheckpoint, saveCheckpoint, previousContext, resolveStateDirectory } from "./state.js";
+import { changesSince, checkpointOf, readCheckpoint, saveCheckpoint, previousContext, resolveStateDirectory } from "./state.js";
 import { isSecretName } from "@jevcode/codebase-map";
 import { isSecretPath } from "@jevcode/evidence-engine/redactor";
 import { OPENCODE_CONFIG, READ_RULES, parseOpenCodeEvents, resolveOpenCodeCommand, runCodex, runOpenCode } from "./runner.js";
@@ -180,19 +180,19 @@ describe("repository briefing boundary", () => {
     await symlink(root, path.join(state, "alias-to-source"));
     await expect(resolveStateDirectory(path.join(state, "alias-to-source/checkpoints"), root)).rejects.toThrow("outside the target");
     await rm(path.join(state, "alias-to-source"));
-    await saveCheckpoint(state, context, valid);
-    const saved = await readCheckpoint(state, root);
-    expect(saved?.brief.summary).toBe(valid.summary);
+    await saveCheckpoint(state, await checkpointOf(context, valid));
+    const saved = (await readCheckpoint(state, root))!;
+    expect(saved.brief.summary).toBe(valid.summary);
     expect(await readCheckpoint(state, root + "-different-worktree")).toBeNull();
     await writeFile(path.join(root, "src/auth/policy.ts"), "export const allowed = () => true;\n");
     await expect(validateBrief(report(), context)).rejects.toThrow("Source changed");
-    const next = await collectRepository({ repo: root });
-    expect(previousContext(saved, next)).toMatchObject({ changedSinceBrief: ["src/auth/policy.ts"] });
+    const since = await changesSince(saved, root);
+    expect(previousContext(saved, since)).toMatchObject({ changedSinceBrief: ["src/auth/policy.ts"] });
     // A previous run's removal disclosure is not handed back as an open question.
-    const noted = { ...saved!, brief: { ...saved!.brief, unknowns: ["Is caching intended?", "2 generated entries were removed from changes because the cited evidence did not support them."] } };
-    expect(previousContext(noted, next)).toMatchObject({ unknowns: ["Is caching intended?"] });
-    // The checkpoint and the pointer for other worktrees; no temporary file or lock stays behind.
-    expect((await readdir(state)).map((file) => file.replace(/^[0-9a-f]{40}/, "")).sort()).toEqual([".family.json", ".json"]);
+    const noted = { ...saved, brief: { ...saved.brief, unknowns: ["Is caching intended?", "2 generated entries were removed from changes because the cited evidence did not support them."] } };
+    expect(previousContext(noted, since)).toMatchObject({ unknowns: ["Is caching intended?"] });
+    // The checkpoint, its readable copy and the pointer for other worktrees; no temporary file or lock stays behind.
+    expect((await readdir(state)).map((file) => file.replace(/^[0-9a-f]{40}/, "")).sort()).toEqual([".family.json", ".json", ".md"]);
   });
 
   it("honors an explicit commit base and rejects changes outside the final report's citations", async () => {

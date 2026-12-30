@@ -10,10 +10,10 @@ type Owner = z.infer<typeof OwnerSchema>;
 const RECLAIM_MS = 10_000;
 
 export interface Lock {
-  /** False once another process has taken the lock over. */
+  /** False once the lock expired or another process has taken it over. */
   held(): Promise<boolean>;
-  /** Starts a new expiry. False when the lock expired or was lost: the work under it has to stop. */
-  refresh(): Promise<boolean>;
+  /** Aborts when the lock could not be renewed: the work under it has to stop. */
+  lost: AbortSignal;
   release(): Promise<void>;
 }
 
@@ -23,8 +23,8 @@ const alive = (pid: number): boolean => { try { process.kill(pid, 0); return tru
 
 /**
  * Takes the lock file, or returns null while another owner has it. The file is linked into place fully
- * written and names its owner and the owner's own expiry. It is stale when that process is gone, it expired
- * (PIDs are reused after a crash or reboot), or it is unreadable.
+ * written and names its owner and the owner's own expiry, which the owner renews until it releases the lock. It
+ * is stale when that process is gone, it expired (PIDs are reused after a crash or reboot), or it is unreadable.
  *
  * A stale lock is replaced under a second lock named after the exact content found, so one of the processes
  * that judged it stale replaces it. A process that comes late finds other content and starts over, instead of
@@ -42,20 +42,32 @@ export async function acquireLock(file: string, ttlMs: number): Promise<Lock | n
       expiresAt = owner.expiresAt;
     } finally { await rm(temporary, { force: true }); }
   };
+  const lost = new AbortController();
+  let timer: NodeJS.Timeout | undefined;
+  let renewal = Promise.resolve();
   const lock: Lock = {
-    held: async () => ownerOf(await readText(file))?.token === token,
-    async refresh() {
-      if (Date.now() >= expiresAt || !(await lock.held())) return false;
-      await put(rename);
-      return true;
-    },
+    held: async () => Date.now() < expiresAt && ownerOf(await readText(file))?.token === token,
+    lost: lost.signal,
     async release() {
+      clearInterval(timer);
+      await renewal;
       // Another process may be replacing an expired lock, so it stays for the next one to reclaim.
-      if (Date.now() < expiresAt && await lock.held()) await rm(file, { force: true });
+      if (await lock.held()) await rm(file, { force: true });
     },
   };
+  const owned = (): Lock => {
+    let renewing = false;
+    timer = setInterval(() => {
+      if (renewing) return;
+      renewing = true;
+      renewal = lock.held().then((held) => held ? put(rename) : Promise.reject(new Error("The lock was lost.")))
+        .catch(() => { clearInterval(timer); lost.abort(); })
+        .finally(() => { renewing = false; });
+    }, ttlMs / 5).unref();
+    return lock;
+  };
   for (;;) {
-    try { await put(link); return lock; }
+    try { await put(link); return owned(); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
     const found = await readText(file);
     if (found === null) continue;
@@ -64,7 +76,7 @@ export async function acquireLock(file: string, ttlMs: number): Promise<Lock | n
     const claim = await acquireLock(`${file}.${hash(found)}`, RECLAIM_MS);
     if (claim === null) return null;
     try {
-      if (await readText(file) === found) { await put(rename); return lock; }
+      if (await readText(file) === found) { await put(rename); return owned(); }
     } finally { await claim.release(); }
   }
 }

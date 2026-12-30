@@ -2,7 +2,7 @@ import { lstat, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/pro
 import path from "node:path";
 import { z } from "zod";
 import { CANCELLED, generateBrief, nothingSpent, unstableSections, type Writer } from "./brief.js";
-import { assertContextUnchanged, collectRepository, repositoryRoot, sourceHashes, type RepoContext } from "./collect.js";
+import { assertContextUnchanged, collectRepository, hashesOf, quotedChanges, repositoryRoot, type RepoContext } from "./collect.js";
 import type { AutoConfig } from "./config.js";
 import { recordFailure, recordSuccess } from "./health.js";
 import { isTestPath } from "@jevcode/codebase-map";
@@ -11,8 +11,7 @@ import { heuristicGate, jevGate, type GateJudgment, type GateSignals, type JevTr
 import { acquireLock, type Lock } from "./lock.js";
 import { appendLedger, calibrate, churn, foldWriterUsage, newId, readLedger, readTuning, saveTuning, type Decision, type Run } from "./learning.js";
 import { buildPrompt, SECTIONS } from "./prompt.js";
-import { renderBrief } from "./report.js";
-import { inheritCheckpoint, previousContext, readCheckpoint, readSnapshot, renderedPath, resolveStateDirectory, saveCheckpoint, saveSnapshot, type Checkpoint, type Snapshot } from "./state.js";
+import { changesSince, checkpointOf, inheritCheckpoint, previousContext, readCheckpoint, renderedPath, resolveStateDirectory, saveCheckpoint, type Checkpoint } from "./state.js";
 
 const MIN_ACTIVITY_BYTES = 2048;
 
@@ -38,7 +37,8 @@ export interface AutoOptions {
   /** How often the checkout is polled for changes while the writer runs (default 15 s). */
   watchMs?: number;
 }
-export interface AutoOutcome { action: "skip" | "run" | "coalesced" | "disabled" | "failed"; reason: string; judgment?: GateJudgment; briefPath?: string; repo?: string; directory?: string; usage?: { providerId: string; modelId: string; tokens: { input: number; output: number; reasoning: number; cacheRead: number; cacheWrite: number } } }
+/** base: the commit that the requested base names. */
+export interface AutoOutcome { action: "skip" | "run" | "coalesced" | "disabled" | "failed"; reason: string; judgment?: GateJudgment; briefPath?: string; repo?: string; directory?: string; base?: string; usage?: { providerId: string; modelId: string; tokens: { input: number; output: number; reasoning: number; cacheRead: number; cacheWrite: number } } }
 
 /** activity: transcript sizes at the last check; briefActivity: sizes when the last brief was written. */
 /** marks/briefMarks: the last stdin activity record seen at the last check and at the last brief, per session. */
@@ -62,32 +62,35 @@ async function saveAutoState(directory: string, repo: string, state: AutoState):
   await rename(`${target}.${process.pid}.tmp`, target);
 }
 
-interface CheckoutLock extends Pick<Lock, "held" | "release"> {
+/** A run renews its lock, so this only bounds how long a dead or suspended run keeps others out. */
+const LOCK_MS = 5 * 60_000;
+
+interface CheckoutLock extends Lock {
   /** Ends a pass. True when a trigger arrived meanwhile: the lock is kept (or taken again) for one more pass. */
   again(): Promise<boolean>;
 }
 
 /** One automatic run per checkout. A trigger that finds another run leaves a marker for one re-check. */
-async function acquire(directory: string, repo: string, passBudgetMs: number): Promise<CheckoutLock | null> {
+async function acquire(directory: string, repo: string): Promise<CheckoutLock | null> {
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const file = `${autoBase(directory, repo)}.auto.lock`;
   const pending = `${autoBase(directory, repo)}.pending`;
   const takeMarker = () => rm(pending).then(() => true, () => false);
-  const first = await acquireLock(file, passBudgetMs);
+  const first = await acquireLock(file, LOCK_MS);
   if (first === null) {
     await writeFile(pending, "", { mode: 0o600 });
     return null;
   }
   let lock = first;
   return {
-    held: () => lock.held(), release: () => lock.release(),
+    held: () => lock.held(), get lost() { return lock.lost; }, release: () => lock.release(),
     async again() {
       // A lock that expired is given up first, because another run may have taken it.
-      if (await lock.refresh() && await takeMarker()) return true;
+      if (await lock.held() && await takeMarker()) return true;
       await lock.release();
       // A marker left between the check and the release would otherwise be lost.
       if (await stat(pending).then(() => false, () => true)) return false;
-      const next = await acquireLock(file, passBudgetMs);
+      const next = await acquireLock(file, LOCK_MS);
       if (next === null) return false;
       lock = next;
       await takeMarker();
@@ -133,23 +136,22 @@ export function lineChanges(before: string, after: string): { added: string[]; r
 }
 
 /** Before: the brief's snapshot of dirty files, else the file at the brief's commit; after: the checkout. */
-async function changesSinceBrief(repo: string, checkpoint: Checkpoint, snapshot: Snapshot | null, changed: string[], removed: string[]): Promise<GateSignals["changes"]> {
+async function changesSinceBrief(repo: string, checkpoint: Checkpoint, changed: string[], removed: string[]): Promise<GateSignals["changes"]> {
   const out: GateSignals["changes"] = [];
   const ordered = [...changed.filter((file) => !isTestPath(file)), ...changed.filter((file) => isTestPath(file))];
   for (const file of ordered.slice(0, 8)) {
-    const before = snapshot?.files[file] ?? (checkpoint.head ? await git(repo, ["show", `${checkpoint.head}:${file}`]).catch(() => "") : "");
-    const after = (await readSource(repo, file)) ?? "";
-    if (before.includes("\0")) continue;
+    const before = checkpoint.snapshot?.[file] ?? (checkpoint.head ? await git(repo, ["show", `${checkpoint.head}:${file}`]).catch(() => "") : "");
+    const after = await readSource(repo, file);
+    if (after === null || before.includes("\0")) continue;
     const delta = lineChanges(clean(before), clean(after));
     out.push({ path: file, added: delta.added.length, removed: delta.removed.length, lines: [...delta.added.slice(0, 4).map((line) => `+ ${line.trim()}`), ...delta.removed.slice(0, 4).map((line) => `- ${line.trim()}`)] });
   }
-  for (const file of removed.slice(0, Math.max(0, 8 - out.length))) out.push({ path: file, added: 0, removed: (snapshot?.files[file] ?? "").split("\n").length, lines: [] });
+  for (const file of removed.slice(0, Math.max(0, 8 - out.length))) out.push({ path: file, added: 0, removed: (checkpoint.snapshot?.[file] ?? "").split("\n").length, lines: [] });
   return out;
 }
 
-export function gateSignals(context: RepoContext, checkpoint: Checkpoint | null, newActivityBytes: number, now: Date, changes: GateSignals["changes"] = []): GateSignals {
-  const changed = checkpoint ? Object.entries(context.files).filter(([file, info]) => checkpoint.fileHashes[file] !== info.hash).map(([file]) => file) : context.changed;
-  const removed = checkpoint ? Object.keys(checkpoint.fileHashes).filter((file) => context.files[file] === undefined) : [];
+/** `changed` and `removed` are the files that differ from the last brief, or from the base when there is none. */
+function gateSignals(context: RepoContext, checkpoint: Checkpoint | null, { changed, removed }: { changed: string[]; removed: string[] }, newActivityBytes: number, now: Date): GateSignals {
   const owner = (file: string) => context.components.filter((component) => component.path === "" || component.path === "." || file === component.path || file.startsWith(component.path + "/"))
     .sort((a, b) => b.path.length - a.path.length)[0];
   const touched = new Map<string, { path: string; changed: number; incoming: number }>();
@@ -165,8 +167,9 @@ export function gateSignals(context: RepoContext, checkpoint: Checkpoint | null,
     touchedComponents: [...touched.values()].sort((a, b) => b.changed - a.changed), componentCount: context.components.length,
     newActivityBytes, recentActivity: context.activity.flatMap((log) => log.records.slice(-8).map((entry) => entry.text)),
     minutesSinceBrief: checkpoint ? (now.getTime() - Date.parse(checkpoint.generatedAt)) / 60_000 : null,
-    baseMoved: checkpoint?.base !== undefined && checkpoint.base !== context.base,
-    previous: checkpoint?.brief ?? null, changes,
+    // An unknown base is not this base, so the change list cannot be carried over.
+    baseMoved: checkpoint !== null && checkpoint.base !== context.base,
+    previous: checkpoint?.brief ?? null, changes: [],
   };
 }
 
@@ -174,28 +177,28 @@ export async function runAuto(input: AutoOptions): Promise<AutoOutcome> {
   if (process.env[NESTED_ENV]) return { action: "skip", reason: "inside a briefing run" };
   // A session may stop before its transcript exists; a missing log is no activity, not a failure.
   const logs = (await Promise.all(input.logs.map(async (file) => (await stat(file).catch(() => null))?.isFile() ? [file] : []))).flat();
-  const options = { ...input, logs };
-  const now = options.now ?? (() => new Date());
+  const now = input.now ?? (() => new Date());
   let repo: string;
-  try { repo = await repositoryRoot(options.repo); }
+  try { repo = await repositoryRoot(input.repo); }
   catch { return { action: "disabled", reason: "not a Git checkout" }; }
-  if (!options.config.enabled) return { action: "disabled", reason: "automatic briefs are disabled globally", repo };
-  const directory = await resolveStateDirectory(options.stateDir, repo);
+  if (!input.config.enabled) return { action: "disabled", reason: "automatic briefs are disabled globally", repo };
+  const directory = await resolveStateDirectory(input.stateDir, repo);
+  const base = input.base === undefined ? undefined : (await git(repo, ["rev-parse", "--verify", "--end-of-options", `${input.base}^{commit}`])).trim();
+  const options = { ...input, logs, base };
   const record = async (entry: Decision | Run) => { if (!options.dryRun) await appendLedger(directory, repo, entry); };
   const decision = (action: Decision["action"], reason: string, judge: Decision["judge"], fields: Partial<Decision> = {}): Decision => ({
     kind: "decision", id: newId(), at: now().toISOString(), action, reason, judge, worthwhile: null, scope: null, stale: [],
     signals: { changedFiles: 0, newActivityBytes: 0, minutesSinceBrief: null }, jevUsage: null, quickKey: null, session: options.session, ...fields,
   });
-  // A pass is bounded by the writer timeout plus collection, rechecks and up to three Jev requests.
-  const lock = options.dryRun ? null : await acquire(directory, repo, options.config.timeoutSeconds * 1000 + 5 * 60_000);
+  const lock = options.dryRun ? null : await acquire(directory, repo);
   if (!options.dryRun && lock === null) {
     await record(decision("coalesced", "another automatic brief is running for this checkout; it will re-check", "deterministic"));
-    return { action: "coalesced", reason: "another automatic brief is running for this checkout", repo, directory };
+    return { action: "coalesced", reason: "another automatic brief is running for this checkout", repo, directory, base };
   }
   let outcome: AutoOutcome = { action: "skip", reason: "not evaluated" };
   try {
     for (let pass = 0; pass < 2; pass += 1) {
-      const result = await evaluate(options, repo, directory, now, record, decision, pass > 0, async () => lock === null || await lock.held());
+      const result = await evaluate(options, repo, directory, now, record, decision, pass > 0, lock);
       // Report the pass that did something: a re-check that finds nothing new does not hide a written brief.
       if (pass === 0 || result.action !== "skip") outcome = result;
       // After the last pass, a marker from a later trigger stays for the next run to honor.
@@ -216,7 +219,7 @@ export async function runAuto(input: AutoOptions): Promise<AutoOutcome> {
       if (next !== tuning) await saveTuning(directory, repo, next);
     }
   }
-  return { ...outcome, repo, directory };
+  return { ...outcome, repo, directory, base };
 }
 
 const plural = (count: number, noun: string): string => `${count} ${noun}${count === 1 ? "" : "s"}`;
@@ -227,13 +230,12 @@ function age(since: string, now: Date): string {
 }
 
 /** One line on how far a stored brief can be trusted now. Source is hashed only when the cheap key moved. */
-export async function describeStoredBrief(directory: string, repo: string, now = new Date()): Promise<string> {
-  const checkpoint = await readCheckpoint(directory, repo).catch(() => null);
-  if (!checkpoint) return "The age of this brief is unknown, because its checkpoint is missing or unreadable.";
+export async function describeStoredBrief(directory: string, checkpoint: Checkpoint, now = new Date()): Promise<string> {
+  const { repo } = checkpoint;
   const changed = await (async () => {
-    if (checkpoint.checkoutKey !== undefined && checkpoint.checkoutKey === await quickKey(repo)) return 0;
-    const current = await sourceHashes(repo);
-    return new Set([...Object.keys(checkpoint.fileHashes), ...Object.keys(current)].filter((file) => checkpoint.fileHashes[file] !== current[file])).size;
+    if (checkpoint.checkoutKey !== undefined && checkpoint.checkoutKey === await quickKey(repo)) return (await quotedChanges(repo, checkpoint.quoted ?? {})).length;
+    const since = await changesSince(checkpoint, repo);
+    return since.changed.length + since.removed.length;
   })().catch(() => null);
   const state = changed === null ? "changes since then are unknown, because the checkout could not be read" : changed === 0 ? "up to date" : `${plural(changed, "source file")} changed since`;
   const last = (await readLedger(directory, repo)).filter((entry) => entry.kind === "run").at(-1);
@@ -242,9 +244,11 @@ export async function describeStoredBrief(directory: string, repo: string, now =
 
 /**
  * recheck: a trigger arrived during the previous pass, so its change must not wait out the debounce.
- * owned: false once another run took over the checkout; this one then writes no brief.
+ * lock: null for a dry run. A run that lost it stops and stores no brief.
  */
-async function evaluate(options: AutoOptions, repo: string, directory: string, now: () => Date, record: (entry: Decision | Run) => Promise<void>, decision: (action: Decision["action"], reason: string, judge: Decision["judge"], fields?: Partial<Decision>) => Decision, recheck: boolean, owned: () => Promise<boolean>): Promise<AutoOutcome> {
+async function evaluate(options: AutoOptions, repo: string, directory: string, now: () => Date, record: (entry: Decision | Run) => Promise<void>, decision: (action: Decision["action"], reason: string, judge: Decision["judge"], fields?: Partial<Decision>) => Decision, recheck: boolean, lock: Lock | null): Promise<AutoOutcome> {
+  /** Why this pass has to stop, or null while it may go on. */
+  const ended = (): string | null => lock?.lost.aborted ? SUPERSEDED : options.signal?.aborted ? CANCELLED : null;
   const state = await readAutoState(directory, repo);
   const key = await quickKey(repo);
   const sizes = Object.fromEntries(await Promise.all(options.logs.map(async (file) => [path.resolve(file), (await stat(file).catch(() => null))?.size ?? 0] as const)));
@@ -282,10 +286,9 @@ async function evaluate(options: AutoOptions, repo: string, directory: string, n
     if (seen) await remember();
     return { action: "skip", reason };
   };
-  // A brief over another requested base answers a different question; it is rebuilt, never handed back.
+  // A brief over another requested base, or an unknown one, answers a different question; it is rebuilt, never handed back.
   // The configured base moves with every push or rebase, so that alone goes through the debounce and the gate.
-  const requestedBase = options.base ? await git(repo, ["rev-parse", "--verify", "--end-of-options", `${options.base}^{commit}`]).then((value) => value.trim(), () => undefined) : undefined;
-  const rebuild = own !== null && requestedBase !== undefined && own.base !== undefined && own.base !== requestedBase;
+  const rebuild = own !== null && options.base !== undefined && own.base !== options.base;
   // Unseen, so small turns add up across checks instead of each resetting the baseline.
   if (own && !rebuild && state.quickKey === key && state.brief === own.generatedAt && newActivityBytes < MIN_ACTIVITY_BYTES) return skip("no source or activity change since the last check", "deterministic", {}, false);
   // Back off after a failed run so an unavailable provider is not retried at every agent stop.
@@ -302,30 +305,53 @@ async function evaluate(options: AutoOptions, repo: string, directory: string, n
   const base = options.base ?? await resolveBase(repo, options.config.base);
   const context = await collectRepository({ repo, base, logs: options.logs, activityText: options.activityText, activityTail: true });
   // A new worktree starts from its repository's newest brief.
-  const checkpoint = own ?? await inheritCheckpoint(directory, context, { sameBase: options.base !== undefined, save: !options.dryRun });
+  const checkpoint = own ?? await inheritCheckpoint(directory, context, { sameBase: options.base !== undefined });
   brief = checkpoint?.generatedAt ?? null;
+  /** The last check before a brief is stored or kept. Returns the quickKey of the checkout that it holds for. */
+  const assertCurrent = async (): Promise<string> => {
+    // The key is read first: an unchanged context then describes the checkout that the key names.
+    const current = await quickKey(repo);
+    await assertContextUnchanged(context);
+    if (lock !== null && !(await lock.held())) throw new Error(SUPERSEDED);
+    if (options.signal?.aborted) throw new Error(CANCELLED);
+    return current;
+  };
+  /** Skips with the brief that was weighed. One from another worktree is stored here first, so that `jevcode show` works. */
+  const keep = async (...skipped: Parameters<typeof skip>): Promise<AutoOutcome> => {
+    if (own === null && checkpoint !== null && !options.dryRun) {
+      try { await assertCurrent(); }
+      catch (error) { return { action: "failed", reason: clean(error instanceof Error ? error.message : String(error)) }; }
+      await saveCheckpoint(directory, checkpoint);
+    }
+    const reason = ended();
+    return reason === null ? skip(...skipped) : { action: "failed", reason };
+  };
   const activitySinceBrief = grown(state.briefActivity, state.briefMarks);
-  const signals = gateSignals(context, checkpoint, activitySinceBrief, now());
+  const since = checkpoint ? await changesSince(checkpoint, repo, hashesOf(context)) : { changed: context.changed, removed: [] };
+  const signals = gateSignals(context, checkpoint, since, activitySinceBrief, now());
   const counts = { changedFiles: signals.changedSinceBrief.length + signals.removedSinceBrief.length, newActivityBytes: activitySinceBrief, minutesSinceBrief: signals.minutesSinceBrief };
-  if (!checkpoint && context.changed.length === 0 && activitySinceBrief < MIN_ACTIVITY_BYTES) return skip("no changes or agent activity to brief yet", "deterministic", { signals: counts });
-  if (checkpoint && !rebuild && counts.changedFiles === 0 && activitySinceBrief < MIN_ACTIVITY_BYTES) return skip(`source matches the last brief${signals.baseMoved ? "; only the comparison base moved" : ""}`, "deterministic", { signals: counts });
+  if (!checkpoint && context.changed.length === 0 && activitySinceBrief < MIN_ACTIVITY_BYTES) return keep("no changes or agent activity to brief yet", "deterministic", { signals: counts });
+  if (checkpoint && !rebuild && counts.changedFiles === 0 && activitySinceBrief < MIN_ACTIVITY_BYTES) return keep(`source matches the last brief${checkpoint.base !== undefined && signals.baseMoved ? "; only the comparison base moved" : ""}`, "deterministic", { signals: counts });
   if (!recheck && !rebuild && checkpoint && (signals.minutesSinceBrief ?? Infinity) < tuning.debounceMinutes && counts.changedFiles < 5 * tuning.minFiles) {
-    return skip(`last brief is under ${tuning.debounceMinutes} minutes old`, "deterministic", { signals: counts }, false);
+    return keep(`last brief is under ${tuning.debounceMinutes} minutes old`, "deterministic", { signals: counts }, false);
   }
 
-  if (options.judge && checkpoint && !rebuild) signals.changes = await changesSinceBrief(repo, checkpoint, await readSnapshot(directory, repo), signals.changedSinceBrief, signals.removedSinceBrief);
+  if (options.judge && checkpoint && !rebuild) signals.changes = await changesSinceBrief(repo, checkpoint, signals.changedSinceBrief, signals.removedSinceBrief);
+  const abort = new AbortController();
+  const signal = AbortSignal.any([abort.signal, ...(options.signal ? [options.signal] : []), ...(lock ? [lock.lost] : [])]);
   let judgment: GateJudgment;
   try {
     judgment = rebuild ? { worthwhile: 1, scope: "full", stale: [...SECTIONS], judge: "heuristic", usage: null }
-      : options.judge ? await jevGate(options.judge, signals, options.signal) : heuristicGate(signals, tuning.minFiles);
+      : options.judge ? await jevGate(options.judge, signals, signal) : heuristicGate(signals, tuning.minFiles);
   }
   catch (error) {
-    if (options.signal?.aborted) return { action: "failed", reason: CANCELLED };
+    const reason = ended();
+    if (reason !== null) return { action: "failed", reason };
     judgment = { ...heuristicGate(signals, tuning.minFiles), error: error instanceof Error ? clean(error.message) : "Jev was unavailable" };
   }
   const judged = { worthwhile: judgment.worthwhile, scope: judgment.scope, stale: judgment.stale, jevUsage: judgment.usage, signals: counts };
   if (judgment.scope === "skip" || judgment.worthwhile < tuning.gateThreshold) {
-    const outcome = await skip(`${judgment.judge} judged a refresh not worthwhile (${judgment.worthwhile.toFixed(2)} < ${tuning.gateThreshold})`, judgment.judge, judged);
+    const outcome = await keep(`${judgment.judge} judged a refresh not worthwhile (${judgment.worthwhile.toFixed(2)} < ${tuning.gateThreshold})`, judgment.judge, judged);
     return { ...outcome, judgment };
   }
   if (options.dryRun) return { action: "run", reason: `would run a ${judgment.scope} brief for ${judgment.stale.join(", ")}`, judgment };
@@ -335,16 +361,14 @@ async function evaluate(options: AutoOptions, repo: string, directory: string, n
   const unstable = update ? new Set([...judgment.stale, ...unstableSections(checkpoint.brief, checkpoint.fileHashes, context), ...(signals.baseMoved ? ["changes", "diagrams"] : [])]) : null;
   const stale = unstable ? SECTIONS.filter((section) => unstable.has(section)) : [...SECTIONS];
   const why = rebuild ? "another comparison base was requested"
-    : `${judgment.judge} judged ${judgment.scope === "update" ? "an" : "a"} ${judgment.scope} refresh worthwhile (${judgment.worthwhile.toFixed(2)})${signals.baseMoved ? "; the comparison base moved" : ""}`;
-  if (options.signal?.aborted) return { action: "failed", reason: CANCELLED, judgment };
-  if (!(await owned())) return { action: "failed", reason: SUPERSEDED, judgment };
+    : `${judgment.judge} judged ${judgment.scope === "update" ? "an" : "a"} ${judgment.scope} refresh worthwhile (${judgment.worthwhile.toFixed(2)})${!signals.baseMoved ? "" : checkpoint?.base === undefined ? "; the last brief does not name its comparison base" : "; the comparison base moved"}`;
+  const reason = ended();
+  if (reason !== null) return { action: "failed", reason, judgment };
   const chosen = decision("run", why, judgment.judge, { quickKey: key, ...judged, stale });
   await record(chosen);
-  const prompt = buildPrompt(context, undefined, previousContext(checkpoint, context),
+  const prompt = buildPrompt(context, undefined, previousContext(checkpoint, since),
     update ? { previous: checkpoint.brief, stale, changedSinceBrief: signals.changedSinceBrief, baseMoved: signals.baseMoved, evidence: checkpoint.evidence } : undefined);
   const started = Date.now();
-  const abort = new AbortController();
-  const signal = options.signal ? AbortSignal.any([options.signal, abort.signal]) : abort.signal;
   // Stop the writer as soon as its brief could not be published. Staging, a database or a lockfile
   // moves the cheap key without touching collected source, so the real check confirms before the stop.
   let stopped: string | null = null;
@@ -355,7 +379,6 @@ async function evaluate(options: AutoOptions, repo: string, directory: string, n
     if (checking || signal.aborted) return;
     checking = true;
     void (async () => {
-      if (!(await owned())) { stop(SUPERSEDED); return; }
       const current = await quickKey(repo);
       if (current === seen) return;
       // A check that could not run proves nothing; the final check still protects the checkpoint.
@@ -374,14 +397,11 @@ async function evaluate(options: AutoOptions, repo: string, directory: string, n
       context, prompt, writers: options.writers, deadline: started + options.config.timeoutSeconds * 1000, signal,
       judge: options.judge, verifyThreshold: tuning.verifyThreshold, carry: update ? { previous: checkpoint.brief, stale } : undefined, spent, log: options.log,
     });
-    // The claim check ran after the last freshness check, so all three are checked right before publishing.
-    // The key is read first: an unchanged context then describes the checkout that the key names.
-    const published = await quickKey(repo);
-    await assertContextUnchanged(context);
+    const written = await checkpointOf(context, result.brief);
+    // The claim check ran after the last freshness check.
+    const published = await assertCurrent();
     if (signal.aborted) throw new Error(CANCELLED);
-    if (!(await owned())) throw new Error(SUPERSEDED);
-    await saveCheckpoint(directory, context, result.brief, renderBrief(result.brief, context), published);
-    await saveSnapshot(directory, context);
+    await saveCheckpoint(directory, { ...written, checkoutKey: published });
     const total = judgment.usage && result.jevUsage ? { input: judgment.usage.input + result.jevUsage.input, output: judgment.usage.output + result.jevUsage.output } : judgment.usage ?? result.jevUsage;
     brief = context.generatedAt;
     await record(run({ ok: true, writer: result.writer, model: result.model, attempts: result.attempts, writerUsage: foldWriterUsage(result.writerUsage), jevUsage: total, churn: churn(checkpoint?.brief ?? null, result.brief, update ? stale : undefined), weakClaims: result.weakClaims, removedClaims: result.removedClaims, unsupportedAtDefault: result.unsupportedAtDefault, removed: result.removed }));
@@ -395,8 +415,7 @@ async function evaluate(options: AutoOptions, repo: string, directory: string, n
       : undefined;
     return { action: "run", reason: `${judgment.scope} brief written by ${result.writer}`, judgment, briefPath: renderedPath(directory, repo), usage };
   } catch (error) {
-    const message = stopped ?? (options.signal?.aborted ? CANCELLED
-      : error instanceof Error && error.name !== "ZodError" ? clean(error.message) : "the generated brief did not satisfy the report contract");
+    const message = stopped ?? ended() ?? (error instanceof Error && error.name !== "ZodError" ? clean(error.message) : "the generated brief did not satisfy the report contract");
     await record(run({ error: message.slice(0, 500), writer: spent.writer, model: spent.model, attempts: spent.attempts, writerUsage: foldWriterUsage(spent.usage) }));
     return { action: "failed", reason: message, judgment };
   } finally {
