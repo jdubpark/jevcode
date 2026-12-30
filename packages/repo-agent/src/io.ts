@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { lstat, readFile, realpath } from "node:fs/promises";
+import { lstat, open, readFile, realpath, rename, rm } from "node:fs/promises";
 import path from "node:path";
 import { isSkippedPath, normalizePath } from "@jevcode/codebase-map";
 import { runGit } from "@jevcode/evidence-engine/git-run";
@@ -26,6 +26,16 @@ export async function git(root: string, args: string[]): Promise<string> {
   } catch {
     throw new Error(`Git could not complete ${args[0] ?? "the request"}. Check the repository and revision.`);
   }
+}
+
+/** Readers see the old content or the new content, never a part of it. */
+export async function replaceFile(target: string, content: string): Promise<void> {
+  const temporary = `${target}.${process.pid}.tmp`;
+  try {
+    const file = await open(temporary, "w", 0o600);
+    try { await file.writeFile(content); } finally { await file.close(); }
+    await rename(temporary, target);
+  } finally { await rm(temporary, { force: true }); }
 }
 
 /** Reject symlinks, including symlinked parents, escapes, binaries and secret paths. */

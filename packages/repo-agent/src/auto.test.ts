@@ -1,13 +1,14 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
-import { lineChanges, runAuto, type AutoOptions } from "./auto.js";
+import { describeStoredBrief, lineChanges, runAuto, type AutoOptions } from "./auto.js";
 import { carryForward, generateBrief, unstableSections, type Writer } from "./brief.js";
 import { collectRepository } from "./collect.js";
 import { AutoConfigSchema } from "./config.js";
+import { healthWarning } from "./health.js";
 import { hash } from "./io.js";
 import { parseHookPayload } from "./hook.js";
 import { heuristicGate, jevGate, type GateSignals, type JevQuestion, type JevTransport } from "./jev.js";
@@ -606,6 +607,60 @@ describe("automatic refresh", () => {
     expect(await auto(root, state, { ...host, base: head, activityText: slid, writers: [rebuilt], now: later(41) })).toMatchObject({ action: "run", reason: "full brief written by muse" });
     expect((await readCheckpoint(state, root))?.base).toBe(head);
   });
+
+  it("warns after failures in a row across checkouts, ignores moved and cancelled runs, and clears on a success", async () => {
+    const state = await scratch("jevcode-auto-state-");
+    const roots = [await fixture(), await fixture(), await fixture(), await fixture()];
+    for (const root of roots) await writeFile(path.join(root, "README.md"), "# Example\n\nChanged.\n");
+    const failing = (message: string) => ({ writers: [writer("muse", [new Error(message)])] });
+    await auto(roots[0]!, state, { ...failing("OpenCode exited with code 1"), now: later(0) });
+    await auto(roots[1]!, state, { ...failing("OpenCode exited with code 1"), now: later(1) });
+    await auto(roots[2]!, state, { ...failing("Source changed during review."), now: later(2) });
+    await auto(roots[2]!, state, { ...failing("Briefing cancelled; no successful checkpoint was saved."), now: later(3) });
+    expect(await healthWarning(state)).toBeNull();
+    await auto(roots[2]!, state, { ...failing("OpenCode exited with code 1"), now: later(4) });
+    expect(await healthWarning(state)).toMatch(/3 runs in a row.* since \d{4}-\d\d-\d\d \d\d:\d\d UTC\. Last success: unknown\.\nLast error: .*OpenCode exited with code 1/);
+    await auto(roots[3]!, state, { now: later(5) });
+    expect(await healthWarning(state)).toBeNull();
+  }, 30_000);
+
+  it("says how old a stored brief is and how many source files changed since", async () => {
+    const root = await fixture();
+    const state = await scratch("jevcode-auto-state-");
+    await writeFile(path.join(root, "src/auth/policy.ts"), "export const allowed = () => true;\n");
+    await auto(root, state, {});
+    const written = Date.parse((await readCheckpoint(state, root))!.generatedAt);
+    const after = (minutes: number) => describeStoredBrief(state, root, new Date(written + minutes * 60_000));
+    expect(await after(5)).toBe("Written 5 min ago; up to date.");
+    await exec("git", ["-C", root, "add", "-A"]);
+    expect(await after(180)).toBe("Written 3 h ago; up to date.");
+    await writeFile(path.join(root, "src/auth/policy.ts"), "export const allowed = () => null;\n");
+    await rm(path.join(root, "src/api/index.ts"));
+    await auto(root, state, { writers: [writer("muse", [new Error("OpenCode exited with code 1")])], judge: judge({ worthwhile: 0.9 }), now: later(60) });
+    expect(await after(180)).toBe("Written 3 h ago; 2 source files changed since. The last refresh failed; jevcode status shows why.");
+  }, 30_000);
+
+  it("reads a store written before briefs recorded a base, a brief key or an origin", async () => {
+    const root = await fixture();
+    const state = await scratch("jevcode-auto-state-");
+    await auto(root, state, {});
+    await writeFile(path.join(root, "src/auth/policy.ts"), "export const allowed = () => true;\n");
+    await auto(root, state, { now: later(0) });
+    const drop = async (suffix: string, keys: string[]) => {
+      const file = path.join(state, hash(root) + suffix);
+      const stored = JSON.parse(await readFile(file, "utf8"));
+      for (const key of keys) delete stored[key];
+      await writeFile(file, JSON.stringify(stored));
+    };
+    await drop(".json", ["base", "coverage", "inheritedFrom"]);
+    await drop(".auto.json", ["briefKey"]);
+    for (const file of await readdir(state)) if (/family|health/.test(file)) await rm(path.join(state, file));
+    expect(await auto(root, state, { now: later(1) })).toMatchObject({ action: "skip", reason: "no source or activity change since the last check" });
+    expect(await describeStoredBrief(state, root)).toContain("; up to date.");
+    expect(await healthWarning(state)).toBeNull();
+    await writeFile(path.join(root, "README.md"), "# Example\n\nRewritten.\n");
+    expect(await auto(root, state, { judge: judge({ worthwhile: 0.9, scope: "update" }), now: later(30) })).toMatchObject({ action: "run", reason: "update brief written by muse" });
+  }, 30_000);
 
   const commit = (root: string, message: string) => exec("git", ["-C", root, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qam", message]);
 

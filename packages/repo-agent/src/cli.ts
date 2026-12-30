@@ -2,14 +2,15 @@
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { runAuto } from "./auto.js";
+import { describeStoredBrief, runAuto } from "./auto.js";
 import { CANCELLED, generateBrief, nothingSpent } from "./brief.js";
 import { collectRepository, contextFingerprint, repositoryRoot } from "./collect.js";
 import { configPath, defaultStateDirectory, loadConfig } from "./config.js";
+import { healthWarning, recordFailure, recordSuccess } from "./health.js";
 import { launchFromHook } from "./hook.js";
 import { clean } from "./io.js";
 import { jevFromEnv } from "./jev.js";
-import { appendLedger, calibrate, churn, foldWriterUsage, newId, readLedger, readTuning, saveTuning, type LedgerEntry, type Verdict } from "./learning.js";
+import { appendLedger, calibrate, churn, foldWriterUsage, newId, readLedger, readTuning, recentRuns, saveTuning, type LedgerEntry, type Verdict } from "./learning.js";
 import { buildPrompt, SECTIONS } from "./prompt.js";
 import { referencedEvidence, renderBrief } from "./report.js";
 import { writersFor, type RunnerName } from "./runner.js";
@@ -98,7 +99,10 @@ async function main(): Promise<void> {
   const timeout = Number(values.timeout ?? "600");
   if (!Number.isFinite(timeout) || timeout < 10 || timeout > 1800) throw new Error("Timeout must be between 10 and 1800 seconds.");
   if (command === "optin") { await write("Automatic briefs are on for every repository\n"); return; }
-  const config = await loadConfig();
+  const config = await loadConfig().catch(async (error: unknown) => {
+    if (command === "auto" && !values["dry-run"]) await recordFailure(stateOption, error instanceof Error ? error.message : String(error), new Date()).catch(() => {});
+    throw error;
+  });
   // OpenCode models are provider/model; a bare model name (for example a Codex model) selects Codex,
   // so callers that pass only --model keep working.
   const runner = (values.runner ?? (values.model && !values.model.includes("/") ? "codex" : "muse")) as RunnerName;
@@ -136,10 +140,12 @@ async function main(): Promise<void> {
   if (command === "show" || command === "status" || command === "feedback") {
     const repo = await repositoryRoot(values.repo ?? process.cwd());
     const directory = await resolveStateDirectory(stateOption, repo);
+    const warning = await healthWarning(directory);
     if (command === "show") {
+      if (warning) await write(`${warning}\n\n`);
       const rendered = await readFile(renderedPath(directory, repo), "utf8").catch(() => null);
       if (rendered === null) throw new Error("No generated brief exists for this checkout yet. Run jevcode brief or jevcode auto.");
-      await write(rendered);
+      await write(`${await describeStoredBrief(directory, repo)}\n\n${rendered}`);
       return;
     }
     if (command === "feedback") {
@@ -161,10 +167,17 @@ async function main(): Promise<void> {
     const describe = (entry: LedgerEntry): string => entry.kind === "decision" ? `${entry.at} ${entry.action} (${entry.judge}): ${entry.reason}`
       : entry.kind === "run" ? `${entry.at} ${entry.ok ? "brief" : "failed"} by ${entry.writer ?? "none"}${entry.writerUsage ? `, ${entry.writerUsage.input + entry.writerUsage.output} writer tokens` : ""}${entry.churn !== null ? `, churn ${entry.churn.toFixed(2)}` : ""}${entry.error ? `: ${entry.error}` : ""}`
         : `${entry.at} feedback ${entry.verdict}${entry.section ? ` on ${entry.section}` : ""}`;
+    const now = Date.now();
+    const week = await recentRuns(directory, new Date(now - 7 * 24 * 3_600_000));
+    const today = week.filter((entry) => Date.parse(entry.at) >= now - 24 * 3_600_000);
+    const tokens = (runs: typeof week) => runs.reduce((total, entry) => total + (entry.writerUsage ? entry.writerUsage.input + entry.writerUsage.output : 0), 0).toLocaleString("en-US");
+    const unreported = week.filter((entry) => entry.writerUsage === null).length;
     await write([
+      ...(warning ? [warning, ""] : []),
       `Repository: ${repo}`, `Automatic briefs: ${config.enabled ? "enabled globally" : "disabled globally"} (${configPath()})`,
       `Writers: ${writers.map((writer) => `${writer.id} ${writer.model ?? "default"}`).join(" → ")}`,
       `Jev: ${jevFromEnv() ? "TypeSafe key available" : "no key; heuristic gate, claims unchecked"}`,
+      `Writer tokens in all checkouts, cached input included: ${tokens(today)} in 24 hours, ${tokens(week)} in 7 days${unreported ? ` (${unreported} of ${week.length} runs reported no usage)` : ""}`,
       `Latest brief: ${checkpoint ? `${checkpoint.generatedAt} (${renderedPath(directory, repo)})` : "none"}`,
       `Tuning: gate ${tuning.gateThreshold}, debounce ${tuning.debounceMinutes} min, min files ${tuning.minFiles}, verify ${tuning.verifyThreshold}${tuning.adjustedAt ? `, last evaluated ${tuning.adjustedAt}` : ""}`,
       ...tuning.history.slice(-3).map((entry) => `  ${entry.at} ${entry.field} ${entry.from} → ${entry.to}: ${entry.reason}`),
@@ -208,6 +221,7 @@ async function main(): Promise<void> {
   if (!values["no-state"]) {
     await saveCheckpoint(stateDir, context, brief, rendered);
     await saveSnapshot(stateDir, context);
+    await recordSuccess(stateDir, new Date());
     await record({ ok: true, writer: result.writer, model: result.model, attempts: result.attempts, writerUsage: foldWriterUsage(result.writerUsage), jevUsage: result.jevUsage, churn: churn(previous?.brief ?? null, brief), weakClaims: result.weakClaims, removedClaims: result.removedClaims, unsupportedAtDefault: result.unsupportedAtDefault, removed: result.removed });
   }
 }

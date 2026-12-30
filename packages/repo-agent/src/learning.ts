@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { appendFile, mkdir, open, readFile, rename, rm } from "node:fs/promises";
+import { appendFile, mkdir, open, readdir, readFile, rename, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import { hash } from "./io.js";
@@ -63,12 +63,26 @@ export async function appendLedger(directory: string, repo: string, entry: Ledge
 }
 
 /** Unreadable lines are skipped: the ledger informs tuning but never blocks a brief. */
+const parseLedger = (lines: string[]): LedgerEntry[] => lines.flatMap((line) => {
+  try { const parsed = LedgerEntrySchema.safeParse(JSON.parse(line)); return parsed.success ? [parsed.data] : []; }
+  catch { return []; }
+});
+
 export async function readLedger(directory: string, repo: string, limit = 400): Promise<LedgerEntry[]> {
   const raw = await readFile(ledgerPath(directory, repo), "utf8").catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return ""; throw error; });
-  return raw.split("\n").filter(Boolean).slice(-limit).flatMap((line) => {
-    try { const parsed = LedgerEntrySchema.safeParse(JSON.parse(line)); return parsed.success ? [parsed.data] : []; }
-    catch { return []; }
-  });
+  return parseLedger(raw.split("\n").filter(Boolean).slice(-limit));
+}
+
+/** Every checkout's runs since a time. A ledger that nothing was added to since then is not read. */
+export async function recentRuns(directory: string, since: Date): Promise<Run[]> {
+  const runs: Run[] = [];
+  for (const name of (await readdir(directory).catch(() => [])).filter((entry) => entry.endsWith(".ledger.jsonl"))) {
+    const file = path.join(directory, name);
+    if (((await stat(file).catch(() => null))?.mtimeMs ?? 0) < since.getTime()) continue;
+    const entries = parseLedger((await readFile(file, "utf8").catch(() => "")).split("\n").filter((line) => line.includes('"kind":"run"')));
+    runs.push(...entries.filter((entry): entry is Run => entry.kind === "run" && entry.at >= since.toISOString()));
+  }
+  return runs;
 }
 
 export async function readTuning(directory: string, repo: string): Promise<Tuning> {

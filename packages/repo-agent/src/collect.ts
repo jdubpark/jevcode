@@ -140,15 +140,21 @@ export function contextFingerprint(context: RepoContext): string {
   return hash(JSON.stringify([context.head, Object.entries(context.files).sort(([a], [b]) => a.localeCompare(b))]));
 }
 
+/** Hashes of the source files a brief covers, as they are now. */
+export async function sourceHashes(repo: string): Promise<Record<string, string>> {
+  const hashes = Object.create(null) as Record<string, string>;
+  await scanRepo(repo, { async visit(file) {
+    if (eligible(file.path) && await realpath(path.join(repo, file.path)).catch(() => "") === path.join(repo, file.path)) hashes[file.path] = file.hash;
+  } });
+  return hashes;
+}
+
 /** Recheck the whole collected source scope, including uncited changes and deleted-file patches. */
 export async function assertContextUnchanged(context: RepoContext): Promise<void> {
   const head = await git(context.repo, ["rev-parse", "--verify", "HEAD"]).then((value) => value.trim(), () => null);
   if (head !== context.head) throw new Error("HEAD changed during review. Run the brief again; no checkpoint was saved.");
-  const files: { path: string; hash: string }[] = [];
-  await scanRepo(context.repo, { async visit(file) {
-    if (eligible(file.path) && await realpath(path.join(context.repo, file.path)).catch(() => "") === path.join(context.repo, file.path)) files.push(file);
-  } });
-  if (files.length !== Object.keys(context.files).length || files.some((file) => context.files[file.path]?.hash !== file.hash)) {
+  const files = Object.entries(await sourceHashes(context.repo));
+  if (files.length !== Object.keys(context.files).length || files.some(([file, current]) => context.files[file]?.hash !== current)) {
     throw new Error("Source changed during review. Run the brief again; no checkpoint was saved.");
   }
 }

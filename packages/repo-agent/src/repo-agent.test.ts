@@ -497,6 +497,24 @@ setInterval(() => {}, 1000);
     expect(ledger.at(-1)).toMatchObject({ kind: "run", ok: false, attempts: 1, writer: "muse", writerUsage: { input: 700, output: 30 } });
   }, 30_000);
 
+  it("opens status and show with the warning when briefs keep failing, also for invalid settings", async () => {
+    const root = await fixture();
+    const outside = await mkdtemp(path.join(tmpdir(), "jevcode-health-"));
+    temporary.push(outside);
+    const state = path.join(outside, "state");
+    await mkdir(path.join(outside, "jevcode"));
+    const settings = path.join(outside, "jevcode/auto.json");
+    await writeFile(settings, "{ not json");
+    const cli = new URL("../dist/cli.js", import.meta.url).pathname;
+    const jevcode = (...args: string[]) => exec(process.execPath, [cli, ...args, "--repo", root, "--state-dir", state], { env: { ...process.env, XDG_CONFIG_HOME: outside, JEV_API_KEY: "", TYPESAFE_API_KEY: "" } }).catch((error: { stdout: string; stderr: string }) => error);
+    for (let run = 0; run < 3; run += 1) expect((await jevcode("auto")).stderr).toContain(`Invalid Jevcode auto configuration in ${settings}`);
+    await rm(settings);
+    expect((await jevcode("status")).stdout).toMatch(/^Automatic briefs are failing: 3 runs in a row[^\n]*\nLast error: Invalid Jevcode auto configuration/);
+    const shown = await jevcode("show");
+    expect(shown.stdout).toMatch(/^Automatic briefs are failing: 3 runs in a row/);
+    expect(shown.stderr).toContain("No generated brief exists");
+  }, 30_000);
+
   it("falls back from Muse to DeepSeek through the CLI and records the writer that succeeded", async () => {
     const root = await fixture();
     const brief = JSON.stringify({ ...report(), review: [] });

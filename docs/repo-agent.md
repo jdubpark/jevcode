@@ -199,9 +199,18 @@ exclude rules are used. Every field is optional:
 
 `base` is `merge-base` (the merge base with the upstream default branch, or HEAD on
 the default branch itself), `head` (uncommitted work only), or a revision.
-`jevcode show` prints the latest brief. `jevcode status` prints global settings,
-tuning and recent decisions, plus whether the API key is visible; it does not
-report per-repository state. Neither command calls a model. Both read the session
+`jevcode show` prints the latest brief below one line that says how old it is and
+how many source files changed since. `jevcode status` prints global settings,
+tuning and recent decisions, the writer tokens of all checkouts in the last day
+and week, and whether the API key is visible. Neither command calls a model.
+
+Hook runs have no terminal, so failures would otherwise stay in `auto.log`. Each
+automatic run updates `health.json` in the state directory: `failures` (runs that
+failed in a row, counted over all checkouts), `since`, `lastError` and
+`lastSuccess`. From three failures in a row, `jevcode show` and `jevcode status`
+start with a warning and the last error. One successful brief clears it. Skips, a
+checkout that moved during the run and a cancelled run do not count. A wrapper
+that starts the hook can read this file to show the same warning. Automatic runs read the session
 transcript's tail, not its beginning, so a long live session contributes its
 recent activity.
 
@@ -360,7 +369,8 @@ Successful briefs save source hashes, the generated report and cited activity/di
 each checkpoint are the rendered brief (`.md`), the outcome ledger
 (`.ledger.jsonl`), tuning (`.tuning.json`), the redacted snapshot of dirty
 files the refresh gate diffs against (`.snapshot.json`) and automatic-run state
-(`.auto.json`, `.auto.lock`); detached hook runs log to `auto.log`. Each worktree
+(`.auto.json`, `.auto.lock`); detached hook runs log to `auto.log`, and
+`health.json` covers all checkouts. Each worktree
 keeps its own state. The next run receives changed/removed paths and unresolved
 questions from that brief. This is a comparison with the last generated brief,
 not the last human review; it does not advance the Git diff base or retain old

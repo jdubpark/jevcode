@@ -25,7 +25,9 @@ export async function loadConfig(file = configPath()): Promise<AutoConfig> {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return AutoConfigSchema.parse({});
     throw error;
   }
-  const decoded: unknown = JSON.parse(raw);
+  const invalid = `Invalid Jevcode auto configuration in ${file}. Correct it, or remove the file to use the defaults.`;
+  let decoded: unknown;
+  try { decoded = JSON.parse(raw); } catch { throw new Error(invalid); }
   // `include` and `exclude` were per-repository opt-in rules. Ignore them in existing
   // config files while keeping strict validation for current settings.
   if (decoded !== null && typeof decoded === "object" && !Array.isArray(decoded)) {
@@ -33,7 +35,7 @@ export async function loadConfig(file = configPath()): Promise<AutoConfig> {
     delete (decoded as Record<string, unknown>).exclude;
   }
   const parsed = AutoConfigSchema.safeParse(decoded);
-  if (!parsed.success) throw new Error(`Invalid Jevcode auto configuration in ${file}.`);
+  if (!parsed.success) throw new Error(invalid);
   return parsed.data;
 }
 

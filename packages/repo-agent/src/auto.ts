@@ -3,8 +3,9 @@ import { link, lstat, mkdir, readFile, rename, rm, stat, writeFile } from "node:
 import path from "node:path";
 import { z } from "zod";
 import { CANCELLED, generateBrief, nothingSpent, unstableSections, type Writer } from "./brief.js";
-import { assertContextUnchanged, collectRepository, repositoryRoot, type RepoContext } from "./collect.js";
+import { assertContextUnchanged, collectRepository, repositoryRoot, sourceHashes, type RepoContext } from "./collect.js";
 import type { AutoConfig } from "./config.js";
+import { recordFailure, recordSuccess } from "./health.js";
 import { isTestPath } from "@jevcode/codebase-map";
 import { clean, git, hash, NESTED_ENV, readSource } from "./io.js";
 import { heuristicGate, jevGate, type GateJudgment, type GateSignals, type JevTransport } from "./jev.js";
@@ -44,13 +45,15 @@ export interface AutoOutcome { action: "skip" | "run" | "coalesced" | "disabled"
 const AutoStateSchema = z.object({
   quickKey: z.string().nullable(), activity: z.record(z.number()), briefActivity: z.record(z.number()).default({}),
   marks: z.record(z.string()).default({}), briefMarks: z.record(z.string()).default({}),
+  // quickKey of the checkout that the last automatic brief describes.
+  briefKey: z.string().nullable().default(null),
 });
 type AutoState = z.infer<typeof AutoStateSchema>;
 const autoBase = (directory: string, repo: string): string => path.join(directory, hash(repo));
 
 async function readAutoState(directory: string, repo: string): Promise<AutoState> {
   try { return AutoStateSchema.parse(JSON.parse(await readFile(`${autoBase(directory, repo)}.auto.json`, "utf8"))); }
-  catch { return { quickKey: null, activity: {}, briefActivity: {}, marks: {}, briefMarks: {} }; }
+  catch { return { quickKey: null, activity: {}, briefActivity: {}, marks: {}, briefMarks: {}, briefKey: null }; }
 }
 async function saveAutoState(directory: string, repo: string, state: AutoState): Promise<void> {
   const target = `${autoBase(directory, repo)}.auto.json`;
@@ -235,6 +238,11 @@ export async function runAuto(input: AutoOptions): Promise<AutoOutcome> {
       if (lock === null || pass === 1 || options.signal?.aborted || !(await lock.release())) break;
       options.log("Changes arrived during the run; re-checking once…");
     }
+    if (!options.dryRun && outcome.action === "run") await recordSuccess(directory, now());
+    if (!options.dryRun && outcome.action === "failed") await recordFailure(directory, outcome.reason, now());
+  } catch (error) {
+    if (!options.dryRun) await recordFailure(directory, error instanceof Error ? error.message : String(error), now());
+    throw error;
   } finally {
     if (!options.dryRun) {
       await lock?.unlock();
@@ -244,6 +252,28 @@ export async function runAuto(input: AutoOptions): Promise<AutoOutcome> {
     }
   }
   return { ...outcome, repo, directory };
+}
+
+const plural = (count: number, noun: string): string => `${count} ${noun}${count === 1 ? "" : "s"}`;
+function age(since: string, now: Date): string {
+  const minutes = Math.max(0, Math.round((now.getTime() - Date.parse(since)) / 60_000));
+  if (minutes < 60) return minutes === 0 ? "just now" : `${minutes} min ago`;
+  return minutes < 48 * 60 ? `${Math.round(minutes / 60)} h ago` : `${plural(Math.round(minutes / (24 * 60)), "day")} ago`;
+}
+
+/** One line on how far a stored brief can be trusted now. Source is hashed only when the cheap key moved. */
+export async function describeStoredBrief(directory: string, repo: string, now = new Date()): Promise<string> {
+  const checkpoint = await readCheckpoint(directory, repo).catch(() => null);
+  if (!checkpoint) return "The age of this brief is unknown, because its checkpoint is missing or unreadable.";
+  const { briefKey } = await readAutoState(directory, repo);
+  const changed = await (async () => {
+    if (briefKey !== null && briefKey === await quickKey(repo)) return 0;
+    const current = await sourceHashes(repo);
+    return new Set([...Object.keys(checkpoint.fileHashes), ...Object.keys(current)].filter((file) => checkpoint.fileHashes[file] !== current[file])).size;
+  })().catch(() => null);
+  const state = changed === null ? "changes since then are unknown, because the checkout could not be read" : changed === 0 ? "up to date" : `${plural(changed, "source file")} changed since`;
+  const last = (await readLedger(directory, repo)).filter((entry) => entry.kind === "run").at(-1);
+  return `Written ${age(checkpoint.generatedAt, now)}${checkpoint.inheritedFrom ? ` for another worktree, ${checkpoint.inheritedFrom}` : ""}; ${state}.${last?.ok === false ? " The last refresh failed; jevcode status shows why." : ""}`;
 }
 
 /** recheck: a trigger arrived during the previous pass, so its change must not wait out the debounce. */
@@ -269,7 +299,7 @@ async function evaluate(options: AutoOptions, repo: string, directory: string, n
     if (options.dryRun) return;
     const mark = lastMark ? { [streamKey]: lastMark } : {};
     await saveAutoState(directory, repo, {
-      quickKey: key, activity: { ...state.activity, ...sizes }, briefActivity: briefed ? { ...state.briefActivity, ...sizes } : state.briefActivity,
+      quickKey: key, briefKey: briefed ? key : state.briefKey, activity: { ...state.activity, ...sizes }, briefActivity: briefed ? { ...state.briefActivity, ...sizes } : state.briefActivity,
       marks: { ...state.marks, ...mark }, briefMarks: briefed ? { ...state.briefMarks, ...mark } : state.briefMarks,
     });
   };

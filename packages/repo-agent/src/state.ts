@@ -1,9 +1,9 @@
-import { copyFile, mkdir, open, readFile, realpath, rename, rm, stat, type FileHandle } from "node:fs/promises";
+import { copyFile, mkdir, open, readFile, realpath, rm, stat, type FileHandle } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import { BriefSchema, referencedEvidence, REMOVAL_NOTE, renderBrief, type Brief } from "./report.js";
 import { contextFingerprint, type RepoContext } from "./collect.js";
-import { clean, git, hash, readSource } from "./io.js";
+import { clean, git, hash, readSource, replaceFile } from "./io.js";
 
 const CheckpointSchema = z.object({
   version: z.literal(1), repo: z.string(), generatedAt: z.string(), fingerprint: z.string(), head: z.string().nullable(),
@@ -106,15 +106,6 @@ async function openLock(file: string): Promise<FileHandle> {
     }
   }
   throw new Error("Another briefing is saving this repository's checkpoint. The current brief was not checkpointed.");
-}
-
-async function replaceFile(target: string, content: string): Promise<void> {
-  const temporary = `${target}.${process.pid}.tmp`;
-  try {
-    const file = await open(temporary, "w", 0o600);
-    try { await file.writeFile(content); } finally { await file.close(); }
-    await rename(temporary, target);
-  } finally { await rm(temporary, { force: true }); }
 }
 
 /** Names the checkout that has the newest brief of a repository; all its worktrees share one Git directory. */
