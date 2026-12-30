@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { runAuto } from "./auto.js";
-import { generateBrief } from "./brief.js";
+import { CANCELLED, generateBrief, nothingSpent } from "./brief.js";
 import { collectRepository, contextFingerprint, repositoryRoot } from "./collect.js";
 import { configPath, defaultStateDirectory, loadConfig } from "./config.js";
 import { launchFromHook } from "./hook.js";
@@ -105,13 +105,19 @@ async function main(): Promise<void> {
   const writers = writersFor(runner, config, values.model, values.variant);
   const log = (message: string) => process.stderr.write(`${message}\n`);
 
+  // The writer runs in its own process group, so an interrupted command has to stop it itself.
+  const abort = new AbortController();
+  const cancel = () => abort.abort();
+  const listen = () => { process.once("SIGINT", cancel); process.once("SIGTERM", cancel); };
+
   if (command === "auto") {
     if (values.trigger !== undefined && !["hook", "manual", "host"].includes(values.trigger)) throw new Error("Trigger must be hook, manual or host.");
     const activityText = values["activity-stdin"] ? await readStdin(8 * 1024 * 1024, "Activity input") : undefined;
+    listen();
     const outcome = await runAuto({
       repo: values.repo ?? process.cwd(), logs: values.log ?? [], session: values.session ?? null, trigger: (values.trigger ?? "manual") as "hook" | "manual" | "host",
       dryRun: values["dry-run"] ?? false, stateDir: stateOption, config: values.timeout ? { ...config, timeoutSeconds: timeout } : config,
-      judge: values["no-verify"] ? null : jevFromEnv(), writers, log, activityText, base: values.base,
+      judge: values["no-verify"] ? null : jevFromEnv(), writers, log, activityText, base: values.base, signal: abort.signal,
     });
     if (values.format === "json") {
       // The current brief, refreshed or carried; generatedAt says which snapshot it describes.
@@ -176,27 +182,25 @@ async function main(): Promise<void> {
   const prompt = buildPrompt(context, values.question, previousContext(previous, context));
   if (command === "prompt") { process.stdout.write(prompt + "\n"); return; }
   log(`Reviewing ${context.components.length} components and ${context.changed.length} changed source paths…`);
-  const abort = new AbortController();
-  const cancel = () => abort.abort();
-  process.once("SIGINT", cancel);
-  process.once("SIGTERM", cancel);
+  listen();
   const started = Date.now();
   const tuning = values["no-state"] ? null : await readTuning(stateDir, context.repo);
   const record = async (fields: Partial<Extract<LedgerEntry, { kind: "run" }>>) => {
     if (values["no-state"]) return;
     await appendLedger(stateDir, context.repo, { kind: "run", id: newId(), at: new Date().toISOString(), trigger: "manual", decision: null, ok: false, error: null, writer: null, model: null, attempts: 0, writerUsage: null, jevUsage: null, churn: null, weakClaims: 0, removedClaims: 0, unsupportedAtDefault: 0, removed: [], elapsedMs: Date.now() - started, ...fields });
   };
+  const spent = nothingSpent();
   let result: Awaited<ReturnType<typeof generateBrief>>;
   try {
     result = await generateBrief({
       context, prompt, writers, deadline: started + timeout * 1000, signal: abort.signal,
-      judge: values["no-verify"] ? null : jevFromEnv(), verifyThreshold: tuning?.verifyThreshold ?? 0.35, log,
+      judge: values["no-verify"] ? null : jevFromEnv(), verifyThreshold: tuning?.verifyThreshold ?? 0.35, spent, log,
     });
   } catch (error) {
-    await record({ error: error instanceof Error && error.name !== "ZodError" ? clean(error.message).slice(0, 500) : "invalid report" }).catch(() => {});
+    await record({ error: error instanceof Error && error.name !== "ZodError" ? clean(error.message).slice(0, 500) : "invalid report", writer: spent.writer, model: spent.model, attempts: spent.attempts, writerUsage: foldWriterUsage(spent.usage) }).catch(() => {});
     throw error;
   } finally { process.removeListener("SIGINT", cancel); process.removeListener("SIGTERM", cancel); }
-  if (abort.signal.aborted) throw new Error("Briefing cancelled; no successful checkpoint was saved.");
+  if (abort.signal.aborted) throw new Error(CANCELLED);
   const { brief } = result;
   const rendered = renderBrief(brief, context);
   const output = values.format === "json" ? JSON.stringify({ repo: context.repo, head: context.head, base: context.base, generatedAt: context.generatedAt, fingerprint: contextFingerprint(context), brief, evidence: referencedEvidence(brief, context), coverage: context.limitations }, null, 2) + "\n" : rendered;

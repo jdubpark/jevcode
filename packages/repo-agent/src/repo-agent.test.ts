@@ -191,7 +191,8 @@ describe("repository briefing boundary", () => {
     // A previous run's removal disclosure is not handed back as an open question.
     const noted = { ...saved!, brief: { ...saved!.brief, unknowns: ["Is caching intended?", "2 generated entries were removed from changes because the cited evidence did not support them."] } };
     expect(previousContext(noted, next)).toMatchObject({ unknowns: ["Is caching intended?"] });
-    expect(await readdir(state)).toHaveLength(1);
+    // The checkpoint and the pointer for other worktrees; no temporary file or lock stays behind.
+    expect((await readdir(state)).map((file) => file.replace(/^[0-9a-f]{40}/, "")).sort()).toEqual([".family.json", ".json"]);
   });
 
   it("honors an explicit commit base and rejects changes outside the final report's citations", async () => {
@@ -462,6 +463,39 @@ process.stdin.on('end', () => {
       ]);
     }
   });
+
+  it("stops the writer when auto is terminated, and records what it had used", async () => {
+    const root = await fixture();
+    await writeFile(path.join(root, "src/auth/policy.ts"), "export const allowed = () => true;\n");
+    const outside = await mkdtemp(path.join(tmpdir(), "jevcode-cancel-"));
+    temporary.push(outside);
+    const state = path.join(outside, "state");
+    const pidFile = path.join(outside, "writer.pid");
+    for (const dir of ["bin", "tmp", "config"]) await mkdir(path.join(outside, dir));
+    await writeFile(path.join(outside, "bin/opencode"), `#!/usr/bin/env node
+if (process.argv.includes('--version')) { console.log('opencode v2.5.1'); process.exit(0); }
+console.log(JSON.stringify({ type: 'step_finish', part: { tokens: { input: 700, output: 30 } } }));
+require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+process.stdin.resume();
+setInterval(() => {}, 1000);
+`, { mode: 0o700 });
+    const env = { ...process.env, PATH: `${path.join(outside, "bin")}${path.delimiter}${originalPath ?? ""}`, TMPDIR: path.join(outside, "tmp"), XDG_CONFIG_HOME: path.join(outside, "config"), JEV_API_KEY: "", TYPESAFE_API_KEY: "" };
+    const cli = new URL("../dist/cli.js", import.meta.url).pathname;
+    const running = exec(process.execPath, [cli, "auto", "--trigger", "host", "--repo", root, "--state-dir", state, "--no-verify"], { env });
+    const settled = running.then(() => null, (error: { stdout: string }) => error);
+    let pid = 0;
+    for (let attempt = 0; attempt < 400 && pid === 0; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      pid = Number(await readFile(pidFile, "utf8").catch(() => "0"));
+    }
+    running.child.kill("SIGTERM");
+    expect((await settled)?.stdout).toContain("failed: Briefing cancelled");
+    expect(() => process.kill(pid, 0)).toThrow();
+    expect(await readdir(path.join(outside, "tmp"))).toEqual([]);
+    expect((await readdir(state)).filter((file) => file.endsWith(".lock"))).toEqual([]);
+    const ledger = (await readFile(path.join(state, (await readdir(state)).find((file) => file.endsWith(".ledger.jsonl"))!), "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+    expect(ledger.at(-1)).toMatchObject({ kind: "run", ok: false, attempts: 1, writer: "muse", writerUsage: { input: 700, output: 30 } });
+  }, 30_000);
 
   it("falls back from Muse to DeepSeek through the CLI and records the writer that succeeded", async () => {
     const root = await fixture();

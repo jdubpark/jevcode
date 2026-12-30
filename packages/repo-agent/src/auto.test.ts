@@ -231,11 +231,12 @@ describe("brief generation pipeline", () => {
     const options = { context, prompt: "assignment", deadline: Date.now() + 60_000, signal: new AbortController().signal, judge: null, verifyThreshold: 0.35, log: () => {} };
     const failing = writer("muse", [new Error("OpenCode exited with code 1")]);
     const backup = writer("deepseek", [brief()]);
-    expect(await generateBrief({ ...options, writers: [failing, backup] })).toMatchObject({ writer: "deepseek", attempts: 1, writerUsage: { input: 100, output: 20 } });
+    expect(await generateBrief({ ...options, writers: [failing, backup] })).toMatchObject({ writer: "deepseek", attempts: 2, writerUsage: { input: 100, output: 20 } });
     const invalid = brief({ architecture: [{ text: "Invented.", citations: [{ source: "src/missing.ts", line: 1 }] }] });
     const wrong = writer("muse", [invalid, invalid]);
     const result = await generateBrief({ ...options, writers: [wrong, writer("deepseek", [brief()])] });
-    expect(result.writer).toBe("deepseek");
+    // Two rejected answers from the first writer were paid for as well.
+    expect(result).toMatchObject({ writer: "deepseek", attempts: 3, writerUsage: { input: 300, output: 60 }, writerUsageComplete: false });
     expect(wrong.prompts[1]).toContain("failed validation: Brief cites unavailable source");
     expect(context.limitations.join(" ")).toContain("no Jev (TypeSafe) key");
     await expect(generateBrief({ ...options, writers: [writer("muse", [new Error("Source changed during review.")]), backup] })).rejects.toThrow("changed during");
@@ -380,7 +381,9 @@ describe("automatic refresh", () => {
     expect(await auto(root, state, { judge: judge({ worthwhile: 0.2, scope: "skip" }), now: later(30) })).toMatchObject({ action: "skip", reason: expect.stringContaining("jev judged a refresh not worthwhile") });
 
     await writeFile(path.join(root, "README.md"), "# Example\n\nA larger rewrite.\n");
-    expect(await auto(root, state, { writers: [writer("muse", [new Error("OpenCode exited with code 1")])], judge: judge({ worthwhile: 0.9 }), now: later(60) })).toMatchObject({ action: "failed" });
+    const invalid = brief({ architecture: [{ text: "Invented.", citations: [{ source: "src/missing.ts", line: 1 }] }] });
+    expect(await auto(root, state, { writers: [writer("muse", [invalid]), writer("deepseek", [invalid])], judge: judge({ worthwhile: 0.9 }), now: later(60) })).toMatchObject({ action: "failed" });
+    expect((await readLedger(state, root)).at(-1)).toMatchObject({ kind: "run", ok: false, writer: "deepseek", attempts: 4, writerUsage: { input: 400, output: 80 } });
     expect(await auto(root, state, { now: later(61) })).toMatchObject({ action: "skip", reason: expect.stringContaining("previous automatic brief failed") });
 
     process.env.JEVCODE_BRIEFING = "1";
@@ -507,6 +510,45 @@ describe("automatic refresh", () => {
     expect(await auto(root, state, { ...busy, now: later(34) })).toMatchObject({ action: "skip", reason: expect.stringContaining("previous automatic brief failed") });
     expect(edits).toBe(2);
   });
+
+  it("keeps the writer running when staging, a database or a lockfile moves but the source does not", async () => {
+    const root = await fixture();
+    const state = await scratch("jevcode-auto-state-");
+    await writeFile(path.join(root, "src/auth/policy.ts"), "export const allowed = () => true;\n");
+    await writeFile(path.join(root, "dev.sqlite3"), "a");
+    await writeFile(path.join(root, "pnpm-lock.yaml"), "lockfileVersion: '9.0'\n");
+    const steady: Writer = {
+      id: "muse", model: "m",
+      async run(_prompt, options) {
+        const wait = () => new Promise((resolve, reject) => { setTimeout(resolve, 1_500); options.signal.addEventListener("abort", () => reject(new Error("stopped")), { once: true }); });
+        await writeFile(path.join(root, "dev.sqlite3"), "ab");
+        await writeFile(path.join(root, "pnpm-lock.yaml"), "lockfileVersion: '9.1'\n");
+        await wait();
+        await exec("git", ["-C", root, "add", "-A"]);
+        await wait();
+        return { value: brief(), usage: null };
+      },
+    };
+    expect(await auto(root, state, { writers: [steady], watchMs: 50, now: later(0) })).toMatchObject({ action: "run" });
+  }, 30_000);
+
+  it("stops the writer when the command is cancelled, frees the lock, and does not back off", async () => {
+    const root = await fixture();
+    const state = await scratch("jevcode-auto-state-");
+    await writeFile(path.join(root, "src/auth/policy.ts"), "export const allowed = () => true;\n");
+    const stop = new AbortController();
+    const waiting: Writer = {
+      id: "muse", model: "m",
+      run: (_prompt, options) => new Promise((_resolve, reject) => {
+        options.signal.addEventListener("abort", () => reject(new Error("stopped")), { once: true });
+        stop.abort();
+      }),
+    };
+    expect(await auto(root, state, { writers: [waiting], signal: stop.signal, now: later(0) })).toMatchObject({ action: "failed", reason: expect.stringContaining("cancelled") });
+    expect((await readLedger(state, root)).at(-1)).toMatchObject({ kind: "run", ok: false, error: expect.stringContaining("cancelled") });
+    await expect(readFile(path.join(state, hash(root) + ".auto.lock"), "utf8")).rejects.toThrow();
+    expect(await auto(root, state, { now: later(1) })).toMatchObject({ action: "run" });
+  }, 30_000);
 
   it("reclaims stale or unreadable locks and serializes concurrent triggers", async () => {
     const root = await fixture();

@@ -14,6 +14,10 @@ export interface Writer {
   run(prompt: string, options: { repo: string; timeoutMs: number; signal: AbortSignal }): Promise<{ value: unknown; usage: WriterUsage | null }>;
 }
 
+/** Every writer call of one briefing, whether it succeeded or not. */
+export interface Spent { writer: string | null; model: string | null; attempts: number; usage: WriterUsage | null }
+export const nothingSpent = (): Spent => ({ writer: null, model: null, attempts: 0, usage: null });
+
 export interface GenerateOptions {
   context: RepoContext;
   prompt: string;
@@ -25,6 +29,8 @@ export interface GenerateOptions {
   verifyThreshold: number;
   /** Incremental mode: sections outside `stale` come from the previous brief. */
   carry?: { previous: Brief; stale: Section[] };
+  /** Filled in as model calls end, so that a caller can record what a failed briefing used. */
+  spent?: Spent;
   log: (message: string) => void;
 }
 
@@ -32,6 +38,7 @@ export interface GenerateResult {
   brief: Brief;
   writer: string;
   model: string | null;
+  /** Calls and tokens of every writer tried, including ones that failed before this writer. */
   attempts: number;
   writerUsage: WriterUsage | null;
   writerUsageComplete: boolean;
@@ -56,6 +63,7 @@ const add = <T extends JevUsage>(a: T | null, b: T | null): T | null => {
     ...(left.cacheWrite !== undefined || right.cacheWrite !== undefined ? { cacheWrite: (left.cacheWrite ?? 0) + (right.cacheWrite ?? 0) } : {}),
   } as T;
 };
+export const CANCELLED = "Briefing cancelled; no successful checkpoint was saved.";
 const repairable = (error: unknown): boolean => error instanceof Error && (error.name === "ZodError" || error.message.startsWith("Brief cites"));
 // Another writer cannot fix a moving checkout or a cancellation.
 const terminal = (error: unknown): boolean => error instanceof Error && /changed during|cancelled/.test(error.message);
@@ -85,10 +93,11 @@ export function carryForward(fresh: Brief, carry: GenerateOptions["carry"], cont
 
 export async function generateBrief(options: GenerateOptions): Promise<GenerateResult> {
   const failures: string[] = [];
+  const spent = options.spent ?? nothingSpent();
   for (const [position, writer] of options.writers.entries()) {
     if (Date.now() >= options.deadline) break;
     try {
-      const result = await writeWith(writer, options);
+      const result = await writeWith(writer, options, spent);
       return { ...result, writerUsageComplete: position === 0 && result.writerUsageComplete };
     }
     catch (error) {
@@ -103,25 +112,25 @@ export async function generateBrief(options: GenerateOptions): Promise<GenerateR
   throw new Error(`No validated brief was produced (${failures.join("; ") || "no writer available"}); no checkpoint was saved.`);
 }
 
-async function writeWith(writer: Writer, options: GenerateOptions): Promise<GenerateResult> {
+async function writeWith(writer: Writer, options: GenerateOptions, spent: Spent): Promise<GenerateResult> {
   const { context, prompt, signal } = options;
   let request = prompt;
-  let attempts = 0;
-  let writerUsage: WriterUsage | null = null;
   let writerUsageComplete = true;
   let brief: Brief | undefined;
   const call = async (text: string): Promise<unknown> => {
     const remaining = options.deadline - Date.now();
     if (remaining <= 0) throw new Error("Briefing timed out; no successful checkpoint was saved.");
-    attempts += 1;
+    spent.writer = writer.id;
+    spent.model = writer.model;
+    spent.attempts += 1;
     try {
       const result = await writer.run(text, { repo: context.repo, timeoutMs: remaining, signal });
-      writerUsage = add(writerUsage, result.usage);
+      spent.usage = add(spent.usage, result.usage);
       if (result.usage === null) writerUsageComplete = false;
       return result.value;
     } catch (error) {
       // An unparseable answer still consumed a full model run.
-      writerUsage = add(writerUsage, (error as { usage?: JevUsage | null }).usage ?? null);
+      spent.usage = add(spent.usage, (error as { usage?: WriterUsage | null }).usage ?? null);
       if (!(error as { usage?: WriterUsage | null }).usage) writerUsageComplete = false;
       throw error;
     }
@@ -141,7 +150,7 @@ async function writeWith(writer: Writer, options: GenerateOptions): Promise<Gene
     }
     try {
       brief = await validateBrief(carryForward(BriefSchema.parse(raw), options.carry, context), context);
-      if (signal.aborted) throw new Error("Briefing cancelled; no successful checkpoint was saved.");
+      if (signal.aborted) throw new Error(CANCELLED);
     } catch (error) {
       if (!repairable(error) || contractRepaired) throw error;
       contractRepaired = true;
@@ -153,7 +162,7 @@ async function writeWith(writer: Writer, options: GenerateOptions): Promise<Gene
   }
   if (!brief) throw new Error("No validated brief was produced; no checkpoint was saved.");
   const checked = await verify(writer, brief, options, call);
-  return { brief: checked.brief, writer: writer.id, model: writer.model, attempts, writerUsage, writerUsageComplete, jevUsage: checked.jevUsage, weakClaims: checked.weakClaims, removedClaims: checked.removed.length, unsupportedAtDefault: checked.unsupportedAtDefault, removed: checked.removed };
+  return { brief: checked.brief, writer: writer.id, model: writer.model, attempts: spent.attempts, writerUsage: spent.usage, writerUsageComplete, jevUsage: checked.jevUsage, weakClaims: checked.weakClaims, removedClaims: checked.removed.length, unsupportedAtDefault: checked.unsupportedAtDefault, removed: checked.removed };
 }
 
 /**

@@ -6,7 +6,7 @@ import path from "node:path";
 import { isSecretName } from "@jevcode/codebase-map";
 import { listRepoFiles } from "@jevcode/codebase-map/node";
 import { isSecretPath } from "@jevcode/evidence-engine/redactor";
-import type { Writer, WriterUsage } from "./brief.js";
+import { CANCELLED, type Writer, type WriterUsage } from "./brief.js";
 import type { AutoConfig } from "./config.js";
 import { NESTED_ENV } from "./io.js";
 import { BRIEF_JSON_SCHEMA } from "./report.js";
@@ -67,7 +67,7 @@ function runProcess(options: ProcessOptions): Promise<void> {
       killed = setTimeout(() => { kill("SIGKILL"); escalated = true; finish(); }, 2_000);
     };
     const timer = setTimeout(() => stop("Briefing timed out; no successful checkpoint was saved."), options.timeoutMs);
-    const abort = () => stop("Briefing cancelled; no successful checkpoint was saved.");
+    const abort = () => stop(CANCELLED);
     options.signal?.addEventListener("abort", abort, { once: true });
     if (options.onStdout) child.stdout?.on("data", options.onStdout);
     // Drain diagnostics without replaying private agent logs into the human-facing output.
@@ -216,7 +216,6 @@ export function parseOpenCodeEvents(stdout: string): { text: string; usage: Writ
 
 /** An answer that is not one parseable JSON object; the writer gets one chance to correct it. */
 export class WriterFormatError extends Error {
-  usage: WriterUsage | null = null;
   constructor(message: string, readonly answer: string) { super(message); this.name = "WriterFormatError"; }
 }
 
@@ -327,18 +326,22 @@ export async function runOpenCode(options: OpenCodeOptions): Promise<{ value: un
     const args = openCodeRunArgs({ repo: options.repo, model: options.model, variant: options.variant, major });
     const chunks: Buffer[] = [];
     let bytes = 0;
+    const events = () => parseOpenCodeEvents(Buffer.concat(chunks).toString("utf8"));
+    // A stopped, failed or unusable run still used the tokens of the steps it finished.
+    const spent = (error: unknown): never => { throw Object.assign(error as Error, { usage: events().usage }); };
     await runProcess({
       command, args, cwd: options.repo, input: options.prompt, timeoutMs: options.timeoutMs ?? 600_000, signal: options.signal,
       env,
       onStdout: (chunk) => { bytes += chunk.length; if (bytes <= 32 * 1024 * 1024) chunks.push(chunk); },
       exitMessage: (code) => `OpenCode exited with code ${String(code)} for ${options.model}. Check opencode auth and the model name; no checkpoint was saved.`,
       missingMessage: "Could not start OpenCode. Install the OpenCode CLI and authenticate the provider, or use --runner codex.",
-    });
-    const events = parseOpenCodeEvents(Buffer.concat(chunks).toString("utf8"));
-    if (!events.text) throw new Error(`${events.error ?? "OpenCode returned no answer"} for ${options.model}; no checkpoint was saved.`);
-    if (events.text.length > 100_000) throw new Error("The writer returned an oversized brief.");
-    try { return { value: extractJson(events.text), usage: events.usage }; }
-    catch (error) { if (error instanceof WriterFormatError) error.usage = events.usage; throw error; }
+    }).catch(spent);
+    const { text, usage, error } = events();
+    try {
+      if (!text) throw new Error(`${error ?? "OpenCode returned no answer"} for ${options.model}; no checkpoint was saved.`);
+      if (text.length > 100_000) throw new Error("The writer returned an oversized brief.");
+      return { value: extractJson(text), usage };
+    } catch (failure) { return spent(failure); }
   } finally {
     await rm(temporary, { recursive: true, force: true });
   }

@@ -153,8 +153,9 @@ available:
    the excerpt they used to cite comes along as text. Other sections are
    carried forward verbatim, fresh open questions join the carried ones, and
    the claim check covers the merged brief. The checkout is polled every 15
-   seconds while the writer runs, and the writer is stopped as soon as it
-   moves, since its brief would fail the freshness check anyway.
+   seconds while the writer runs. When something moved, the freshness check runs,
+   and the writer is stopped only when HEAD or collected source changed. Staging
+   files, a database or a lockfile does not stop it.
 
 The configured base moves with every push, pull or rebase. That alone does not
 force a run: the debounce and the gate decide as usual, and the ledger says that
@@ -225,13 +226,18 @@ envelope (`repo`, `head`, `base`, `generatedAt`, `fingerprint`, `brief`,
 `evidence`, `coverage`), or `brief: null` when none exists yet. A skipped run
 returns the existing brief; `generatedAt` says which snapshot it describes.
 The exit code is non-zero only when a refresh was attempted and failed.
+SIGINT and SIGTERM stop the writer and its process group, release the lock and
+record a cancelled run, which does not count as a failure.
 Pass `--report-usage` to opt in to a top-level `usage` object on a `run` decision; Jevcode reports token totals only when the writer's billed calls are attributable to one provider/model, and omits usage after fallback across models or when token figures are unavailable.
 
 ## Self-correction
 
 Every automatic decision, every run (automatic or manual) and every piece of
 feedback is appended to a per-checkout ledger with its signals, Jev
-probabilities, writer, token usage, repairs, churn and removed claims. Churn
+probabilities, writer, token usage, repairs, churn and removed claims. Attempts
+and token usage cover every writer that was tried, also when the run failed,
+timed out or was stopped; steps that OpenCode had not finished are not reported
+and not counted. Churn
 is the share of revised sections whose wording materially changed; an update
 is measured only over the sections it was asked to revise.
 

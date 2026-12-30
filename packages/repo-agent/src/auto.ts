@@ -2,8 +2,8 @@ import { randomUUID } from "node:crypto";
 import { link, lstat, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
-import { generateBrief, unstableSections, type Writer } from "./brief.js";
-import { collectRepository, repositoryRoot, type RepoContext } from "./collect.js";
+import { CANCELLED, generateBrief, nothingSpent, unstableSections, type Writer } from "./brief.js";
+import { assertContextUnchanged, collectRepository, repositoryRoot, type RepoContext } from "./collect.js";
 import type { AutoConfig } from "./config.js";
 import { isTestPath } from "@jevcode/codebase-map";
 import { clean, git, hash, NESTED_ENV, readSource } from "./io.js";
@@ -31,6 +31,8 @@ export interface AutoOptions {
   judge: JevTransport | null;
   writers: Writer[];
   log: (message: string) => void;
+  /** Stops the writer; the run is recorded as cancelled and does not count as a failure. */
+  signal?: AbortSignal;
   now?: () => Date;
   /** How often the checkout is polled for changes while the writer runs (default 15 s). */
   watchMs?: number;
@@ -230,7 +232,7 @@ export async function runAuto(input: AutoOptions): Promise<AutoOutcome> {
       // Report the pass that did something: a re-check that finds nothing new does not hide a written brief.
       if (pass === 0 || result.action !== "skip") outcome = result;
       // After the last pass, a marker from a later trigger stays for the next run to honor.
-      if (lock === null || pass === 1 || !(await lock.release())) break;
+      if (lock === null || pass === 1 || options.signal?.aborted || !(await lock.release())) break;
       options.log("Changes arrived during the run; re-checking once…");
     }
   } finally {
@@ -288,7 +290,7 @@ async function evaluate(options: AutoOptions, repo: string, directory: string, n
   // Back off after a failed run so an unavailable provider is not retried at every agent stop.
   // Provider failures back off. A checkout that moved mid-run is retried on the immediate re-check and
   // once more, then backs off too, so an agent that keeps editing does not pay for a doomed run per stop.
-  const runs = (await readLedger(directory, repo, 50)).filter((entry): entry is Run => entry.kind === "run");
+  const runs = (await readLedger(directory, repo, 50)).filter((entry): entry is Run => entry.kind === "run" && entry.error !== CANCELLED);
   const failed = runs.at(-1);
   const moved = (entry: Run | undefined) => entry !== undefined && !entry.ok && /changed during/.test(entry.error ?? "");
   const backOff = failed !== undefined && !failed.ok && (moved(failed) ? !recheck && moved(runs.at(-2)) : true);
@@ -329,25 +331,40 @@ async function evaluate(options: AutoOptions, repo: string, directory: string, n
   const stale = unstable ? SECTIONS.filter((section) => unstable.has(section)) : [...SECTIONS];
   const why = rebuild ? "another comparison base was requested"
     : `${judgment.judge} judged ${judgment.scope === "update" ? "an" : "a"} ${judgment.scope} refresh worthwhile (${judgment.worthwhile.toFixed(2)})${signals.baseMoved ? "; the comparison base moved" : ""}`;
+  if (options.signal?.aborted) return { action: "failed", reason: CANCELLED, judgment };
   const chosen = decision("run", why, judgment.judge, { quickKey: key, ...judged, stale });
   await record(chosen);
   const prompt = buildPrompt(context, undefined, previousContext(checkpoint, context),
     update ? { previous: checkpoint.brief, stale, changedSinceBrief: signals.changedSinceBrief, baseMoved: signals.baseMoved, evidence: checkpoint.evidence } : undefined);
   const started = Date.now();
   const abort = new AbortController();
-  // Stop the writer as soon as the checkout moves; its brief would fail the freshness check anyway.
+  const signal = options.signal ? AbortSignal.any([options.signal, abort.signal]) : abort.signal;
+  // Stop the writer as soon as its brief would fail the freshness check. Staging, a database or a lockfile
+  // moves the cheap key without touching collected source, so the real check confirms before the stop.
   let movedEarly = false;
+  let seen = key;
+  let checking = false;
   const watcher = setInterval(() => {
-    void quickKey(repo).then((current) => { if (current !== key && !abort.signal.aborted) { movedEarly = true; abort.abort(); } }, () => {});
+    if (checking || signal.aborted) return;
+    checking = true;
+    void (async () => {
+      const current = await quickKey(repo);
+      if (current === seen) return;
+      // A check that could not run proves nothing; the final check still protects the checkpoint.
+      const result = await assertContextUnchanged(context).then(() => "same", (error: unknown) => /changed during/.test(String(error)) ? "changed" : "unknown");
+      if (result === "same") seen = current;
+      if (result === "changed" && !signal.aborted) { movedEarly = true; abort.abort(); }
+    })().catch(() => {}).finally(() => { checking = false; });
   }, options.watchMs ?? 15_000);
   const run = (fields: Partial<Run>): Run => ({
     kind: "run", id: newId(), at: now().toISOString(), trigger: "auto", decision: chosen.id, ok: false, error: null, writer: null, model: null,
     attempts: 0, writerUsage: null, jevUsage: judgment.usage, churn: null, weakClaims: 0, removedClaims: 0, unsupportedAtDefault: 0, removed: [], elapsedMs: Date.now() - started, ...fields,
   });
+  const spent = nothingSpent();
   try {
     const result = await generateBrief({
-      context, prompt, writers: options.writers, deadline: started + options.config.timeoutSeconds * 1000, signal: abort.signal,
-      judge: options.judge, verifyThreshold: tuning.verifyThreshold, carry: update ? { previous: checkpoint.brief, stale } : undefined, log: options.log,
+      context, prompt, writers: options.writers, deadline: started + options.config.timeoutSeconds * 1000, signal,
+      judge: options.judge, verifyThreshold: tuning.verifyThreshold, carry: update ? { previous: checkpoint.brief, stale } : undefined, spent, log: options.log,
     });
     await saveCheckpoint(directory, context, result.brief, renderBrief(result.brief, context));
     await saveSnapshot(directory, context);
@@ -364,8 +381,9 @@ async function evaluate(options: AutoOptions, repo: string, directory: string, n
     return { action: "run", reason: `${judgment.scope} brief written by ${result.writer}`, judgment, briefPath: renderedPath(directory, repo), usage };
   } catch (error) {
     const message = movedEarly ? "Source changed during review; the writer was stopped early and no checkpoint was saved."
+      : options.signal?.aborted ? CANCELLED
       : error instanceof Error && error.name !== "ZodError" ? clean(error.message) : "the generated brief did not satisfy the report contract";
-    await record(run({ error: message.slice(0, 500) }));
+    await record(run({ error: message.slice(0, 500), writer: spent.writer, model: spent.model, attempts: spent.attempts, writerUsage: foldWriterUsage(spent.usage) }));
     return { action: "failed", reason: message, judgment };
   } finally {
     clearInterval(watcher);
