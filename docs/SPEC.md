@@ -123,9 +123,10 @@ Agent instructions and decision answers are **admitted through a durable inbox**
 
 ### 3.1b Execution claim, boot recovery, resume budget (OpenCode v2 pattern)
 
-- `sessions.execution_claim_ts` is set at session start and released on terminal agent exit (write-ahead claim, OpenCode's `time_suspended`).
-- Boot sweep: any session still `running` (and stale `paused`/`waiting_decision` with claim older than 24h) is marked `failed`. The codex thread id stays on the session row for later resumption.
-- Resume budget: `resume_attempts` increments per resume. At ≥3 the session fails with "resume budget exhausted" (prevents crash-loops, as in OpenCode's resume counter). The `agent_failed` event is written to the event log before it is sent to the renderer.
+- `sessions.execution_claim_ts` is set at session start and released on terminal agent exit (write-ahead claim, OpenCode's `time_suspended`). Each turn takes the claim again: on `agent_started` the session is `running`, holds the claim and has no `endedAt`, including the first turn and a turn started by a queued instruction.
+- Boot sweep: any session still `running`, any `starting` session that holds a claim (it crashed in its first turn; a draft session that never started holds none), and any stale `paused`/`waiting_decision` session with a claim older than 24h is marked `failed`. The sweep keeps a recent `paused` or `waiting_decision` session readable, but it cannot be continued after a restart: the Codex thread id lives only in memory (§3.1). `session:state` carries `resumable: false` for it, and the window offers New task in place of Continue, Resume and decision answers. `agent:sendInstruction` for it is refused with `SESSION_NOT_RUNNING` before anything is written to the inbox.
+- Resume budget: `resume_attempts` counts resumes that follow a failure. A follow-up after a completed turn and Resume after the user's own Pause are not counted, and a completed turn sets the count back to 0. At ≥3 the session fails with "resume budget exhausted" (prevents crash-loops, as in OpenCode's resume counter), and `resumable` turns false one resume earlier, so the window never offers the Continue that would exhaust it. The `agent_failed` event is written to the event log before it is sent to the renderer.
+- Draft session: opening a repository gives it one session with no task (`starting`, empty prompt, no claim). Opening the repository again reuses that session with the current commit and branch. `repo:listSessions` leaves it out until `session:start` stores a task on it, which also sets its `startedAt`. `session:new` (the sidebar's "+" and New task) shows it.
 - PTY stall watchdog: `JEVCODE_AGENT_STALL_MS` (default 0 = off) emits an `agent_waiting` event when the agent produces no output while running.
 
 ### 3.1c Model & reasoning configuration (auto-selection policy)
@@ -558,7 +559,7 @@ Every component receives only plain serializable data (ids, strings, numbers, ar
 
 ### 9.4 Action allowlist and dispatch
 
-Renderer emits `action:invoke` with zod-validated params. Main's `ActionDispatcher` maps action name → handler. The handler performs the side effect (agent instruction, decision answer, terminal open, pin state). Unknown actions and schema-invalid params are rejected and logged. No action string from the model ever reaches an unlisted handler.
+Renderer emits `action:invoke` with zod-validated params and the `sessionId` of the session the window shows; main checks that the session belongs to the open repository and acts on that session, never on one it picks itself (`surface:pin` and `surface:dismiss` carry `sessionId` the same way). Main's `ActionDispatcher` maps action name → handler. The handler performs the side effect (agent instruction, decision answer, terminal open, pin state). Unknown actions and schema-invalid params are rejected and logged. No action string from the model ever reaches an unlisted handler.
 
 ### 9.5 Progressive disclosure
 
