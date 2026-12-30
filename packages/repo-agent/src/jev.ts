@@ -8,7 +8,7 @@ import { REMOVAL_NOTE, type Brief, type Citation } from "./report.js";
 export interface JevQuestion { type: "noul" | "choice" | "score"; instructions?: unknown; criteria?: unknown }
 export interface JevUsage { input: number; output: number }
 export interface JevTransport {
-  systemOne(request: { state: unknown; questions: Record<string, JevQuestion> }): Promise<{ answers: Record<string, unknown>; usage?: { input_tokens?: number; output_tokens?: number } }>;
+  systemOne(request: { state: unknown; questions: Record<string, JevQuestion> }, options?: { signal?: AbortSignal }): Promise<{ answers: Record<string, unknown>; usage?: { input_tokens?: number; output_tokens?: number } }>;
 }
 
 /** Null without a key: callers use the disclosed heuristic path instead of failing. */
@@ -16,7 +16,7 @@ export function jevFromEnv(env: NodeJS.ProcessEnv = process.env): JevTransport |
   const apiKey = env.JEV_API_KEY ?? env.TYPESAFE_API_KEY;
   if (!apiKey?.trim()) return null;
   const client = new TypeSafeClient({ apiKey, baseURL: env.TYPESAFE_BASE_URL, defaultModel: env.TYPESAFE_DEFAULT_MODEL, logLevel: "off", timeout: 30_000 });
-  return { systemOne: async (request) => await client.systemOne(request as Parameters<TypeSafeClient["systemOne"]>[0]) as Awaited<ReturnType<JevTransport["systemOne"]>> };
+  return { systemOne: async (request, options) => await client.systemOne(request as Parameters<TypeSafeClient["systemOne"]>[0], options) as Awaited<ReturnType<JevTransport["systemOne"]>> };
 }
 
 const usageOf = (usage: { input_tokens?: number; output_tokens?: number } | undefined): JevUsage => ({ input: usage?.input_tokens ?? 0, output: usage?.output_tokens ?? 0 });
@@ -99,7 +99,7 @@ function gateState(signals: GateSignals): unknown {
 }
 
 /** One batched System One request: worth refreshing, scope, and per-section staleness. */
-export async function jevGate(transport: JevTransport, signals: GateSignals): Promise<GateJudgment> {
+export async function jevGate(transport: JevTransport, signals: GateSignals, signal?: AbortSignal): Promise<GateJudgment> {
   if (!signals.hasCheckpoint || signals.previous === null) return { worthwhile: 1, scope: "full", stale: [...SECTIONS], judge: "jev", usage: null };
   const questions: Record<string, JevQuestion> = {
     worthwhile: {
@@ -127,7 +127,7 @@ export async function jevGate(transport: JevTransport, signals: GateSignals): Pr
       criteria: { true: "This section should be revised.", false: "This section still holds." },
     };
   }
-  const result = await transport.systemOne({ state: gateState(signals), questions });
+  const result = await transport.systemOne({ state: gateState(signals), questions }, { signal });
   const scopeAnswer = (result.answers.scope as { choice?: unknown } | undefined)?.choice;
   if (scopeAnswer !== "skip" && scopeAnswer !== "update" && scopeAnswer !== "full") throw new Error("Jev returned no scope choice.");
   const stale = scopeAnswer === "full" ? [...SECTIONS] : SECTIONS.filter((section) => noul(result.answers, `stale_${section}`) >= 0.5);
@@ -164,7 +164,7 @@ async function excerpt(ref: Citation, context: RepoContext, sources: Map<string,
 export interface ClaimSupport { section: Section; index: number; support: number }
 
 /** Asks Jev whether each claim's cited excerpts support it. Low support marks a claim for repair. */
-export async function verifyClaims(transport: JevTransport, brief: Brief, context: RepoContext): Promise<{ support: ClaimSupport[]; usage: JevUsage }> {
+export async function verifyClaims(transport: JevTransport, brief: Brief, context: RepoContext, signal?: AbortSignal): Promise<{ support: ClaimSupport[]; usage: JevUsage }> {
   const claims = claimsOf(brief).slice(0, 30);
   if (claims.length === 0) return { support: [], usage: { input: 0, output: 0 } };
   const sources = new Map<string, string[] | null>();
@@ -182,7 +182,7 @@ export async function verifyClaims(transport: JevTransport, brief: Brief, contex
       },
     };
   }
-  const result = await transport.systemOne({ state: { task: "Check generated repository-brief claims against their cited evidence.", claims: state }, questions });
+  const result = await transport.systemOne({ state: { task: "Check generated repository-brief claims against their cited evidence.", claims: state }, questions }, { signal });
   return { support: claims.map((claim, position) => ({ section: claim.section, index: claim.index, support: noul(result.answers, `c${position}`) })), usage: usageOf(result.usage) };
 }
 

@@ -1,5 +1,4 @@
-import { randomUUID } from "node:crypto";
-import { link, lstat, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import { CANCELLED, generateBrief, nothingSpent, unstableSections, type Writer } from "./brief.js";
@@ -9,6 +8,7 @@ import { recordFailure, recordSuccess } from "./health.js";
 import { isTestPath } from "@jevcode/codebase-map";
 import { clean, git, hash, NESTED_ENV, readSource } from "./io.js";
 import { heuristicGate, jevGate, type GateJudgment, type GateSignals, type JevTransport } from "./jev.js";
+import { acquireLock, type Lock } from "./lock.js";
 import { appendLedger, calibrate, churn, foldWriterUsage, newId, readLedger, readTuning, saveTuning, type Decision, type Run } from "./learning.js";
 import { buildPrompt, SECTIONS } from "./prompt.js";
 import { renderBrief } from "./report.js";
@@ -49,6 +49,7 @@ const AutoStateSchema = z.object({
   briefKey: z.string().nullable().default(null),
 });
 type AutoState = z.infer<typeof AutoStateSchema>;
+const SUPERSEDED = "Briefing cancelled, because another run took over this checkout; no successful checkpoint was saved.";
 const autoBase = (directory: string, repo: string): string => path.join(directory, hash(repo));
 
 async function readAutoState(directory: string, repo: string): Promise<AutoState> {
@@ -61,74 +62,38 @@ async function saveAutoState(directory: string, repo: string, state: AutoState):
   await rename(`${target}.${process.pid}.tmp`, target);
 }
 
-const alive = (pid: number): boolean => { try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code === "EPERM"; } };
-const LockSchema = z.object({ pid: z.number(), token: z.string(), expiresAt: z.number() });
-const readText = (file: string): Promise<string | null> => readFile(file, "utf8").catch(() => null);
-const parseLock = (text: string | null): z.infer<typeof LockSchema> | null => { try { return LockSchema.parse(JSON.parse(text ?? "")); } catch { return null; } };
-
-interface CheckoutLock {
-  /** Extends the owner's expiry by one pass budget; called at the start of each pass. */
-  refresh(): Promise<void>;
-  /** True when a trigger arrived meanwhile: the lock is kept (or re-taken) for one more pass. */
-  release(): Promise<boolean>;
-  unlock(): Promise<void>;
+interface CheckoutLock extends Pick<Lock, "held" | "release"> {
+  /** Ends a pass. True when a trigger arrived meanwhile: the lock is kept (or taken again) for one more pass. */
+  again(): Promise<boolean>;
 }
 
-/**
- * One automatic run per checkout. The lock file is linked into place fully written and carries its
- * owner's own expiry, refreshed each pass, so a reader with a different timeout judges it correctly.
- * It is stale when its owner is gone, it expired (PIDs are reused after a crash or reboot), or it is
- * unreadable. A trigger that finds a live lock leaves a marker for one re-check.
- */
+/** One automatic run per checkout. A trigger that finds another run leaves a marker for one re-check. */
 async function acquire(directory: string, repo: string, passBudgetMs: number): Promise<CheckoutLock | null> {
   await mkdir(directory, { recursive: true, mode: 0o700 });
-  const lock = `${autoBase(directory, repo)}.auto.lock`;
+  const file = `${autoBase(directory, repo)}.auto.lock`;
   const pending = `${autoBase(directory, repo)}.pending`;
-  const token = randomUUID();
-  const content = () => JSON.stringify({ pid: process.pid, token, expiresAt: Date.now() + passBudgetMs });
-  const owned = async () => parseLock(await readText(lock))?.token === token;
-  const temporaryFile = async () => {
-    const temporary = `${lock}.${process.pid}.${randomUUID()}.tmp`;
-    await writeFile(temporary, content(), { mode: 0o600, flag: "wx" });
-    return temporary;
-  };
-  const take = async (): Promise<boolean> => {
-    const temporary = await temporaryFile();
-    try { await link(temporary, lock); return true; }
-    catch (error) { if ((error as NodeJS.ErrnoException).code === "EEXIST") return false; throw error; }
-    finally { await rm(temporary, { force: true }); }
-  };
-  let held = false;
-  const handle: CheckoutLock = {
-    async refresh() {
-      if (!held || !(await owned())) return;
-      const temporary = await temporaryFile();
-      await rename(temporary, lock).catch(async (error: unknown) => { await rm(temporary, { force: true }); throw error; });
-    },
-    async unlock() {
-      if (!held) return;
-      held = false;
-      // Remove only our own lock, never a successor's.
-      if (await owned()) await rm(lock, { force: true });
-    },
-    async release() {
-      if (await rm(pending).then(() => true, () => false)) return true;
-      await handle.unlock();
-      // A marker left between the check and the unlock would otherwise be lost.
-      if (await readText(pending) !== null && await take()) { held = true; await rm(pending, { force: true }); return true; }
-      return false;
-    },
-  };
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    if (await take()) { held = true; return handle; }
-    const current = await readText(lock);
-    if (current === null) continue;
-    const owner = parseLock(current);
-    if (owner && alive(owner.pid) && Date.now() < owner.expiresAt) break;
-    if (await readText(lock) === current) await rm(lock, { force: true });
+  const takeMarker = () => rm(pending).then(() => true, () => false);
+  const first = await acquireLock(file, passBudgetMs);
+  if (first === null) {
+    await writeFile(pending, "", { mode: 0o600 });
+    return null;
   }
-  await writeFile(pending, "", { mode: 0o600 });
-  return null;
+  let lock = first;
+  return {
+    held: () => lock.held(), release: () => lock.release(),
+    async again() {
+      // A lock that expired is given up first, because another run may have taken it.
+      if (await lock.refresh() && await takeMarker()) return true;
+      await lock.release();
+      // A marker left between the check and the release would otherwise be lost.
+      if (await stat(pending).then(() => false, () => true)) return false;
+      const next = await acquireLock(file, passBudgetMs);
+      if (next === null) return false;
+      lock = next;
+      await takeMarker();
+      return true;
+    },
+  };
 }
 
 /** HEAD, status and the size/mtime of dirty paths: detects "nothing changed" without scanning the repository. */
@@ -230,12 +195,11 @@ export async function runAuto(input: AutoOptions): Promise<AutoOutcome> {
   let outcome: AutoOutcome = { action: "skip", reason: "not evaluated" };
   try {
     for (let pass = 0; pass < 2; pass += 1) {
-      await lock?.refresh();
-      const result = await evaluate(options, repo, directory, now, record, decision, pass > 0);
+      const result = await evaluate(options, repo, directory, now, record, decision, pass > 0, async () => lock === null || await lock.held());
       // Report the pass that did something: a re-check that finds nothing new does not hide a written brief.
       if (pass === 0 || result.action !== "skip") outcome = result;
       // After the last pass, a marker from a later trigger stays for the next run to honor.
-      if (lock === null || pass === 1 || options.signal?.aborted || !(await lock.release())) break;
+      if (lock === null || pass === 1 || options.signal?.aborted || !(await lock.again())) break;
       options.log("Changes arrived during the run; re-checking once…");
     }
     if (!options.dryRun && outcome.action === "run") await recordSuccess(directory, now());
@@ -246,7 +210,7 @@ export async function runAuto(input: AutoOptions): Promise<AutoOutcome> {
     throw error;
   } finally {
     if (!options.dryRun) {
-      await lock?.unlock();
+      await lock?.release();
       const tuning = await readTuning(directory, repo);
       const next = calibrate(tuning, await readLedger(directory, repo), now());
       if (next !== tuning) await saveTuning(directory, repo, next);
@@ -277,8 +241,11 @@ export async function describeStoredBrief(directory: string, repo: string, now =
   return `Written ${age(checkpoint.generatedAt, now)}${checkpoint.inheritedFrom ? ` for another worktree, ${checkpoint.inheritedFrom}` : ""}; ${state}.${last?.ok === false ? " The last refresh failed; jevcode status shows why." : ""}`;
 }
 
-/** recheck: a trigger arrived during the previous pass, so its change must not wait out the debounce. */
-async function evaluate(options: AutoOptions, repo: string, directory: string, now: () => Date, record: (entry: Decision | Run) => Promise<void>, decision: (action: Decision["action"], reason: string, judge: Decision["judge"], fields?: Partial<Decision>) => Decision, recheck: boolean): Promise<AutoOutcome> {
+/**
+ * recheck: a trigger arrived during the previous pass, so its change must not wait out the debounce.
+ * owned: false once another run took over the checkout; this one then writes no brief.
+ */
+async function evaluate(options: AutoOptions, repo: string, directory: string, now: () => Date, record: (entry: Decision | Run) => Promise<void>, decision: (action: Decision["action"], reason: string, judge: Decision["judge"], fields?: Partial<Decision>) => Decision, recheck: boolean, owned: () => Promise<boolean>): Promise<AutoOutcome> {
   const state = await readAutoState(directory, repo);
   const key = await quickKey(repo);
   const sizes = Object.fromEntries(await Promise.all(options.logs.map(async (file) => [path.resolve(file), (await stat(file).catch(() => null))?.size ?? 0] as const)));
@@ -296,6 +263,7 @@ async function evaluate(options: AutoOptions, repo: string, directory: string, n
   // The cheap skip asks "anything new since the last check?"; the gate weighs everything since the last brief,
   // so activity from skipped turns accumulates the way file changes do.
   const newActivityBytes = grown(state.activity, state.marks);
+  const own = await readCheckpoint(directory, repo);
   const remember = async (briefed = false) => {
     if (options.dryRun) return;
     const mark = lastMark ? { [streamKey]: lastMark } : {};
@@ -304,7 +272,6 @@ async function evaluate(options: AutoOptions, repo: string, directory: string, n
       marks: { ...state.marks, ...mark }, briefMarks: briefed ? { ...state.briefMarks, ...mark } : state.briefMarks,
     });
   };
-  const own = await readCheckpoint(directory, repo);
   const tuning = await readTuning(directory, repo);
   // Timing skips leave the state unseen so the next trigger re-evaluates the same change.
   const skip = async (reason: string, judge: Decision["judge"], fields: Partial<Decision> = {}, seen = true): Promise<AutoOutcome> => {
@@ -321,7 +288,7 @@ async function evaluate(options: AutoOptions, repo: string, directory: string, n
   // Back off after a failed run so an unavailable provider is not retried at every agent stop.
   // Provider failures back off. A checkout that moved mid-run is retried on the immediate re-check and
   // once more, then backs off too, so an agent that keeps editing does not pay for a doomed run per stop.
-  const runs = (await readLedger(directory, repo, 50)).filter((entry): entry is Run => entry.kind === "run" && entry.error !== CANCELLED);
+  const runs = (await readLedger(directory, repo, 50)).filter((entry): entry is Run => entry.kind === "run" && entry.error !== CANCELLED && entry.error !== SUPERSEDED);
   const failed = runs.at(-1);
   const moved = (entry: Run | undefined) => entry !== undefined && !entry.ok && /changed during/.test(entry.error ?? "");
   const backOff = failed !== undefined && !failed.ok && (moved(failed) ? !recheck && moved(runs.at(-2)) : true);
@@ -346,7 +313,7 @@ async function evaluate(options: AutoOptions, repo: string, directory: string, n
   let judgment: GateJudgment;
   try {
     judgment = rebuild ? { worthwhile: 1, scope: "full", stale: [...SECTIONS], judge: "heuristic", usage: null }
-      : options.judge ? await jevGate(options.judge, signals) : heuristicGate(signals, tuning.minFiles);
+      : options.judge ? await jevGate(options.judge, signals, options.signal) : heuristicGate(signals, tuning.minFiles);
   }
   catch (error) { judgment = { ...heuristicGate(signals, tuning.minFiles), error: error instanceof Error ? clean(error.message) : "Jev was unavailable" }; }
   const judged = { worthwhile: judgment.worthwhile, scope: judgment.scope, stale: judgment.stale, jevUsage: judgment.usage, signals: counts };
@@ -363,6 +330,7 @@ async function evaluate(options: AutoOptions, repo: string, directory: string, n
   const why = rebuild ? "another comparison base was requested"
     : `${judgment.judge} judged ${judgment.scope === "update" ? "an" : "a"} ${judgment.scope} refresh worthwhile (${judgment.worthwhile.toFixed(2)})${signals.baseMoved ? "; the comparison base moved" : ""}`;
   if (options.signal?.aborted) return { action: "failed", reason: CANCELLED, judgment };
+  if (!(await owned())) return { action: "failed", reason: SUPERSEDED, judgment };
   const chosen = decision("run", why, judgment.judge, { quickKey: key, ...judged, stale });
   await record(chosen);
   const prompt = buildPrompt(context, undefined, previousContext(checkpoint, context),
@@ -370,21 +338,23 @@ async function evaluate(options: AutoOptions, repo: string, directory: string, n
   const started = Date.now();
   const abort = new AbortController();
   const signal = options.signal ? AbortSignal.any([options.signal, abort.signal]) : abort.signal;
-  // Stop the writer as soon as its brief would fail the freshness check. Staging, a database or a lockfile
+  // Stop the writer as soon as its brief could not be published. Staging, a database or a lockfile
   // moves the cheap key without touching collected source, so the real check confirms before the stop.
-  let movedEarly = false;
+  let stopped: string | null = null;
+  const stop = (reason: string) => { if (!signal.aborted) { stopped = reason; abort.abort(); } };
   let seen = key;
   let checking = false;
   const watcher = setInterval(() => {
     if (checking || signal.aborted) return;
     checking = true;
     void (async () => {
+      if (!(await owned())) { stop(SUPERSEDED); return; }
       const current = await quickKey(repo);
       if (current === seen) return;
       // A check that could not run proves nothing; the final check still protects the checkpoint.
       const result = await assertContextUnchanged(context).then(() => "same", (error: unknown) => /changed during/.test(String(error)) ? "changed" : "unknown");
       if (result === "same") seen = current;
-      if (result === "changed" && !signal.aborted) { movedEarly = true; abort.abort(); }
+      if (result === "changed") stop("Source changed during review; the writer was stopped early and no checkpoint was saved.");
     })().catch(() => {}).finally(() => { checking = false; });
   }, options.watchMs ?? 15_000);
   const run = (fields: Partial<Run>): Run => ({
@@ -397,6 +367,10 @@ async function evaluate(options: AutoOptions, repo: string, directory: string, n
       context, prompt, writers: options.writers, deadline: started + options.config.timeoutSeconds * 1000, signal,
       judge: options.judge, verifyThreshold: tuning.verifyThreshold, carry: update ? { previous: checkpoint.brief, stale } : undefined, spent, log: options.log,
     });
+    // The claim check ran after the last freshness check, so all three are checked right before publishing.
+    await assertContextUnchanged(context);
+    if (signal.aborted) throw new Error(CANCELLED);
+    if (!(await owned())) throw new Error(SUPERSEDED);
     await saveCheckpoint(directory, context, result.brief, renderBrief(result.brief, context));
     await saveSnapshot(directory, context);
     const total = judgment.usage && result.jevUsage ? { input: judgment.usage.input + result.jevUsage.input, output: judgment.usage.output + result.jevUsage.output } : judgment.usage ?? result.jevUsage;
@@ -411,9 +385,8 @@ async function evaluate(options: AutoOptions, repo: string, directory: string, n
       : undefined;
     return { action: "run", reason: `${judgment.scope} brief written by ${result.writer}`, judgment, briefPath: renderedPath(directory, repo), usage };
   } catch (error) {
-    const message = movedEarly ? "Source changed during review; the writer was stopped early and no checkpoint was saved."
-      : options.signal?.aborted ? CANCELLED
-      : error instanceof Error && error.name !== "ZodError" ? clean(error.message) : "the generated brief did not satisfy the report contract";
+    const message = stopped ?? (options.signal?.aborted ? CANCELLED
+      : error instanceof Error && error.name !== "ZodError" ? clean(error.message) : "the generated brief did not satisfy the report contract");
     await record(run({ error: message.slice(0, 500), writer: spent.writer, model: spent.model, attempts: spent.attempts, writerUsage: foldWriterUsage(spent.usage) }));
     return { action: "failed", reason: message, judgment };
   } finally {

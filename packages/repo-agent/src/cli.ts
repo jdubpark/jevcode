@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { describeStoredBrief, runAuto } from "./auto.js";
 import { CANCELLED, generateBrief, nothingSpent } from "./brief.js";
-import { collectRepository, contextFingerprint, repositoryRoot } from "./collect.js";
+import { assertContextUnchanged, collectRepository, contextFingerprint, repositoryRoot } from "./collect.js";
 import { configPath, defaultStateDirectory, loadConfig } from "./config.js";
 import { healthWarning, recordFailure, recordSuccess } from "./health.js";
 import { launchFromHook } from "./hook.js";
@@ -209,11 +209,13 @@ async function main(): Promise<void> {
       context, prompt, writers, deadline: started + timeout * 1000, signal: abort.signal,
       judge: values["no-verify"] ? null : jevFromEnv(), verifyThreshold: tuning?.verifyThreshold ?? 0.35, spent, log,
     });
+    // The claim check ran after the last freshness check.
+    await assertContextUnchanged(context);
+    if (abort.signal.aborted) throw new Error(CANCELLED);
   } catch (error) {
     await record({ error: error instanceof Error && error.name !== "ZodError" ? clean(error.message).slice(0, 500) : "invalid report", writer: spent.writer, model: spent.model, attempts: spent.attempts, writerUsage: foldWriterUsage(spent.usage) }).catch(() => {});
     throw error;
   } finally { process.removeListener("SIGINT", cancel); process.removeListener("SIGTERM", cancel); }
-  if (abort.signal.aborted) throw new Error(CANCELLED);
   const { brief } = result;
   const rendered = renderBrief(brief, context);
   const output = values.format === "json" ? JSON.stringify({ repo: context.repo, head: context.head, base: context.base, generatedAt: context.generatedAt, fingerprint: contextFingerprint(context), brief, evidence: referencedEvidence(brief, context), coverage: context.limitations }, null, 2) + "\n" : rendered;

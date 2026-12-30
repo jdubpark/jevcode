@@ -178,13 +178,14 @@ async function verify(writer: Writer, brief: Brief, options: GenerateOptions, ca
   }
   let jevUsage: JevUsage | null = null;
   const supportOf = async (candidate: Brief): Promise<ClaimSupport[]> => {
-    const result = await verifyClaims(judge, candidate, context);
+    const result = await verifyClaims(judge, candidate, context, options.signal);
     jevUsage = add(jevUsage, result.usage);
     return result.support;
   };
   let support: ClaimSupport[];
   try { support = await supportOf(brief); }
   catch (error) {
+    if (options.signal.aborted) throw new Error(CANCELLED);
     context.limitations.push(`Claim support was not checked: ${error instanceof Error ? clean(error.message) : "Jev was unavailable"}.`);
     return { brief, jevUsage, weakClaims: 0, removed: [], unsupportedAtDefault: 0 };
   }
