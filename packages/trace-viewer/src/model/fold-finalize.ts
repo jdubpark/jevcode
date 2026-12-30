@@ -1,12 +1,12 @@
 import { testRunOutcome, type AgentState } from "@jevcode/contracts";
 
-import { isTurnClosed, missingEvidence, noiseOf, ownsRunOutcome, problemsOf } from "./classify.js";
+import { isTurnClosed, missingEvidence, noiseOf, ownsRunOutcome, problemsOf, runKey } from "./classify.js";
 import { buildChapter } from "./fold-chapters.js";
 import { buildEntity } from "./fold-evidence.js";
 import { explainerModelOf } from "./fold-explainer.js";
 import { overviewModelOf } from "./fold-overview.js";
 import { clockTs, type DisplayClock, type FoldState, type StepDraft, type TurnDraft } from "./fold-state.js";
-import { normalizeCommand, stepHeadline } from "./format.js";
+import { stepHeadline } from "./format.js";
 import {
   buildSignalScan,
   computeCoverage,
@@ -251,7 +251,7 @@ interface StepRecord {
   gaps: readonly Gap[];
   /** kind and failures of a test or check run: what validationOnlyStepIds and ownsRunOutcome read. */
   runSig: string;
-  /** normalizeCommand(target) of a test or check run with a target. */
+  /** runKey of a test or check run with a target. */
   runKey: string | null;
   /** isPlanText / isSuccessClaim of text, for the text they were computed from. */
   marks: { text: string; plan: boolean; claim: boolean } | null;
@@ -797,7 +797,7 @@ class Finalizer {
   private trackRun(record: StepRecord): void {
     const base = record.base;
     if (!isRunKind(base) || base.target === undefined) return;
-    record.runKey ??= normalizeCommand(base.target);
+    record.runKey ??= runKey(base);
     const d = this.d;
     const current = d.lastRuns.get(record.runKey);
     if (current === record.draft || (current !== undefined && current.firstSeq >= record.draft.firstSeq)) return;

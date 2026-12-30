@@ -79,6 +79,7 @@ export const NormalizedAgentEventSchema = z.discriminatedUnion("type", [
     ...eventBase,
     ...call,
     command: z.string().min(1),
+    commandId: CommandIdSchema,
     rationale: z.string(),
   }),
   z.object({

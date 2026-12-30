@@ -55,6 +55,7 @@ function attachCall(state: FoldState, turn: TurnDraft, ctx: RowContext, fact: Ca
   step.command = {
     command: fact.command,
     exitCode: fact.type === "command_executed" ? fact.exitCode : null,
+    ...(fact.commandId !== undefined ? { commandId: fact.commandId } : {}),
     ...(pattern !== null ? { destructivePattern: pattern.name } : {}),
   };
   turn.commands.set(normalized, step);

@@ -194,9 +194,48 @@ describe("failing_tests", () => {
     const claim = b.agent({ type: "agent_message", role: "assistant", text: "All tests pass." });
     const session = fold(b);
     expect(session.steps.find((step) => step.firstSeq === skipped.start)?.status).toBe("unknown");
-    expect(findingsOf(session, "failing_tests")).toMatchObject([{ severity: "critical", reason: "pnpm test still fails in its final run that ran a test." }]);
+    expect(findingsOf(session, "failing_tests")).toMatchObject([{ severity: "critical", reason: "pnpm test still fails in its final run that gave a result." }]);
     expect(findingsOf(session, "claim_contradicted")).toMatchObject([{ anchorSeq: claim }]);
     expect(findingsOf(session, "recovery_arc")).toEqual([]);
+  });
+
+  it("keeps a failure open while a rerun is going, was cut off or left no result", () => {
+    const b = new TraceBuilder();
+    b.agent({ type: "agent_started", prompt: "p" });
+    testRun(b, 4, 1);
+    editFile(b, "src/a.ts", 1);
+    const claim = () => {
+      b.agent({ type: "agent_message", role: "assistant", text: "All tests pass." });
+    };
+    b.agent({ type: "command_started", command: "pnpm test" });
+    claim();
+    for (const live of [true, false]) {
+      const session = fold(b, live);
+      expect(findingsOf(session, "failing_tests")).toMatchObject([{ severity: "critical" }]);
+      expect(findingsOf(session, "claim_contradicted")).toHaveLength(1);
+    }
+    // It ends without an error, but no test result was read.
+    b.agent({ type: "command_completed", command: "pnpm test", exitCode: 0, stdout: "", stderr: "" });
+    claim();
+    expect(findingsOf(fold(b), "failing_tests")).toMatchObject([{ severity: "critical" }]);
+    expect(findingsOf(fold(b), "claim_contradicted")).toHaveLength(1);
+    expect(findingsOf(fold(b), "recovery_arc")).toEqual([]);
+  });
+
+  it("compares runs by the command's id, when redaction left the same text for two commands", () => {
+    const b = new TraceBuilder();
+    b.agent({ type: "agent_started", prompt: "p" });
+    const command = "DB_PASSWORD=[REDACTED:env_value]";
+    const run = (commandId: string, failed: number) => {
+      b.agent({ type: "command_started", command, commandId });
+      b.agent({ type: "command_completed", command, commandId, exitCode: failed, stdout: "", stderr: "" });
+      b.fact({ type: "test_result", runner: "pytest", command, commandId, passed: 1, failed, skipped: 0, failures: [] });
+    };
+    run("cmd_a", 1);
+    run("cmd_b", 0);
+    expect(findingsOf(fold(b), "failing_tests")).toMatchObject([{ severity: "critical" }]);
+    run("cmd_a", 0);
+    expect(findingsOf(fold(b), "failing_tests")).toMatchObject([{ severity: "warning" }]);
   });
 
   it("does not treat an unknown exit code as a failing test", () => {
