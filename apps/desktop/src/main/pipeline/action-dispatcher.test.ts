@@ -26,16 +26,13 @@ function stubRuntime(): { runtime: PipelineRuntime; calls: StubCall[] } {
   return { runtime: proxy as unknown as PipelineRuntime, calls };
 }
 
-function makeDeps(
-  db: JevcodeDb,
-  runtime: PipelineRuntime,
-  sessionId: string | null = "sess-active",
-): ActionDispatcherDeps {
+const SESSION = "sess-active";
+
+function makeDeps(db: JevcodeDb, runtime: PipelineRuntime): ActionDispatcherDeps {
   return {
     runtime,
     db,
     terminals: { ensure: () => {} },
-    activeSessionId: () => sessionId,
     repoPath: () => "/tmp/repo",
     log: () => {},
   };
@@ -51,31 +48,24 @@ describe("ActionDispatcher allowlist and validation", () => {
   it("rejects unknown actions", async () => {
     const { runtime } = stubRuntime();
     await expect(
-      dispatchAction(makeDeps(db, runtime), "sudo_rm_rf", {}),
+      dispatchAction(makeDeps(db, runtime), SESSION, "sudo_rm_rf", {}),
     ).rejects.toMatchObject({ code: "UNKNOWN_ACTION" } satisfies Partial<IpcError>);
   });
 
   it("rejects schema-invalid params", async () => {
     const { runtime } = stubRuntime();
     await expect(
-      dispatchAction(makeDeps(db, runtime), "answer_decision", {}),
+      dispatchAction(makeDeps(db, runtime), SESSION, "answer_decision", {}),
     ).rejects.toMatchObject({ code: "INVALID_ACTION_PARAMS" } satisfies Partial<IpcError>);
     await expect(
-      dispatchAction(makeDeps(db, runtime), "show_exact_diff", { files: [] }),
+      dispatchAction(makeDeps(db, runtime), SESSION, "show_exact_diff", { files: [] }),
     ).rejects.toMatchObject({ code: "INVALID_ACTION_PARAMS" } satisfies Partial<IpcError>);
-  });
-
-  it("rejects all actions when no session is active", async () => {
-    const { runtime } = stubRuntime();
-    await expect(
-      dispatchAction(makeDeps(db, runtime, null), "continue_task", {}),
-    ).rejects.toMatchObject({ code: "NO_ACTIVE_SESSION" } satisfies Partial<IpcError>);
   });
 
   it("routes answer_decision to the runtime with parsed params", async () => {
     const { runtime, calls } = stubRuntime();
     const decisionId = "dec-1";
-    await dispatchAction(makeDeps(db, runtime), "answer_decision", {
+    await dispatchAction(makeDeps(db, runtime), SESSION, "answer_decision", {
       decisionId,
       decision: { policy: "fail_open" },
       evidence: ["ev-1"],
@@ -88,15 +78,15 @@ describe("ActionDispatcher allowlist and validation", () => {
 
   it("routes agent-touching actions to the adapter-facing runtime methods", async () => {
     const { runtime, calls } = stubRuntime();
-    await dispatchAction(makeDeps(db, runtime), "interrupt_agent", {});
-    await dispatchAction(makeDeps(db, runtime), "continue_task", {});
-    await dispatchAction(makeDeps(db, runtime), "restore_previous_api_semantics", {
+    await dispatchAction(makeDeps(db, runtime), SESSION, "interrupt_agent", {});
+    await dispatchAction(makeDeps(db, runtime), SESSION, "continue_task", {});
+    await dispatchAction(makeDeps(db, runtime), SESSION, "restore_previous_api_semantics", {
       symbol: "rateLimiter",
     });
-    await dispatchAction(makeDeps(db, runtime), "request_changes", {
+    await dispatchAction(makeDeps(db, runtime), SESSION, "request_changes", {
       instruction: "narrow the blast radius",
     });
-    await dispatchAction(makeDeps(db, runtime), "delegate_decision", {
+    await dispatchAction(makeDeps(db, runtime), SESSION, "delegate_decision", {
       decisionId: "dec-2",
     });
     expect(calls.some((call) => call.method === "interrupt")).toBe(true);
@@ -126,10 +116,10 @@ describe("ActionDispatcher allowlist and validation", () => {
 
   it("routes surface actions to the runtime without telemetry duplication", async () => {
     const { runtime, calls } = stubRuntime();
-    await dispatchAction(makeDeps(db, runtime), "pin_surface", {
+    await dispatchAction(makeDeps(db, runtime), SESSION, "pin_surface", {
       surfaceId: "changeunit:cu-1",
     });
-    await dispatchAction(makeDeps(db, runtime), "dismiss_surface", {
+    await dispatchAction(makeDeps(db, runtime), SESSION, "dismiss_surface", {
       surfaceId: "changeunit:cu-1",
     });
     expect(calls.some((call) => call.method === "pinSurface")).toBe(true);
@@ -165,7 +155,7 @@ describe("answer_decision must name one of the decision's options (spec §4.3)",
     const memory = seeded();
     const { runtime, calls } = stubRuntime();
     await expect(
-      dispatchAction(makeDeps(memory, runtime), "answer_decision", {
+      dispatchAction(makeDeps(memory, runtime), SESSION, "answer_decision", {
         decisionId: "dec_cache",
         decision: { decision: "drop_the_database" },
       }),
@@ -178,7 +168,7 @@ describe("answer_decision must name one of the decision's options (spec §4.3)",
     const memory = seeded();
     const { runtime, calls } = stubRuntime();
     await expect(
-      dispatchAction(makeDeps(memory, runtime), "answer_decision", { decisionId: "dec_cache", decision: {} }),
+      dispatchAction(makeDeps(memory, runtime), SESSION, "answer_decision", { decisionId: "dec_cache", decision: {} }),
     ).rejects.toMatchObject({ code: "INVALID_ACTION_PARAMS" } satisfies Partial<IpcError>);
     expect(calls).toEqual([]);
     memory.close();
@@ -189,7 +179,7 @@ describe("answer_decision must name one of the decision's options (spec §4.3)",
     memory.upsertDecision({ ...DECISION, id: "dec_no_options", options: [] });
     const { runtime, calls } = stubRuntime();
     await expect(
-      dispatchAction(makeDeps(memory, runtime), "answer_decision", { decisionId: "dec_no_options", decision: {} }),
+      dispatchAction(makeDeps(memory, runtime), SESSION, "answer_decision", { decisionId: "dec_no_options", decision: {} }),
     ).rejects.toMatchObject({ code: "INVALID_ACTION_PARAMS" } satisfies Partial<IpcError>);
     expect(calls).toEqual([]);
     memory.close();
@@ -198,7 +188,7 @@ describe("answer_decision must name one of the decision's options (spec §4.3)",
   it("passes a real option through", async () => {
     const memory = seeded();
     const { runtime, calls } = stubRuntime();
-    await dispatchAction(makeDeps(memory, runtime), "answer_decision", {
+    await dispatchAction(makeDeps(memory, runtime), SESSION, "answer_decision", {
       decisionId: "dec_cache",
       decision: { decision: "fail_open" },
     });
@@ -209,7 +199,7 @@ describe("answer_decision must name one of the decision's options (spec §4.3)",
   it("leaves an unknown decision to the runtime's UNKNOWN_DECISION check", async () => {
     const memory = seeded();
     const { runtime, calls } = stubRuntime();
-    await dispatchAction(makeDeps(memory, runtime), "answer_decision", {
+    await dispatchAction(makeDeps(memory, runtime), SESSION, "answer_decision", {
       decisionId: "dec_missing",
       decision: { decision: "anything" },
     });

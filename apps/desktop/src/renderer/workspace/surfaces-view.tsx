@@ -163,7 +163,9 @@ function SessionOverview({
           <strong>Decisions</strong>
           <span>
             {openDecisions > 0
-              ? `${openDecisions} waiting for you`
+              ? sessionState.resumable === false
+                ? `${openDecisions} left open`
+                : `${openDecisions} waiting for you`
               : sessionState.decisionCount > 0
                 ? `${sessionState.decisionCount} resolved`
                 : "No decision requested"}
@@ -247,7 +249,10 @@ export function SurfacesView({ active }: ViewProps) {
     () => events.filter((event) => filter === "conversation" && isConversationEvent(event)).slice(-MAX_VISIBLE_EVENTS),
     [events, filter],
   );
-  const openDecisions = entries.filter((entry) => entry.meta.group === "decision").length;
+  // From the session's decision rows: a card can be off screen while its decision is still open.
+  const openDecisions = sessionState?.openDecisionCount ?? 0;
+  // The session's agent is gone: surfaces stay readable, their buttons would reach no one.
+  const readOnly = sessionState?.resumable === false;
 
   return (
     // data-host-view: the main window's element rules apply in here, though the view sits inside the viewer (styles.css).
@@ -270,11 +275,19 @@ export function SurfacesView({ active }: ViewProps) {
         {visibleEvents.length === 0 && visibleEntries.length === 0 ? (
           <div className="activity-empty">
             <span className="activity-pulse" />
-            <h2>{filter === "conversation" ? "No conversation yet" : "No decisions yet"}</h2>
+            <h2>
+              {filter === "conversation"
+                ? "No conversation yet"
+                : filter === "decisions" && openDecisions > 0
+                  ? `${openDecisions} open`
+                  : "No decisions yet"}
+            </h2>
             <p>
               {filter === "conversation"
                 ? "Meaningful agent updates will appear here without tool or command noise."
-                : "Jev will place decisions here when your input is needed."}
+                : filter === "decisions" && openDecisions > 0
+                  ? "Their cards are not stored. The Console view shows them."
+                  : "Jev will place decisions here when your input is needed."}
             </p>
           </div>
         ) : null}
@@ -305,22 +318,25 @@ export function SurfacesView({ active }: ViewProps) {
                       {displayUntrusted(meta.title)}
                     </span>
                   </div>
-                  <span className="surface-actions">
-                    <button
-                      type="button"
-                      className={surface.pinned ? "active" : ""}
-                      aria-pressed={surface.pinned}
-                      onClick={() => surfaces.togglePin(surface.id)}
-                    >
-                      {surface.pinned ? "Kept" : "Keep"}
-                    </button>
-                    <button type="button" onClick={() => surfaces.dismiss(surface.id)}>
-                      Dismiss
-                    </button>
-                  </span>
+                  {/* An open decision's card stays until the decision is resolved: it has no Keep or Dismiss. */}
+                  {meta.group === "decision" ? null : (
+                    <span className="surface-actions">
+                      <button
+                        type="button"
+                        className={surface.pinned ? "active" : ""}
+                        aria-pressed={surface.pinned}
+                        onClick={() => surfaces.togglePin(surface.id)}
+                      >
+                        {surface.pinned ? "Kept" : "Keep"}
+                      </button>
+                      <button type="button" onClick={() => surfaces.dismiss(surface.id)}>
+                        Dismiss
+                      </button>
+                    </span>
+                  )}
                 </div>
                 <div className="surface-content">
-                  <CatalogSurface spec={surface.spec as unknown as Spec} />
+                  <CatalogSurface spec={surface.spec as unknown as Spec} readOnly={readOnly} />
                 </div>
               </article>
             ))}

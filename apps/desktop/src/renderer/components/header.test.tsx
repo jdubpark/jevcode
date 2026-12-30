@@ -8,8 +8,19 @@ import { Header, repoDisplayName } from "./Header.js";
 const REPO: RepoOpenedPayload = { repoId: "r1", path: "/work/acme-web", gitRoot: "/work/acme-web", branch: "main", baseCommit: "abc" };
 const STARTED = "2026-10-02T10:00:00.000Z";
 
+/** ts is when the payload was built (a later session:switch), which is not when the session ended. */
 function state(overrides: Partial<SessionStatePayload> = {}): SessionStatePayload {
-  return { sessionId: "s1", state: "completed", changeUnitCount: 0, decisionCount: 0, ts: "2026-10-02T10:04:12.000Z", ...overrides };
+  return {
+    sessionId: "s1",
+    state: "completed",
+    prompt: "Add Google OAuth login",
+    startedAt: STARTED,
+    endedAt: "2026-10-02T10:04:12.000Z",
+    changeUnitCount: 0,
+    decisionCount: 0,
+    ts: "2026-10-05T09:00:00.000Z",
+    ...overrides,
+  };
 }
 
 function renderHeader(
@@ -19,9 +30,9 @@ function renderHeader(
   return render(
     <Header
       repo={props.repo ?? REPO}
-      sessionState={props.sessionState === undefined ? state() : props.sessionState}
-      sessionPrompt={props.prompt ?? "Add Google OAuth login"}
-      sessionStartedAt={STARTED}
+      sessionState={
+        props.sessionState === undefined ? state(props.prompt === undefined ? {} : { prompt: props.prompt }) : props.sessionState
+      }
       terminalOpen={false}
       debugOpen={false}
       onOpenRepo={props.handlers?.open ?? noop}
@@ -71,7 +82,7 @@ describe("Header breadcrumb (console-main mockup)", () => {
   it("ticks the chip while the session runs and holds it once the session ends", () => {
     vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
     vi.setSystemTime(Date.parse(STARTED) + 20_000);
-    const { rerender } = renderHeader({ sessionState: state({ state: "running", ts: STARTED }) });
+    const { rerender } = renderHeader({ sessionState: state({ state: "running", endedAt: undefined }) });
     const chip = (): string => document.querySelector(".chip")?.textContent ?? "";
     expect(chip()).toMatch(/· 20 s$/);
     act(() => vi.advanceTimersByTime(3_000));
@@ -81,9 +92,7 @@ describe("Header breadcrumb (console-main mockup)", () => {
     rerender(
       <Header
         repo={REPO}
-        sessionState={state({ state: "completed", ts: "2026-10-02T10:00:30.000Z" })}
-        sessionPrompt="Add Google OAuth login"
-        sessionStartedAt={STARTED}
+        sessionState={state({ state: "completed", endedAt: "2026-10-02T10:00:30.000Z" })}
         terminalOpen={false}
         debugOpen={false}
         onOpenRepo={noop}
@@ -98,9 +107,27 @@ describe("Header breadcrumb (console-main mockup)", () => {
     expect(chip()).toBe("Completed · 30 s");
   });
 
-  it("shows the state and the elapsed time in a chip", () => {
-    renderHeader({ sessionState: state({ state: "completed", ts: "2026-10-02T10:04:12.000Z" }) });
+  it("shows how long an ended session ran, from its stored end and not from when it was opened", () => {
+    renderHeader({ sessionState: state({ state: "completed", endedAt: "2026-10-02T10:04:12.000Z" }) });
     expect(document.querySelector(".chip")?.textContent).toBe("Completed · 4 m 12 s");
+  });
+
+  it("shows the state alone when the session has no stored end", () => {
+    renderHeader({ sessionState: state({ state: "paused", endedAt: undefined }) });
+    expect(document.querySelector(".chip")?.textContent).toBe("Paused");
+  });
+
+  it("shows the first line of a task with several lines and keeps the rest for the tooltip", () => {
+    renderHeader({ prompt: "Add rate limiting\n\nStop for the Redis fallback decision." });
+    const task = document.querySelector(".crumb-task");
+    expect(task?.textContent).toBe("Add rate limiting …");
+    expect(task?.getAttribute("title")).toBe("Add rate limiting\n\nStop for the Redis fallback decision.");
+  });
+
+  it("shows no chip and no trace for a draft session, which has no task yet", () => {
+    renderHeader({ sessionState: state({ state: "starting", prompt: "", endedAt: undefined }) });
+    expect(document.querySelector(".chip")).toBeNull();
+    expect((screen.getByRole("button", { name: "Trace" }) as HTMLButtonElement).disabled).toBe(true);
   });
 
   it("labels a session that waits on a decision", () => {

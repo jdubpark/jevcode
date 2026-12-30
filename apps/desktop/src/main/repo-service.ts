@@ -9,6 +9,11 @@ export interface OpenedRepo {
   info: GitRepoInfo;
 }
 
+/**
+ * Opens the repository and returns its draft session: the one that waits for a task. A repository keeps one draft
+ * session; opening it again reuses that session with the current commit and branch, so opens do not pile up empty
+ * sessions.
+ */
 export async function openRepoByPath(
   db: JevcodeDb,
   candidatePath: string,
@@ -20,10 +25,15 @@ export async function openRepoByPath(
     branch: info.branch,
     baseCommit: info.baseCommit,
   });
-  const session = db.createSession({
-    repoId: repo.id,
-    baseCommit: info.baseCommit,
-    branch: info.branch,
-  });
-  return { repo, session, info };
+  const draft = db.findDraftSession(repo.id);
+  if (draft === undefined) {
+    const session = db.createSession({
+      repoId: repo.id,
+      baseCommit: info.baseCommit,
+      branch: info.branch,
+    });
+    return { repo, session, info };
+  }
+  db.setSessionBase(draft.id, info.baseCommit, info.branch);
+  return { repo, session: { ...draft, baseCommit: info.baseCommit, branch: info.branch }, info };
 }

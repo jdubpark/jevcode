@@ -31,7 +31,7 @@ function createDb(): JevcodeDb {
 function addSession(
   db: JevcodeDb,
   id: string,
-  state: "running" | "paused" | "waiting_decision" | "completed" | "failed",
+  state: "starting" | "running" | "paused" | "waiting_decision" | "completed" | "failed",
   claim: string | null,
 ): void {
   db.createSession({ id, repoId: "repo_r", state });
@@ -58,6 +58,19 @@ describe("sweepStaleSessions", () => {
     ]);
     expect(db.getSession("s1")?.state).toBe("failed");
     expect(db.getSession("s1")?.executionClaimTs).toBeNull();
+    db.close();
+  });
+
+  it("fails a session that crashed in its first turn and leaves a never-started draft session alone", () => {
+    const db = createDb();
+    // The agent was launched (claim held) and the app died before the first turn was recorded.
+    addSession(db, "crashed", "starting", freshClaim());
+    // Opened and never given a task: no claim.
+    addSession(db, "draft", "starting", null);
+    const swept = sweepStaleSessions(db, new Date(NOW));
+    expect(swept).toEqual([{ sessionId: "crashed", fromState: "starting", reason: "running_at_boot" }]);
+    expect(db.getSession("crashed")).toMatchObject({ state: "failed", executionClaimTs: null });
+    expect(db.getSession("draft")?.state).toBe("starting");
     db.close();
   });
 

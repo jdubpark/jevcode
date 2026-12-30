@@ -66,18 +66,29 @@ const REPO: RepoOpenedPayload = {
   baseCommit: "abc123",
 };
 
-function stateFor(sessionId: string): SessionStatePayload {
-  return { sessionId, state: "running", changeUnitCount: 0, decisionCount: 0, ts: "2026-10-02T10:00:00.000Z" };
+function stateFor(sessionId: string, overrides: Partial<SessionStatePayload> = {}): SessionStatePayload {
+  return {
+    sessionId,
+    state: "running",
+    prompt: "Add Google OAuth",
+    resumable: true,
+    changeUnitCount: 0,
+    decisionCount: 0,
+    ts: "2026-10-02T10:00:00.000Z",
+    ...overrides,
+  };
 }
 
-function host(sessionId: string) {
+function host(sessionId: string, overrides: Partial<SessionStatePayload> = {}, onNewTask: (seed: string) => void = () => undefined) {
   return (
     <WorkspaceHost
       repo={REPO}
-      sessionState={stateFor(sessionId)}
-      activePrompt="Add Google OAuth"
+      sessionState={stateFor(sessionId, overrides)}
       agentLine="Codex"
+      taskSeed=""
       onStart={() => undefined}
+      onNewTask={onNewTask}
+      onOpenRepo={async () => undefined}
     />
   );
 }
@@ -171,10 +182,67 @@ describe("WorkspaceHost embeds the trace viewer (spec §9, E2)", () => {
 
   it("shows the onboarding prompt before the first task", () => {
     render(
-      <WorkspaceHost repo={REPO} sessionState={null} activePrompt="" agentLine="Codex" onStart={() => undefined} />,
+      <WorkspaceHost
+        repo={REPO}
+        sessionState={null}
+        agentLine="Codex"
+        taskSeed=""
+        onStart={() => undefined}
+        onNewTask={() => undefined}
+        onOpenRepo={async () => undefined}
+      />,
     );
     expect(screen.getByText("What are we building?")).toBeTruthy();
     expect(viewerLog.mounts).toEqual([]);
+  });
+
+  it("shows the task box for a draft session, holding the task New task brought along", () => {
+    render(
+      <WorkspaceHost
+        repo={REPO}
+        sessionState={stateFor("s_draft", { state: "starting", prompt: "" })}
+        agentLine="Codex"
+        taskSeed="Add Google OAuth"
+        onStart={() => undefined}
+        onNewTask={() => undefined}
+        onOpenRepo={async () => undefined}
+      />,
+    );
+    expect((screen.getByPlaceholderText(/Add rate limiting/) as HTMLTextAreaElement).value).toBe("Add Google OAuth");
+    expect(viewerLog.mounts).toEqual([]);
+  });
+
+  it("first run: with no repository the task box offers Open repository and says why a folder was refused", async () => {
+    const onOpenRepo = vi.fn(async () => {
+      throw new Error("That folder is not a git repository.");
+    });
+    render(
+      <WorkspaceHost
+        repo={null}
+        sessionState={null}
+        agentLine="Codex"
+        taskSeed=""
+        onStart={() => undefined}
+        onNewTask={() => undefined}
+        onOpenRepo={onOpenRepo}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: "Start task" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Open repository" }));
+    expect(onOpenRepo).toHaveBeenCalledTimes(1);
+    expect((await screen.findByRole("alert")).textContent).toBe("That folder is not a git repository.");
+  });
+});
+
+describe("WorkspaceHost for a session whose agent is gone", () => {
+  it("gives the viewer no decision answer and the dock one New task that carries the task over", async () => {
+    const onNewTask = vi.fn();
+    render(host("s1", { state: "completed", resumable: false }, onNewTask));
+    await waitFor(() => expect(viewerLog.hosts).toHaveLength(1));
+    expect(viewerLog.hosts[0]?.answerDecision).toBeUndefined();
+    expect(screen.queryByLabelText("Guide the agent")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "New task" }));
+    expect(onNewTask).toHaveBeenCalledWith("Add Google OAuth");
   });
 });
 
@@ -262,7 +330,7 @@ describe("WorkspaceHost catalog surfaces answer through action:invoke", () => {
     fireEvent.click(screen.getByTestId("choose-fail_open"));
     await waitFor(() => expect(bridge.calls.actionInvoke).toHaveBeenCalledTimes(1));
     // The suggested answer's key and evidence carry over; the option is the one clicked.
-    expect(bridge.calls.actionInvoke).toHaveBeenCalledWith("answer_decision", {
+    expect(bridge.calls.actionInvoke).toHaveBeenCalledWith("s1", "answer_decision", {
       decisionId: "dec-redis-1",
       decision: { redis_failure_policy: "fail_open" },
       evidence: ["se-1"],
@@ -270,8 +338,72 @@ describe("WorkspaceHost catalog surfaces answer through action:invoke", () => {
 
     fireEvent.click(screen.getByTestId("delegate"));
     await waitFor(() => expect(bridge.calls.actionInvoke).toHaveBeenCalledTimes(2));
-    expect(bridge.calls.actionInvoke).toHaveBeenLastCalledWith("delegate_decision", { decisionId: "dec-redis-1" });
+    expect(bridge.calls.actionInvoke).toHaveBeenLastCalledWith("s1", "delegate_decision", { decisionId: "dec-redis-1" });
     expect(consoleError).not.toHaveBeenCalled();
+  });
+
+  it("a refused answer is not shown as chosen: the option is offered again with main's reason", async () => {
+    bridge.calls.actionInvoke.mockRejectedValueOnce(new Error("This session's agent is no longer running."));
+    showSurface("decision:dec-redis-1", decisionSpec);
+    fireEvent.click(await screen.findByTestId("choose-fail_open"));
+    expect((await screen.findByRole("alert")).textContent).toBe("This session's agent is no longer running.");
+    expect(screen.getByTestId("choose-fail_open").textContent).toBe("Choose");
+  });
+
+  it("keeps an open decision's card when later surfaces arrive, with no Dismiss, until the decision is resolved", async () => {
+    showSurface("decision:dec-redis-1", decisionSpec);
+    await screen.findByText("Fail open");
+    act(() => bridge.emit("ui:spec", { sessionId: "s1", surfaceId: "validation:unit", spec: matrixSpec }));
+    act(() => bridge.emit("ui:spec", { sessionId: "s1", surfaceId: "validation:lint", spec: matrixSpec }));
+    const card = document.querySelector('[data-surface-id="decision:dec-redis-1"]') as HTMLElement;
+    expect(card).not.toBeNull();
+    expect(card.querySelector(".surface-actions")).toBeNull();
+
+    act(() =>
+      bridge.emit("decision:resolved", {
+        sessionId: "s1",
+        decisionId: "dec-redis-1",
+        answer: { decisionId: "dec-redis-1", decision: { redis_failure_policy: "fail_open" }, evidence: [], instruction: "" },
+      }),
+    );
+    expect(document.querySelector('[data-surface-id="decision:dec-redis-1"]')).toBeNull();
+  });
+
+  it("a reopened session gets a card for every decision still open, read from the newest stored rows", async () => {
+    const row = (seq: number, type: string, payload: Record<string, unknown>) => ({
+      id: `evt_${seq}`, sessionId: "s1", seq, type, payload, ts: "2026-10-02T10:00:00.000Z",
+    });
+    const second = structuredClone(decisionSpec);
+    second.elements.decision.props.decisionId = "dec-cache-2";
+    second.elements.decision.props.title = "Cache invalidation policy";
+    vi.mocked(bridge.api.debug.listEvents).mockResolvedValue([
+      row(4001, "ui_snapshot", { surfaceId: "decision:dec-redis-1", spec: decisionSpec }),
+      row(4002, "decision", { id: "dec-redis-1", status: "open" }),
+      row(4003, "ui_snapshot", { surfaceId: "decision:dec-cache-2", spec: second }),
+      row(4004, "decision", { id: "dec-cache-2", status: "open" }),
+      row(4005, "ui_snapshot", { surfaceId: "decision:dec-old-3", spec: decisionSpec }),
+      row(4006, "decision", { id: "dec-old-3", status: "answered" }),
+      row(4007, "ui_snapshot", { surfaceId: "validation:unit", spec: matrixSpec }),
+    ] as never);
+    viewerLog.renderHostViews = true;
+    render(host("s1", { state: "waiting_decision", decisionCount: 3, openDecisionCount: 2 }));
+    await waitFor(() =>
+      expect([...document.querySelectorAll("[data-surface-id]")].map((element) => element.getAttribute("data-surface-id")).sort()).toEqual([
+        "decision:dec-cache-2",
+        "decision:dec-redis-1",
+        "validation:unit",
+      ]),
+    );
+    expect(bridge.api.debug.listEvents).toHaveBeenCalledWith("s1", 2000, ["agent_event", "change_unit", "decision", "ui_snapshot"]);
+    expect(screen.getByRole("button", { name: /Decisions/ }).textContent).toContain("2");
+  });
+
+  it("shows a surface without its buttons when the session's agent is gone", async () => {
+    viewerLog.renderHostViews = true;
+    render(host("s1", { state: "completed", resumable: false }));
+    act(() => bridge.emit("ui:spec", { sessionId: "s1", surfaceId: "validation:unit", spec: matrixSpec }));
+    await waitFor(() => expect(document.querySelector('[data-surface-id="validation:unit"]')).not.toBeNull());
+    expect(screen.queryByTestId("action-buttons")).toBeNull();
   });
 
   it("renders a surface's action buttons and sends each click to main", async () => {
@@ -281,7 +413,7 @@ describe("WorkspaceHost catalog surfaces answer through action:invoke", () => {
 
     fireEvent.click(buttons.querySelector('[data-action="show_exact_diff"]') as HTMLButtonElement);
     await waitFor(() => expect(bridge.calls.actionInvoke).toHaveBeenCalledTimes(1));
-    expect(bridge.calls.actionInvoke).toHaveBeenCalledWith("show_exact_diff", { files: ["src/limiter.ts"] });
+    expect(bridge.calls.actionInvoke).toHaveBeenCalledWith("s1", "show_exact_diff", { files: ["src/limiter.ts"] });
     expect(consoleError).not.toHaveBeenCalled();
   });
 });

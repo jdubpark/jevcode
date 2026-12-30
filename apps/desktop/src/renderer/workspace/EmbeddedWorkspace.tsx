@@ -14,6 +14,8 @@ export const HOST_VIEWS: readonly ViewDefinition[] = [surfacesView];
 
 export interface EmbeddedWorkspaceProps {
   sessionId: string;
+  /** Whether the session's agent can still take a decision answer (session:state resumable). */
+  canAnswer: boolean;
   repoRoot: string | null;
   onRequestChanges(text: string): void;
 }
@@ -23,8 +25,9 @@ export interface EmbeddedWorkspaceProps {
  * session, Console first, in embedded chrome. The viewer's own title bar
  * carries the view switcher beside Review/Live. The parent keys this component
  * by session id, so a switch unmounts the viewer (its DataController stops and
- * drops its push subscription) and mounts a fresh one on Console. Source and
- * host are created once per session.
+ * drops its push subscription) and mounts a fresh one on Console. The source
+ * is created once per session; the host again only when the session stops or
+ * starts taking answers.
  */
 export function EmbeddedWorkspace(props: EmbeddedWorkspaceProps) {
   const bridge = getBridge();
@@ -40,12 +43,13 @@ export function EmbeddedWorkspace(props: EmbeddedWorkspaceProps) {
       createMainHost({
         bridge,
         sessionId: props.sessionId,
+        canAnswer: props.canAnswer,
         repoRoot: () => latest.current.repoRoot,
         prefill: (text) => latest.current.onRequestChanges(text),
         log: (line) => console.log(line),
         logLocations: paintProbe() !== null,
       }),
-    [bridge, props.sessionId],
+    [bridge, props.sessionId, props.canAnswer],
   );
 
   return (

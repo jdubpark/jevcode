@@ -16,6 +16,13 @@ interface DebugPanelProps {
   onClose: () => void;
 }
 
+/** How many of a session's newest stored events the Events tab lists. */
+const EVENTS_SHOWN = 200;
+/** The Logs tab reads this many of the newest agent events. */
+const LOG_EVENTS_READ = 500;
+/** While the agent works, the Events tab reads the store again at most this often. */
+const EVENTS_REFRESH_MS = 1000;
+
 export function DebugPanel(props: DebugPanelProps) {
   const [tab, setTab] = useState<DebugTab>("events");
 
@@ -65,26 +72,46 @@ function EventsTab({ sessionId }: { sessionId: string | undefined }) {
   const [liveCount, setLiveCount] = useState(0);
 
   useEffect(() => {
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
     const refresh = () => {
-      void bridge.debug.listEvents(sessionId, 200).then(setEvents);
+      void bridge.debug
+        .listEvents(sessionId, EVENTS_SHOWN)
+        .then((list) => {
+          if (!cancelled) setEvents(list);
+        })
+        .catch((error: unknown) => {
+          console.error("failed to list events", error);
+        });
     };
     refresh();
     const offAgent = bridge.on("agent:event", (event) => {
-      if (!sessionId || event.sessionId === sessionId) {
-        setLiveCount((n) => n + 1);
-      }
+      if (sessionId && event.sessionId !== sessionId) return;
+      setLiveCount((n) => n + 1);
+      // The list follows the session: one read after a burst of events, not one per event.
+      timer ??= setTimeout(() => {
+        timer = null;
+        refresh();
+      }, EVENTS_REFRESH_MS);
     });
     return () => {
+      cancelled = true;
+      if (timer !== null) clearTimeout(timer);
       offAgent();
     };
   }, [bridge, sessionId]);
 
   if (!events) return <p className="dim">Loading events…</p>;
   if (events.length === 0) return <p className="dim">No events yet.</p>;
+  // seq counts a session's events from 1, so the newest row's seq is how many are stored.
+  const stored = events[events.length - 1]?.seq ?? events.length;
   return (
     <div>
       <p>
-        {events.length} stored events ({liveCount} live since open).
+        {events.length >= EVENTS_SHOWN && stored > events.length
+          ? `Latest ${events.length} of ${stored} stored events`
+          : `${events.length} stored events`}{" "}
+        ({liveCount} live since open).
       </p>
       <table className="debug-table">
         <thead>
@@ -254,7 +281,7 @@ function LogsTab({ sessionId }: { sessionId: string | undefined }) {
 
   useEffect(() => {
     void bridge.debug
-      .listEvents(sessionId, 500)
+      .listEvents(sessionId, LOG_EVENTS_READ, ["agent_event"])
       .then((all) =>
         setEvents(
           all.filter(

@@ -3,6 +3,7 @@ import {
   MainToRendererChannels,
 } from "@jevcode/contracts";
 import type {
+  EventStoreType,
   TraceRow,
   TraceRowsPage,
   TraceSessionSummary,
@@ -91,6 +92,8 @@ export interface JevcodeApi {
     start(repoId: string, prompt: string): Promise<void>;
     stop(sessionId: string): Promise<void>;
     switchTo(sessionId: string): Promise<void>;
+    /** New task: shows the open repository's draft session, which has the task box. */
+    newTask(repoId: string): Promise<void>;
   };
   agent: {
     interrupt(sessionId: string): Promise<void>;
@@ -103,7 +106,9 @@ export interface JevcodeApi {
     cancelInstruction(sessionId: string, instructionId: string): Promise<void>;
   };
   action: {
+    /** sessionId: the session the window shows; main acts on that session only. */
     invoke(
+      sessionId: string,
       action: string,
       params: Record<string, unknown>,
       surfaceId?: string,
@@ -115,8 +120,8 @@ export interface JevcodeApi {
     getScrollback(sessionId: string, maxLines?: number): Promise<string[]>;
   };
   surface: {
-    pin(surfaceId: string, pinned: boolean): Promise<void>;
-    dismiss(surfaceId: string): Promise<void>;
+    pin(sessionId: string, surfaceId: string, pinned: boolean): Promise<void>;
+    dismiss(sessionId: string, surfaceId: string): Promise<void>;
   };
   telemetry: {
     flush(sessionId?: string): Promise<{ count: number }>;
@@ -130,9 +135,11 @@ export interface JevcodeApi {
       sessionId?: string,
       limit?: number,
     ): Promise<DebugTelemetryPayload["events"]>;
+    /** The session's newest `limit` stored events, oldest of them first; types keeps only those event types. */
     listEvents(
       sessionId?: string,
       limit?: number,
+      types?: readonly EventStoreType[],
     ): Promise<DebugEventsPayload["events"]>;
     listJevDecisions(
       sessionId?: string,
@@ -247,6 +254,9 @@ export function createJevcodeApi(deps: ApiDeps): JevcodeApi {
       switchTo: async (sessionId) => {
         await invoke("session:switch", { sessionId });
       },
+      newTask: async (repoId) => {
+        await invoke("session:new", { repoId });
+      },
     },
     agent: {
       interrupt: async (sessionId) => {
@@ -268,8 +278,8 @@ export function createJevcodeApi(deps: ApiDeps): JevcodeApi {
       },
     },
     action: {
-      invoke: async (action, params, surfaceId) => {
-        await invoke("action:invoke", { action, params, surfaceId });
+      invoke: async (sessionId, action, params, surfaceId) => {
+        await invoke("action:invoke", { sessionId, action, params, surfaceId });
       },
     },
     terminal: {
@@ -288,11 +298,11 @@ export function createJevcodeApi(deps: ApiDeps): JevcodeApi {
       },
     },
     surface: {
-      pin: async (surfaceId, pinned) => {
-        await invoke("surface:pin", { surfaceId, pinned });
+      pin: async (sessionId, surfaceId, pinned) => {
+        await invoke("surface:pin", { sessionId, surfaceId, pinned });
       },
-      dismiss: async (surfaceId) => {
-        await invoke("surface:dismiss", { surfaceId });
+      dismiss: async (sessionId, surfaceId) => {
+        await invoke("surface:dismiss", { sessionId, surfaceId });
       },
     },
     telemetry: {
@@ -316,10 +326,11 @@ export function createJevcodeApi(deps: ApiDeps): JevcodeApi {
         })) as DebugTelemetryPayload;
         return result.events;
       },
-      listEvents: async (sessionId, limit) => {
+      listEvents: async (sessionId, limit, types) => {
         const result = (await invoke("debug:listEvents", {
           sessionId,
           limit,
+          ...(types === undefined ? {} : { types: [...types] }),
         })) as DebugEventsPayload;
         return result.events;
       },

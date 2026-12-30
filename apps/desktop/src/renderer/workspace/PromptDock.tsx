@@ -18,6 +18,12 @@ export interface PromptDockProps {
   bridge: Pick<JevcodeApi, "agent" | "session">;
   sessionId: string;
   state: AgentState | null;
+  /**
+   * False when the session's agent is gone (it ended in an earlier app run, or ran out of restarts). The dock then
+   * offers no input, Continue or Resume, which would all fail, and one New task button.
+   */
+  resumable: boolean;
+  onNewTask: () => void;
   composer: ComposerState;
   dispatch: Dispatch<ComposerEvent>;
   pending: AgentInstructionStatePayload["pending"];
@@ -104,6 +110,7 @@ export function PromptDock(props: PromptDockProps) {
   };
 
   const canPause = state === "running" || state === "starting";
+  const { resumable } = props;
   return (
     <section className="prompt-dock" aria-label="Prompt">
       {note !== null ? (
@@ -121,81 +128,101 @@ export function PromptDock(props: PromptDockProps) {
         </p>
       ) : null}
       {pending.length > 0 ? (
-        <ul className="dock-queue" aria-label="Queued instructions">
+        <ul className="dock-queue" aria-label={resumable ? "Queued instructions" : "Instructions that were not sent"}>
           {pending.map((item) => (
             <li key={item.id}>
               <Glyph name="clock" />
               <span className="dock-queue-text" title={displayUntrusted(item.text, { multiline: true })}>
-                Queued · {displayUntrusted(item.text)}
+                {resumable ? "Queued" : "Not sent"} · {displayUntrusted(item.text)}
               </span>
               <button
                 type="button"
                 className="dock-queue-cancel"
-                aria-label="Cancel queued instruction"
+                aria-label={resumable ? "Cancel queued instruction" : "Remove unsent instruction"}
                 onClick={() => void bridge.agent.cancelInstruction(sessionId, item.id)}
               >
-                Cancel
+                {resumable ? "Cancel" : "Remove"}
               </button>
             </li>
           ))}
         </ul>
       ) : null}
-      <div className="dock-line">
-        <span className="dock-glyph" aria-hidden="true">
-          ›
-        </span>
-        <textarea
-          ref={inputRef}
-          className="dock-input"
-          aria-label="Guide the agent"
-          rows={1}
-          placeholder={continuing ? "Ask for a follow-up or revision…" : "Redirect, add a constraint, or ask what the agent is doing…"}
-          value={composer.draft}
-          disabled={sending}
-          onChange={(event) => dispatch({ type: "edit", draft: event.target.value })}
-          onKeyDown={(event) => {
-            if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
-              event.preventDefault();
-              void send();
-            }
-          }}
-        />
-      </div>
-      <div className="dock-footer">
-        {continuing ? (
-          <span className="dock-hint">Continues the session</span>
-        ) : (
-          <button
-            type="button"
-            className="dock-mode"
-            // The name carries the current mode, which the label would otherwise hide (final review C M-2).
-            aria-label={`Instruction timing: ${mode === "steer" ? "Steer" : "Queue"}`}
-            onClick={() => setMode((current) => (current === "steer" ? "queue" : "steer"))}
-          >
-            {mode === "steer" ? "Steer" : "Queue"} <span aria-hidden="true">▾</span>
-          </button>
-        )}
-        <span className="dock-shortcut">⌘↵ send</span>
-        {state !== null ? (
-          <span className={`dock-status dock-status-${state}`}>
-            <span className="dock-status-dot" aria-hidden="true" />
-            {agentStateLabel(state)}
+      {resumable ? (
+        <>
+          <div className="dock-line">
+            <span className="dock-glyph" aria-hidden="true">
+              ›
+            </span>
+            <textarea
+              ref={inputRef}
+              className="dock-input"
+              aria-label="Guide the agent"
+              rows={1}
+              placeholder={continuing ? "Ask for a follow-up or revision…" : "Redirect, add a constraint, or ask what the agent is doing…"}
+              value={composer.draft}
+              disabled={sending}
+              onChange={(event) => dispatch({ type: "edit", draft: event.target.value })}
+              onKeyDown={(event) => {
+                if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+                  event.preventDefault();
+                  void send();
+                }
+              }}
+            />
+          </div>
+          <div className="dock-footer">
+            {continuing ? (
+              <span className="dock-hint">Continues the session</span>
+            ) : (
+              <button
+                type="button"
+                className="dock-mode"
+                // The name carries the current mode, which the label would otherwise hide (final review C M-2).
+                aria-label={`Instruction timing: ${mode === "steer" ? "Steer" : "Queue"}`}
+                onClick={() => setMode((current) => (current === "steer" ? "queue" : "steer"))}
+              >
+                {mode === "steer" ? "Steer" : "Queue"} <span aria-hidden="true">▾</span>
+              </button>
+            )}
+            <span className="dock-shortcut">⌘↵ send</span>
+            {state !== null ? (
+              <span className={`dock-status dock-status-${state}`}>
+                <span className="dock-status-dot" aria-hidden="true" />
+                {agentStateLabel(state)}
+              </span>
+            ) : null}
+            {canPause || state === "paused" ? (
+              <button type="button" className="dock-pause" onClick={() => void toggleAgent()}>
+                {state === "paused" ? "Resume" : "Pause"}
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className="dock-send"
+              disabled={composer.draft.trim().length === 0 || sending}
+              onClick={() => void send()}
+            >
+              {sending ? "Sending…" : continuing ? "Continue" : mode === "steer" ? "Steer agent" : "Add to queue"}
+            </button>
+          </div>
+        </>
+      ) : (
+        <div className="dock-ended">
+          <span className="dock-ended-text">
+            This session's agent is no longer running, so it can't be continued.
+            {composer.draft.trim().length > 0 ? " Your review note goes into the new task." : ""}
           </span>
-        ) : null}
-        {canPause || state === "paused" ? (
-          <button type="button" className="dock-pause" onClick={() => void toggleAgent()}>
-            {state === "paused" ? "Resume" : "Pause"}
+          {state !== null ? (
+            <span className={`dock-status dock-status-${state}`}>
+              <span className="dock-status-dot" aria-hidden="true" />
+              {agentStateLabel(state)}
+            </span>
+          ) : null}
+          <button type="button" className="dock-send" onClick={props.onNewTask}>
+            New task
           </button>
-        ) : null}
-        <button
-          type="button"
-          className="dock-send"
-          disabled={composer.draft.trim().length === 0 || sending}
-          onClick={() => void send()}
-        >
-          {sending ? "Sending…" : continuing ? "Continue" : mode === "steer" ? "Steer agent" : "Add to queue"}
-        </button>
-      </div>
+        </div>
+      )}
       {error !== null ? (
         <p className="form-error" role="alert">
           {error}
