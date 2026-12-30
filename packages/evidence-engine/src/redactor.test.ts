@@ -14,6 +14,68 @@ describe("a secret read from the environment", () => {
   });
 });
 
+describe("a value of a key that names a secret", () => {
+  /** What is left of a line of a file: read whole, added in a diff, and in a file that Git does not know. */
+  const stored = (file: string, line: string): string[] => [
+    redactText(`name: x\n${line}\nlast: x`, file).text,
+    prepareDiffForStorage(file, `diff --git a/${file} b/${file}\n--- a/${file}\n+++ b/${file}\n@@ -1 +1,2 @@\n name: x\n+${line}\n`).text ?? "",
+    prepareDiffForStorage(file, `New file: ${file}\n${line}\n`).text ?? "",
+  ];
+
+  it.each([
+    `true!${PLANTED}`, `null|${PLANTED}`, `true ${PLANTED}`, `true, ${PLANTED}`, `\${NAME}${PLANTED}`, `\${NAME} ${PLANTED}`, `$${PLANTED}`,
+    `getToken()${PLANTED}`, `getToken() ${PLANTED}`, `env.name ${PLANTED}`, `string;${PLANTED}`, `}${PLANTED}`, `{a}${PLANTED}`, `[a]${PLANTED}`,
+    `correct horse ${PLANTED}`, `=${PLANTED}`, `"a"${PLANTED}`,
+  ])("hides %s, because only its start reads as code", (value) => {
+    for (const file of ["config.yml", "config.json", "app.properties", "notes.txt", "app.ts"]) {
+      for (const line of [`db_password: ${value}`, `  client_secret = ${value}`, `API_KEY=${value}`]) {
+        for (const text of stored(file, line)) {
+          expect(text).not.toContain(PLANTED);
+          expect(redactText(text, file)).toEqual({ text, count: 0 });
+        }
+      }
+    }
+  });
+
+  it("takes nothing in a configuration file for code, except a reference", () => {
+    const kept = [
+      "password:", 'password: ""', "password: true", "api_key: False", "secret: null", "password: ${DB_PASSWORD}",
+      'token: "${{ secrets.TOKEN }}"', "db: { password: null, user: x }", '"token": null,',
+    ];
+    for (const line of kept) for (const text of stored("config.yml", line)) expect(text).toContain(line);
+    const code = [
+      "password: getToken()", "token: settings.token", "secret: SecretStore,", "password: string", "auth_token: 4096",
+      "token: [hunter, null]", "password: ${DB_PASSWORD:-hunter}",
+    ];
+    for (const line of code) {
+      for (const file of ["config.yml", "config.toml.example", "settings.json"]) {
+        for (const text of stored(file, line)) expect(text).toContain(`${line.slice(0, line.indexOf(":"))}: [REDACTED:`);
+      }
+    }
+    expect(redactText("token: getToken(),", "app.ts").text).toBe("token: getToken(),");
+  });
+
+  it("hides random values", () => {
+    const characters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*()_-+=[]{}|;:,.<>?/~";
+    let seed = 7;
+    const next = (): string => {
+      seed = (seed * 48_271) % 2_147_483_647;
+      return characters.charAt(seed % characters.length);
+    };
+    const shown: string[] = [];
+    for (let count = 0; count < 2_000; count += 1) {
+      const value = Array.from({ length: 16 }, next).join("");
+      for (const line of [`password: ${value}`, `DB_PASSWORD=${value}`, `secret: "${value}",`, `run --token ${value} now`]) {
+        for (const file of ["config.yml", "app.ts"]) {
+          const { text } = redactText(line, file);
+          if (Array.from({ length: 11 }, (_, at) => value.slice(at, at + 6)).some((part) => text.includes(part))) shown.push(`${file}: ${line}`);
+        }
+      }
+    }
+    expect(shown).toEqual([]);
+  });
+});
+
 describe("a secret value over several lines", () => {
   // Every line with the planted text belongs to the value. "visible" follows it.
   const texts: Record<string, string> = {

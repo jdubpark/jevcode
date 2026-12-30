@@ -32,13 +32,19 @@ briefing agent share them.
   on their own, and the heading of a hunk counts as the line before it.
 - Environment lines: any uppercase name that contains KEY, TOKEN, SECRET or PASSWORD, also after a line
   number, a `file:line:` prefix, a diff or list marker, or `export`.
-- Code stays readable. A type (`password: string`), a call (`token = getToken()`), a property
-  (`process.env.API_KEY`), an identifier (`{ token: accessToken }`) and a reference (`${DB_PASSWORD}`)
-  are not values. When the rules cannot tell code from a literal, they redact.
-- Known limits: a password that looks like a call (`password = pa(ss1)`), a secret under a key with
-  another name, and a secret in prose ("the password is …") are not recognized. A mapping under a secret
-  key is judged by its own keys, so `password:` with `value: …` below it stays visible. A name such as
-  `STRIPE_KEY` counts in an environment line, not inside `{…}` or after `const`. A hunk that starts
+- A configuration file (YAML, JSON, TOML, `.env`, `.properties`, INI, also as `.example` and the like) holds
+  no code. Only an empty value, a whole `true`, `false` or `null`, and a whole reference such as
+  `${DB_PASSWORD}` stay visible under a secret key. A number is hidden too.
+- In any other file, and in text without a file name such as command output, code stays readable. A type
+  (`password: string`), a call (`token = getToken()`), a property (`process.env.API_KEY`) and an identifier
+  that punctuation ends (`{ token: accessToken }`) are not values. A value is code only when all of it is:
+  `true!x`, `getToken() x` and `${NAME}x` are hidden, and so is a sentence behind the key. Text in quotes
+  inside code is hidden on its own. When the rules cannot tell code from a literal, they redact.
+- Known limits: outside a configuration file, a secret that is made only of words and looks like code
+  (`password = open(sesame)`, `{ token: sesame }`) stays visible. So do a secret under a key with another name
+  and a secret in prose ("the password is …"). A mapping under a secret key is judged by its own keys, so
+  `password:` with `value: …` below it stays visible. In a file that is not a configuration file, a name such
+  as `STRIPE_KEY` counts in an environment line, not inside `{…}` or after `const`. A hunk that starts
   inside a value, with its key neither in the hunk nor in the heading, says nothing about that value.
 - Redacted spans are replaced with `[REDACTED:<kind>]`, and a second pass shows nothing new. Rows stored
   before a rule existed keep the text they were stored with. The per-call count is aggregated into a `redaction` telemetry event.
