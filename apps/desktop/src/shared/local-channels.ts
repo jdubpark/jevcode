@@ -358,6 +358,16 @@ export const AgentInstructionStatePayloadSchema = ContractInstructionStatePayloa
 
 export type AgentInstructionStatePayload = z.infer<typeof AgentInstructionStatePayloadSchema>;
 
+/**
+ * session:selected: everything the window needs to draw the session it now shows. Later session:state and
+ * agent:instructionState pushes only update it, so the window has nothing to wait for and nothing to miss.
+ */
+export const SessionSelectedPayloadSchema = SessionStatePayloadSchema.extend({
+  pending: AgentInstructionStatePayloadSchema.shape.pending,
+});
+
+export type SessionSelectedPayload = z.infer<typeof SessionSelectedPayloadSchema>;
+
 export const localToMain = {
   [RendererToMainChannels.sessionStart]: SessionStartPayloadSchema,
   [RendererToMainLocalChannels.repoBrowse]: RepoBrowsePayloadSchema,
@@ -392,7 +402,7 @@ export const localFromMain = {
   [MainToRendererChannels.sessionState]: SessionStatePayloadSchema,
   [MainToRendererLocalChannels.recentRepos]: RecentReposPayloadSchema,
   [MainToRendererLocalChannels.repoSessions]: RepoSessionsPayloadSchema,
-  [MainToRendererLocalChannels.sessionSelected]: SessionStatePayloadSchema,
+  [MainToRendererLocalChannels.sessionSelected]: SessionSelectedPayloadSchema,
   [MainToRendererLocalChannels.debugTelemetry]: DebugTelemetryPayloadSchema,
   [MainToRendererLocalChannels.preferencesUpdated]:
     PreferencesUpdatedPayloadSchema,

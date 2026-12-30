@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import type { RepoOpenedPayload, SessionStatePayload } from "./payload-types.js";
+import type { RepoOpenedPayload, SessionSelectedPayload } from "./payload-types.js";
 
 import {
   DEFAULT_AGENT_PREFERENCES,
@@ -22,9 +22,8 @@ import { SettingsPage } from "./settings/SettingsPage.js";
 export function App() {
   const bridge = getBridge();
   const [repo, setRepo] = useState<RepoOpenedPayload | null>(null);
-  const [sessionState, setSessionState] = useState<SessionStatePayload | null>(
-    null,
-  );
+  // The session on screen, with its inbox. Main selects it; the pushes about it only update it.
+  const [sessionState, setSessionState] = useState<SessionSelectedPayload | null>(null);
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [debugOpen, setDebugOpen] = useState(false);
   // What New task puts in the task box: empty from the sidebar's "+", the old task from a session that has ended.
@@ -53,12 +52,16 @@ export function App() {
     const offSelected = bridge.on("session:selected", setSessionState);
     // Every session reports its state here. Only the one on screen is this component's to update.
     const offSession = bridge.on("session:state", (next) => {
-      setSessionState((shown) => (shown?.sessionId === next.sessionId ? next : shown));
+      setSessionState((shown) => (shown?.sessionId === next.sessionId ? { ...next, pending: shown.pending } : shown));
+    });
+    const offInstructions = bridge.onInstructionState((next) => {
+      setSessionState((shown) => (shown?.sessionId === next.sessionId ? { ...shown, pending: next.pending } : shown));
     });
     return () => {
       offRepo();
       offSelected();
       offSession();
+      offInstructions();
     };
   }, [bridge]);
 
@@ -203,7 +206,7 @@ export function App() {
       </div>
       <StatusBar repo={repo} sessionState={sessionState} />
       {debugOpen && (
-        <DebugPanel sessionId={sessionState?.sessionId} onClose={() => setDebugOpen(false)} />
+        <DebugPanel sessionId={sessionState?.sessionId} pending={sessionState?.pending ?? []} onClose={() => setDebugOpen(false)} />
       )}
     </div>
   );

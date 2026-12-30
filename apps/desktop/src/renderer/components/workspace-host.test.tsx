@@ -3,7 +3,7 @@ import type { TraceSource, ViewDefinition, ViewerHost } from "@jevcode/trace-vie
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { RepoOpenedPayload, SessionStatePayload } from "../payload-types.js";
+import type { RepoOpenedPayload, SessionSelectedPayload } from "../payload-types.js";
 import { installFakeBridge, type FakeBridge } from "../test-support/fake-bridge.js";
 import { WorkspaceHost } from "./WorkspaceHost.js";
 
@@ -66,7 +66,7 @@ const REPO: RepoOpenedPayload = {
   baseCommit: "abc123",
 };
 
-function stateFor(sessionId: string, overrides: Partial<SessionStatePayload> = {}): SessionStatePayload {
+function stateFor(sessionId: string, overrides: Partial<SessionSelectedPayload> = {}): SessionSelectedPayload {
   return {
     sessionId,
     state: "running",
@@ -74,12 +74,13 @@ function stateFor(sessionId: string, overrides: Partial<SessionStatePayload> = {
     resumable: true,
     changeUnitCount: 0,
     decisionCount: 0,
+    pending: [],
     ts: "2026-10-02T10:00:00.000Z",
     ...overrides,
   };
 }
 
-function host(sessionId: string, overrides: Partial<SessionStatePayload> = {}, onNewTask: (seed: string) => void = () => undefined) {
+function host(sessionId: string, overrides: Partial<SessionSelectedPayload> = {}, onNewTask: (seed: string) => void = () => undefined) {
   return (
     <WorkspaceHost
       repo={REPO}
@@ -255,13 +256,7 @@ describe("WorkspaceHost after the dock move (spec §9)", () => {
   });
 
   it("shows this session's queued instructions in the dock", async () => {
-    render(host("s1"));
-    act(() =>
-      bridge.emitInstructionState({
-        sessionId: "s1",
-        pending: [{ id: "i1", mode: "queue", text: "then update the docs" }],
-      } as Parameters<FakeBridge["emitInstructionState"]>[0]),
-    );
+    render(host("s1", { pending: [{ id: "i1", mode: "queue", text: "then update the docs", createdAt: "" }] }));
     expect((await screen.findByRole("list", { name: "Queued instructions" })).textContent).toContain("then update the docs");
   });
 });

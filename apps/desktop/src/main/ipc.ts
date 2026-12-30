@@ -219,7 +219,10 @@ export function registerIpcHandlers(deps: IpcDeps): IpcSessionControl {
     // Lane 07 fix I-2: the session explainer runs the sync it kept while this session was not open.
     const repoRoot = deps.state.repo?.gitRoot;
     if (repoRoot !== undefined) toExplainer("sessionSwitched", (explainer) => explainer.sessionSwitched(repoRoot));
-    sendToRenderer(MainToRendererLocalChannels.sessionSelected, sessionView(session.id));
+    sendToRenderer(MainToRendererLocalChannels.sessionSelected, {
+      ...sessionView(session.id),
+      pending: deps.instructionRouter.open(session.id),
+    });
     void deps.instructionRouter.reloadPending(session.id);
   }
 

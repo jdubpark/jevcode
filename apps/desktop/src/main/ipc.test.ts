@@ -15,6 +15,7 @@ import { deserializeIpcError } from "../shared/api.js";
 import { registerIpcHandlers, setMainWindow } from "./ipc.js";
 import type { IpcDeps } from "./ipc.js";
 import type { ExplainerRegistry } from "./pipeline/explainer-stage.js";
+import { InstructionRouter } from "./pipeline/instruction-router.js";
 import { createNarratorCallLog } from "./pipeline/narrator-call-log.js";
 import type { NarratorCallLog } from "./pipeline/narrator-call-log.js";
 import { createNarratorSwitch } from "./pipeline/narrator-switch.js";
@@ -73,7 +74,7 @@ function makeDeps(
     state,
     terminals: {} as unknown as IpcDeps["terminals"],
     runtime,
-    instructionRouter: { reloadPending: async () => {} } as unknown as IpcDeps["instructionRouter"],
+    instructionRouter: { open: () => [], reloadPending: async () => {} } as unknown as IpcDeps["instructionRouter"],
     requestRepoPath: async () => null,
     log: () => {},
     trace: {} as unknown as IpcDeps["trace"],
@@ -546,6 +547,28 @@ describe("a session whose agent is gone (reopened after a restart, or out of res
         startedAt: "2026-10-01T10:00:00.000Z",
         endedAt: "2026-10-01T10:12:00.000Z",
       }),
+    ]);
+    db.close();
+  });
+
+  it("session:selected brings the instructions the window has to show, the one that may have run included", async () => {
+    const { db, state } = seedRepoAndSession();
+    db.createSession({ id: "sess_old", repoId: "repo_a", prompt: "add rate limiting", state: "failed" });
+    db.upsertInstruction({ sessionId: "sess_old", instructionId: "ins_1", mode: "queue", text: "also add tests" });
+    db.claimInstruction("sess_old", "ins_1");
+    const handlers = registerAndCapture({
+      ...makeDeps(db, stubRuntime(false).runtime, state),
+      instructionRouter: new InstructionRouter({
+        db,
+        deliverer: { deliver: async () => "declined", cancel: async () => {}, starting: () => null },
+        emit: () => {},
+      }),
+    });
+    const selected = await selectionsDuring(async () => {
+      await handlers.get(RendererToMainLocalChannels.sessionSwitch)!(TRUSTED_EVENT, { sessionId: "sess_old" });
+    });
+    expect(selected).toEqual([
+      expect.objectContaining({ sessionId: "sess_old", pending: [expect.objectContaining({ id: "ins_1", mayHaveRun: true })] }),
     ]);
     db.close();
   });
