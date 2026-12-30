@@ -222,13 +222,14 @@ describe("finding chapters under a shared validation (orchestrator ruling M1)", 
     return { session, byUnit, run, claim };
   }
 
-  it("names only chapters that failed or hold a failing test's file", () => {
+  it("names only the chapter that holds a failing test's file, or the failed ones when the run names no file", () => {
     const { session, byUnit, run } = sharedValidation("/repo/tests/a.test.ts", true);
     // The join itself is unchanged: the shared run still belongs to all four chapters.
     expect(session.steps.find((step) => step.firstSeq === run)?.chapterIds).toHaveLength(4);
     for (const ruleId of ["claim_contradicted", "failing_tests"] as const) {
       const [finding] = findingsOf(session, ruleId);
-      expect(finding?.chapterIds).toEqual(["unit:cu_b", "unit:cu_tests"]);
+      expect(finding?.chapterIds).toEqual(["unit:cu_tests"]);
+      expect(findingsOf(sharedValidation(null, true).session, ruleId)[0]?.chapterIds).toEqual(["unit:cu_b"]);
     }
     expect(byUnit.get("cu_a")?.findingIds).toEqual([]);
     // A lockfile-only chapter stays noise: the shared validation does not clear it.

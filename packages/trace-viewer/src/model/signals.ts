@@ -216,8 +216,9 @@ function sortStepIds(ids: readonly StepId[], steps: ReadonlyMap<StepId, Step>): 
 
 /** The chapters a finding about a test or check run names (spec §6.7 "Finding chapters"). One
  *  validation is often cited by every unit, so the run belongs to every chapter; only the chapters
- *  that own the failure count: of the run's chapters, those whose unit failed or whose files hold a
- *  failing test's file, else the latest of them (session order). This keeps a shared validation from
+ *  that own the failure count (ownsRunOutcome): of the run's chapters, those whose files hold a
+ *  failing test's file, or whose unit failed when the run names no file, else the latest of them
+ *  (session order). This keeps a shared validation from
  *  making every chapter a finding chapter and from clearing noise on lockfile or formatting chapters. */
 export function runChapters(run: Step, chapterById: ReadonlyMap<UnitStableId, Chapter>): UnitStableId[] {
   const owners = run.chapterIds.filter((id) => {

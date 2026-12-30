@@ -21,12 +21,12 @@ function samePath(a: string, b: string): boolean {
   return a === b || a.endsWith(`/${b}`) || b.endsWith(`/${a}`);
 }
 
-/** True when a chapter owns a test or check run's outcome: its unit failed, or its files hold a
- *  failing test's file (spec §6.7 "Finding chapters"). One validation is often cited by every unit,
- *  so joining the run is not enough to make it the chapter's own. */
+/** True when a chapter owns a test or check run's outcome: its files hold a failing test's file, or
+ *  the run names no failing file and the chapter's unit failed (spec §6.7 "Finding chapters"). Every
+ *  unit that a failing run covers is failed, so the unit's status alone does not make it the owner. */
 export function ownsRunOutcome(chapter: Pick<Chapter, "status" | "files">, run: Step): boolean {
-  if (chapter.status === "failed") return true;
   const failures = run.tests?.failures ?? [];
+  if (failures.length === 0) return chapter.status === "failed";
   return chapter.files.some((file) => failures.some((failure) => samePath(file, failure.file)));
 }
 
