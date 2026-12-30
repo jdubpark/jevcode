@@ -855,6 +855,63 @@ describe("automatic refresh", () => {
     expect(await auto(root, state, { judge: judge({ worthwhile: 0.9 }), now: later(60) })).toMatchObject({ action: "run" });
   }, 30_000);
 
+  it("notices the first change to a file that the source scan leaves out", async () => {
+    const root = await fixture();
+    const state = await scratch("jevcode-auto-state-");
+    const large = path.join(root, "src/table.json");
+    const table = (first: string) => `{"first":"${first}"${" ".repeat(2 * 1024 * 1024)}}\n`;
+    await writeFile(large, table("a"));
+    await exec("git", ["-C", root, "add", "."]);
+    await commit(root, "table");
+    await writeFile(path.join(root, "src/auth/policy.ts"), "export const allowed = () => true;\n");
+    const supported = judge({ worthwhile: 0.9 });
+    const editing: JevTransport = { async systemOne(request) { await writeFile(large, table("b")); return supported.systemOne(request); } };
+    expect(await auto(root, state, { judge: editing, now: later(0) })).toMatchObject({ action: "failed", reason: expect.stringContaining("Source changed during review") });
+    expect(await readCheckpoint(state, root)).toBeNull();
+
+    await writeFile(large, table("a"));
+    expect(await auto(root, state, { now: later(30) })).toMatchObject({ action: "run" });
+    expect(await described(state, root)).toContain("; up to date.");
+    await writeFile(large, table("b"));
+    expect(await described(state, root)).toContain("; 1 source file changed since.");
+    expect(await auto(root, state, { now: later(60) })).toMatchObject({ action: "skip", reason: expect.stringContaining("heuristic judged a refresh not worthwhile") });
+    await commit(root, "a new table");
+    expect(await described(state, root)).toContain("; 1 source file changed since.");
+    await writeFile(large, table("a"));
+    expect(await described(state, root)).toContain("; up to date.");
+  }, 30_000);
+
+  it("does not call a brief up to date when a changed file outside the scan has no record of what it held", async () => {
+    const root = await fixture();
+    const state = await scratch("jevcode-auto-state-");
+    const large = path.join(root, "src/table.json");
+    await writeFile(large, " ".repeat(2 * 1024 * 1024));
+    await exec("git", ["-C", root, "add", "."]);
+    await commit(root, "table");
+    // Enough changes to fill the space for excerpts, so that the large file gets none.
+    for (let index = 0; index < 30; index += 1) await writeFile(path.join(root, `src/a${index}.ts`), `export const a${index} = 1;\n`);
+    await writeFile(large, "x".repeat(2 * 1024 * 1024));
+    await auto(root, state, { now: later(0) });
+    await exec("git", ["-C", root, "add", "-A"]);
+    expect(await described(state, root)).toContain("; up to date.");
+
+    const file = path.join(state, hash(root) + ".json");
+    const stored = JSON.parse(await readFile(file, "utf8")) as { quoted: Record<string, string>; recordsUnscanned?: true; base: string | null };
+    expect(stored.quoted["src/table.json"]).toBeDefined();
+    // The commit that the brief was compared with is gone, for example after a force push.
+    await writeFile(file, JSON.stringify({ ...stored, base: "0".repeat(40) }));
+    expect(await described(state, root)).toContain("; up to date.");
+    // The version before kept no record of this file.
+    delete stored.quoted["src/table.json"];
+    delete stored.recordsUnscanned;
+    for (const base of [stored.base, "0".repeat(40), undefined]) {
+      await writeFile(file, JSON.stringify({ ...stored, base }));
+      expect(await described(state, root)).toContain("; 1 source file may have changed since.");
+    }
+    await writeFile(path.join(root, "src/auth/policy.ts"), "export const allowed = () => true;\n");
+    expect(await described(state, root)).toContain("; 1 source file changed since, and 1 more may have.");
+  }, 30_000);
+
   it("compares the kind and the executable bit of a file as Git sees them", async () => {
     const root = await fixture();
     const state = await scratch("jevcode-auto-state-");

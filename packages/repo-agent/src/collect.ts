@@ -30,7 +30,10 @@ export interface RepoContext {
   edges: { from: string; to: string; count: number; examples: string[] }[];
   changed: string[];
   patches: { source: string; path: string; text: string; truncated: boolean }[];
-  /** What each patched path held right before its patch was read. The scan leaves out large files and deleted ones. */
+  /**
+   * What each patched path held right before its patch was read, and what each other changed path held that the scan
+   * leaves out: a large or binary file, a link, a submodule or a deleted file.
+   */
   quoted: Record<string, string | null>;
   /** Git's mode of each changed source path that is not an ordinary file as in the base (see `differences`). */
   modes: Record<string, string>;
@@ -114,6 +117,7 @@ export async function collectRepository(options: CollectOptions): Promise<RepoCo
     remaining -= text.length;
     patches.push({ source: `patch:${patches.length + 1}`, path: file, text, truncated: prepared.truncated || text.length < (prepared.text?.length ?? 0) });
   }
+  Object.assign(quoted, await contentHashes(repo, changed.filter((file) => files[file] === undefined && !Object.hasOwn(quoted, file))));
   if (scan.partial) limitations.push("Repository scan reached the 20,000 candidate file limit; architecture coverage is partial.");
   if (parseFailures) limitations.push(`Import parsing failed for ${parseFailures} files.`);
   if (excluded) limitations.push(`${excluded} secret or symlinked files were excluded.`);
@@ -192,16 +196,32 @@ async function differences(repo: string, base: string | null): Promise<{ paths: 
   return { paths: [...new Set([...tracked, ...added])].sort(), added, modes };
 }
 
-/** The paths whose mode is not what it was when a brief was written. */
-export async function modeChanges(repo: string, base: string | null, before: RepoContext["modes"]): Promise<string[]> {
-  const { modes } = await differences(repo, base);
-  return Object.keys({ ...before, ...modes }).filter((file) => before[file] !== modes[file]);
+/**
+ * What only Git can say about the checkout, compared with what a brief was written from: the paths that have another
+ * mode, and the changed ones that neither the scan read (`scanned`) nor the brief recorded.
+ */
+export async function gitChanges(repo: string, base: string | null, brief: Pick<RepoContext, "quoted" | "modes">, scanned: Record<string, unknown>): Promise<{ modes: string[]; unrecorded: string[] }> {
+  const { paths, modes } = await differences(repo, base);
+  return {
+    modes: Object.keys({ ...brief.modes, ...modes }).filter((file) => brief.modes[file] !== modes[file]),
+    unrecorded: paths.filter((file) => eligible(file) && scanned[file] === undefined && !Object.hasOwn(brief.quoted, file)),
+  };
 }
 
-/** The paths that no longer hold what a brief quoted. */
+const HASHED_AT_ONCE = 32;
+
+async function contentHashes(repo: string, files: string[]): Promise<RepoContext["quoted"]> {
+  const hashes: RepoContext["quoted"] = {};
+  for (let at = 0; at < files.length; at += HASHED_AT_ONCE) {
+    await Promise.all(files.slice(at, at + HASHED_AT_ONCE).map(async (file) => { hashes[file] = await contentHash(repo, file); }));
+  }
+  return hashes;
+}
+
+/** The paths that no longer hold what a brief recorded. */
 export async function quotedChanges(repo: string, quoted: RepoContext["quoted"]): Promise<string[]> {
-  const current = await Promise.all(Object.keys(quoted).map((file) => contentHash(repo, file)));
-  return Object.keys(quoted).filter((file, index) => quoted[file] !== current[index]);
+  const current = await contentHashes(repo, Object.keys(quoted));
+  return Object.keys(quoted).filter((file) => quoted[file] !== current[file]);
 }
 
 /** Hashes of the source files a brief covers, as they are now. */
@@ -213,13 +233,15 @@ export async function sourceHashes(repo: string): Promise<Record<string, string>
   return hashes;
 }
 
-/** Recheck every file whose text went into the brief: the whole collected source scope, and each patched path. */
+/** Recheck the whole collected source scope, and every changed path outside it. */
 export async function assertContextUnchanged(context: RepoContext): Promise<void> {
   const head = await git(context.repo, ["rev-parse", "--verify", "HEAD"]).then((value) => value.trim(), () => null);
   if (head !== context.head) throw new Error("HEAD changed during review. Run the brief again; no checkpoint was saved.");
-  const files = Object.entries(await sourceHashes(context.repo));
+  const scanned = await sourceHashes(context.repo);
+  const files = Object.entries(scanned);
   if (files.length !== Object.keys(context.files).length || files.some(([file, current]) => context.files[file]?.hash !== current)
-    || (await quotedChanges(context.repo, context.quoted)).length > 0 || (await modeChanges(context.repo, context.base, context.modes)).length > 0) {
+    || (await quotedChanges(context.repo, context.quoted)).length > 0
+    || Object.values(await gitChanges(context.repo, context.base, context, scanned)).some((paths) => paths.length > 0)) {
     throw new Error("Source changed during review. Run the brief again; no checkpoint was saved.");
   }
 }

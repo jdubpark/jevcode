@@ -2,7 +2,7 @@ import { mkdir, readFile, realpath } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import { BriefSchema, referencedEvidence, REMOVAL_NOTE, renderBrief, type Brief } from "./report.js";
-import { contextFingerprint, hashesOf, modeChanges, quotedChanges, sourceHashes, type RepoContext } from "./collect.js";
+import { contextFingerprint, gitChanges, hashesOf, quotedChanges, sourceHashes, type RepoContext } from "./collect.js";
 import { clean, git, hash, readSource, replaceFile } from "./io.js";
 import { withLock } from "./lock.js";
 
@@ -18,8 +18,10 @@ const CheckpointSchema = z.object({
   inheritedFrom: z.string().optional(),
   // quickKey of the checkout this brief describes, when it was read right before the brief was saved.
   checkoutKey: z.string().optional(),
-  // What the patched paths held (see RepoContext). Absent in older checkpoints.
+  // What the patched paths and the changed ones outside the scan held (see RepoContext). Absent in older checkpoints.
   quoted: z.record(z.string().nullable()).optional(),
+  // `quoted` has every changed path outside the scan. Older checkpoints have only the patched ones.
+  recordsUnscanned: z.literal(true).optional(),
   // Which paths had another mode than in the base (see RepoContext). Absent in older checkpoints, which say nothing about it.
   modes: z.record(z.string()).optional(),
   // Redacted content of the files that differed from the base, so the refresh gate can show what changed since.
@@ -50,7 +52,7 @@ export async function checkpointOf(context: RepoContext, brief: Brief): Promise<
   }
   return {
     version: 1, repo: context.repo, generatedAt: context.generatedAt, fingerprint: contextFingerprint(context), head: context.head, base: context.base, coverage: context.limitations,
-    fileHashes: hashesOf(context), quoted: context.quoted, modes: context.modes, snapshot, brief, evidence: referencedEvidence(brief, context),
+    fileHashes: hashesOf(context), quoted: context.quoted, recordsUnscanned: true, modes: context.modes, snapshot, brief, evidence: referencedEvidence(brief, context),
   };
 }
 
@@ -84,14 +86,23 @@ export async function readCheckpoint(directory: string, repo: string): Promise<C
   }
 }
 
-/** Files that no longer hold what the brief was written from. `current` holds the source hashes of the checkout now. */
-export async function changesSince(checkpoint: Checkpoint, repo: string, current?: Record<string, string>): Promise<{ changed: string[]; removed: string[] }> {
+/**
+ * Files that no longer hold what the brief was written from. `current` holds the source hashes of the checkout now.
+ * `unknown` names the changed ones that may be as they were, because nothing says what they held.
+ */
+export async function changesSince(checkpoint: Checkpoint, repo: string, current?: Record<string, string>): Promise<{ changed: string[]; removed: string[]; unknown: string[] }> {
   const hashes = current ?? await sourceHashes(repo);
+  const quoted = checkpoint.quoted ?? {};
   const removed = Object.keys(checkpoint.fileHashes).filter((file) => hashes[file] === undefined);
-  // A base that Git no longer has cannot be compared with; the content still can.
-  const modes = checkpoint.modes === undefined ? [] : await modeChanges(repo, checkpoint.base ?? null, checkpoint.modes).catch(() => []);
-  const changed = [...Object.keys(hashes).filter((file) => checkpoint.fileHashes[file] !== hashes[file]), ...await quotedChanges(repo, checkpoint.quoted ?? {}), ...modes];
-  return { changed: [...new Set(changed)].filter((file) => !removed.includes(file)), removed };
+  const compare = (base: string | null) => gitChanges(repo, base, { quoted, modes: checkpoint.modes ?? {} }, hashes);
+  const compared = checkpoint.base === undefined ? null : await compare(checkpoint.base).catch(() => null);
+  // Without the base, Git can only list every path. The content of the recorded ones can still be compared.
+  const { modes, unrecorded } = compared ?? { ...await compare(null), modes: [] };
+  const changed = [...Object.keys(hashes).filter((file) => checkpoint.fileHashes[file] !== hashes[file]), ...await quotedChanges(repo, quoted), ...(checkpoint.modes === undefined ? [] : modes), ...unrecorded];
+  return {
+    changed: [...new Set(changed)].filter((file) => !removed.includes(file)), removed,
+    unknown: compared !== null && checkpoint.recordsUnscanned ? [] : unrecorded.filter((file) => !removed.includes(file)),
+  };
 }
 
 export function previousContext(previous: Checkpoint | null, { changed, removed }: { changed: string[]; removed: string[] }): unknown {

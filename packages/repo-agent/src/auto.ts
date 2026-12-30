@@ -232,12 +232,14 @@ function age(since: string, now: Date): string {
 /** One line on how far a stored brief can be trusted now. Source is hashed only when the cheap key moved. */
 export async function describeStoredBrief(directory: string, checkpoint: Checkpoint, now = new Date()): Promise<string> {
   const { repo } = checkpoint;
-  const changed = await (async () => {
-    if (checkpoint.checkoutKey !== undefined && checkpoint.checkoutKey === await quickKey(repo)) return (await quotedChanges(repo, checkpoint.quoted ?? {})).length;
-    const since = await changesSince(checkpoint, repo);
-    return since.changed.length + since.removed.length;
+  const since = await (async () => {
+    if (checkpoint.checkoutKey !== undefined && checkpoint.checkoutKey === await quickKey(repo)) return { changed: (await quotedChanges(repo, checkpoint.quoted ?? {})).length, unknown: 0 };
+    const { changed, removed, unknown } = await changesSince(checkpoint, repo);
+    return { changed: changed.length + removed.length - unknown.length, unknown: unknown.length };
   })().catch(() => null);
-  const state = changed === null ? "changes since then are unknown, because the checkout could not be read" : changed === 0 ? "up to date" : `${plural(changed, "source file")} changed since`;
+  const state = since === null ? "changes since then are unknown, because the checkout could not be read"
+    : since.changed > 0 ? `${plural(since.changed, "source file")} changed since${since.unknown > 0 ? `, and ${since.unknown} more may have` : ""}`
+    : since.unknown > 0 ? `${plural(since.unknown, "source file")} may have changed since` : "up to date";
   const last = (await readLedger(directory, repo)).filter((entry) => entry.kind === "run").at(-1);
   return `Written ${age(checkpoint.generatedAt, now)}${checkpoint.inheritedFrom ? ` for another worktree, ${checkpoint.inheritedFrom}` : ""}; ${state}.${last?.ok === false ? " The last refresh failed; jevcode status shows why." : ""}`;
 }
