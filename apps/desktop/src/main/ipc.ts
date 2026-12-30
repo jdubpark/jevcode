@@ -408,8 +408,8 @@ export function registerIpcHandlers(deps: IpcDeps): IpcSessionControl {
       } else {
         deps.db.setSessionState(sessionId, "failed");
         deps.db.setSessionEnded(sessionId);
-        emitSessionState(sessionId);
       }
+      emitSessionState(sessionId);
       throw error;
     }
     // Not when its repository was closed during the start: that would open the closed one's codebase map again.

@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 
 import { DegradeClient } from "@jevcode/jev-router";
 import { openDb } from "@jevcode/storage";
+import pty from "node-pty";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { InstructionRouter } from "./instruction-router.js";
@@ -21,35 +22,48 @@ afterEach(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-describe("a queued follow-up, from the inbox to the agent", () => {
-  it("runs once, is delivered in the inbox as soon as it runs, and is not run again when the session is shown again", async () => {
-    const dir = mkdtempSync(path.join(os.tmpdir(), "jevcode-delivery-"));
-    dirs.push(dir);
-    vi.stubEnv("JEVCODE_CODEX_BIN", FAKE_CODEX);
-    const db = openDb({ dbPath: path.join(dir, "delivery.db") });
-    db.upsertRepository({ id: "repo_1", path: dir, gitRoot: dir });
-    db.createSession({ id: "sess_1", repoId: "repo_1", prompt: "build it" });
-    const waiting: string[][] = [];
-    const emit: EmitFn = (channel, payload) => {
-      if (channel === "agent:instructionState") waiting.push((payload as { pending: { id: string }[] }).pending.map((item) => item.id));
-    };
-    const runtime = new PipelineRuntime({ db, emit, evidence: false, jevClient: new DegradeClient(), log: () => {} });
-    const router = new InstructionRouter({ db, emit, deliverer: new RuntimeInstructionDeliverer(runtime) });
-    const prompts = () =>
-      db.listAgentEvents("sess_1").flatMap((event) => (event.type === "agent_started" ? [event.prompt] : []));
-    try {
-      await runtime.startSession({
+/** A session on the fake Codex, with its inbox and what the window is told about it. */
+function setup() {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "jevcode-delivery-"));
+  dirs.push(dir);
+  vi.stubEnv("JEVCODE_CODEX_BIN", FAKE_CODEX);
+  const db = openDb({ dbPath: path.join(dir, "delivery.db") });
+  db.upsertRepository({ id: "repo_1", path: dir, gitRoot: dir });
+  db.createSession({ id: "sess_1", repoId: "repo_1", prompt: "build it" });
+  const waiting: { id: string; mayHaveRun?: boolean }[][] = [];
+  const emit: EmitFn = (channel, payload) => {
+    if (channel === "agent:instructionState") waiting.push((payload as { pending: { id: string; mayHaveRun?: boolean }[] }).pending);
+  };
+  const runtime = new PipelineRuntime({ db, emit, evidence: false, jevClient: new DegradeClient(), log: () => {} });
+  const router = new InstructionRouter({ db, emit, deliverer: new RuntimeInstructionDeliverer(runtime) });
+  return {
+    db,
+    runtime,
+    router,
+    waiting: () => waiting.at(-1)?.map((item) => (item.mayHaveRun === true ? `${item.id}?` : item.id)),
+    prompts: () => db.listAgentEvents("sess_1").flatMap((event) => (event.type === "agent_started" ? [event.prompt] : [])),
+    start: () =>
+      runtime.startSession({
         sessionId: "sess_1", repoId: "repo_1", repoPath: dir, prompt: "build it", agentMode: "codex", model: "m", reasoningEffort: "low",
-      });
-      await router.admit("sess_1", { id: "i1", sessionId: "sess_1", mode: "queue", text: "add a changelog" });
-      expect(waiting.at(-1)).toEqual(["i1"]);
+      }),
+    state: (state: string) => vi.waitFor(() => expect(db.getSession("sess_1")?.state).toBe(state), { timeout: 10_000, interval: 20 }),
+  };
+}
 
-      await vi.waitFor(() => expect(prompts()).toEqual(["build it", "add a changelog"]), { timeout: 10_000, interval: 20 });
-      expect(db.getInstruction("sess_1", "i1")?.status).toBe("delivered");
-      expect(waiting.at(-1)).toEqual([]);
+describe("a queued follow-up, from the inbox to the agent", () => {
+  it("runs once, is delivered in the inbox once its turn started, and is not run again when the session is shown again", async () => {
+    const { db, runtime, router, waiting, prompts, start, state } = setup();
+    try {
+      await start();
+      await router.admit("sess_1", { id: "i1", sessionId: "sess_1", mode: "queue", text: "add a changelog" });
+      expect(waiting()).toEqual(["i1"]);
+
+      await vi.waitFor(() => expect(db.getInstruction("sess_1", "i1")?.status).toBe("delivered"), { timeout: 10_000, interval: 20 });
+      expect(prompts()).toEqual(["build it", "add a changelog"]);
+      expect(waiting()).toEqual([]);
 
       await router.reloadPending("sess_1");
-      await vi.waitFor(() => expect(db.getSession("sess_1")?.state).toBe("completed"), { timeout: 10_000 });
+      await state("completed");
       await runtime.resume("sess_1");
       expect(prompts()).toEqual(["build it", "add a changelog", "Continue the task."]);
       const asked = db.listAgentEvents("sess_1").filter((event) => event.type === "agent_message" && event.role === "user");
@@ -59,4 +73,70 @@ describe("a queued follow-up, from the inbox to the agent", () => {
       db.close();
     }
   }, 30_000);
+
+  it("waits again when Codex fails before the turn, and the next Continue runs it", async () => {
+    const { db, runtime, router, waiting, prompts, start, state } = setup();
+    try {
+      await start();
+      await state("completed");
+      vi.stubEnv("FAKE_CODEX_RESUME", "fail");
+      await router.admit("sess_1", { id: "i1", sessionId: "sess_1", mode: "queue", text: "add a changelog" });
+      await runtime.resume("sess_1");
+      expect(waiting()).toEqual([]);
+      await state("failed");
+      expect(waiting()).toEqual(["i1"]);
+      expect(db.getInstruction("sess_1", "i1")?.status).toBe("pending");
+
+      vi.stubEnv("FAKE_CODEX_RESUME", undefined);
+      // Showing the session again starts nothing.
+      await router.reloadPending("sess_1");
+      expect(prompts()).toEqual(["build it", "add a changelog"]);
+      await runtime.resume("sess_1");
+      await vi.waitFor(() => expect(db.getInstruction("sess_1", "i1")?.status).toBe("delivered"), { timeout: 10_000, interval: 20 });
+      expect(prompts()).toEqual(["build it", "add a changelog", "add a changelog"]);
+      expect(waiting()).toEqual([]);
+    } finally {
+      await runtime.stopSession("sess_1");
+      db.close();
+    }
+  }, 30_000);
+
+  it("may have run when the agent is stopped before Codex reports the turn", async () => {
+    const { db, runtime, router, waiting, start, state } = setup();
+    try {
+      await start();
+      await state("completed");
+      vi.stubEnv("FAKE_CODEX_RESUME", "hold");
+      await router.admit("sess_1", { id: "i1", sessionId: "sess_1", mode: "steer", text: "add a changelog" });
+      expect(waiting()).toEqual([]);
+      await runtime.stopSession("sess_1", { teardown: false });
+      expect(waiting()).toEqual(["i1?"]);
+      vi.stubEnv("FAKE_CODEX_RESUME", undefined);
+      await runtime.resume("sess_1");
+      expect(db.getInstruction("sess_1", "i1")?.status).toBe("launching");
+      expect(waiting()).toEqual(["i1?"]);
+    } finally {
+      await runtime.stopSession("sess_1");
+      db.close();
+    }
+  }, 30_000);
 });
+
+it("a first launch that fails records no turn, and the draft can be sent again", async () => {
+  const { db, runtime, prompts, start, state } = setup();
+  const spawn = vi.spyOn(pty, "spawn").mockImplementationOnce(() => {
+    throw new Error("forkpty(3) failed.");
+  });
+  try {
+    await expect(start()).rejects.toThrow();
+    expect(prompts()).toEqual([]);
+    expect(db.getSession("sess_1")).toMatchObject({ state: "starting", executionClaimTs: null, lastEventSeq: 0 });
+    await start();
+    await state("completed");
+    expect(prompts()).toEqual(["build it"]);
+  } finally {
+    spawn.mockRestore();
+    await runtime.stopSession("sess_1");
+    db.close();
+  }
+}, 30_000);

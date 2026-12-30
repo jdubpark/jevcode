@@ -41,6 +41,7 @@ class FakeDeliverer implements InstructionDeliverer {
   readonly delivered: AgentInstruction[] = [];
   readonly cancelled: string[] = [];
   queued: string[] = [];
+  startedWith: string | null = null;
   result: InstructionDeliveryResult = "delivered";
   failDeliver = false;
   failCancel = false;
@@ -52,8 +53,8 @@ class FakeDeliverer implements InstructionDeliverer {
     return this.result;
   }
 
-  async pending(): Promise<string[]> {
-    return [...this.queued];
+  starting(): string | null {
+    return this.startedWith;
   }
 
   async cancel(instructionId: string): Promise<void> {
@@ -170,7 +171,7 @@ describe("InstructionRouter.cancelInstruction", () => {
 
     expect(db.getInstruction(SESSION, "i1")?.status).toBe("cancelled");
     expect(deliverer.cancelled).toEqual(["i1"]);
-    await expect(deliverer.pending()).resolves.toEqual([]);
+    expect(deliverer.queued).toEqual([]);
     const state = lastState(emitted, SESSION);
     expect(state?.pending).toEqual([]);
     db.close();
@@ -185,6 +186,22 @@ describe("InstructionRouter.cancelInstruction", () => {
 
     expect(db.getInstruction(SESSION, "i1")?.status).toBe("cancelled");
     expect(db.listPendingInstructions(SESSION)).toEqual([]);
+    db.close();
+  });
+});
+
+describe("an instruction that the agent is being started with", () => {
+  it("is neither waiting nor one that may have run, and can no longer be cancelled", async () => {
+    const { db, deliverer, router, emitted } = setup();
+    deliverer.result = "queued";
+    await router.admit(SESSION, instruction("i1"));
+    await router.admit(SESSION, instruction("i2"));
+    db.claimInstruction(SESSION, "i1");
+    deliverer.startedWith = "i1";
+    await router.cancelInstruction(SESSION, "i1");
+    expect(db.getInstruction(SESSION, "i1")?.status).toBe("launching");
+    expect(deliverer.cancelled).toEqual([]);
+    expect(lastState(emitted, SESSION)?.pending).toEqual([expect.objectContaining({ id: "i2" })]);
     db.close();
   });
 });

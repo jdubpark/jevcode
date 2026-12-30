@@ -2,7 +2,8 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import pty from "node-pty";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { NormalizedAgentEventSchema, type NormalizedAgentEvent } from "@jevcode/contracts";
 
@@ -77,7 +78,7 @@ afterEach(() => {
 });
 
 describe("CodexAdapter instruction delivery semantics", () => {
-  it("steer mode delivers immediately via a resume relaunch", async () => {
+  it("steer mode runs immediately via a resume relaunch", async () => {
     const adapter = createAdapter();
     const { events, exited } = collect(adapter);
     const session = await adapter.startSession(sessionInput());
@@ -91,7 +92,7 @@ describe("CodexAdapter instruction delivery semantics", () => {
       mode: "steer",
     });
 
-    expect(status).toBe("delivered");
+    expect(status).toBe("queued");
     await waitFor(
       () => resumeEvents(events).some((e) => e.text.includes("stop using axios and use fetch")),
       5000,
@@ -113,7 +114,7 @@ describe("CodexAdapter instruction delivery semantics", () => {
       mode: "steer",
     });
 
-    expect(status).toBe("delivered");
+    expect(status).toBe("queued");
     await waitFor(
       () => resumeEvents(events).some((e) => e.text.includes("change course now")),
       5000,
@@ -263,6 +264,7 @@ describe("CodexAdapter instruction delivery semantics", () => {
         },
         delivered: (id) => void log.push(`delivered ${id}`),
         release: (id) => void log.push(`release ${id}`),
+        unknown: (id) => void log.push(`unknown ${id}`),
       },
     });
     openAdapters.push(adapter);
@@ -341,4 +343,97 @@ describe("CodexAdapter instruction delivery semantics", () => {
     );
     expect(session.sessionId).toBeTruthy();
   });
+});
+
+describe("an instruction whose process ends before Codex reports the turn", () => {
+  /** A finished session whose next process behaves as `resume` says, with a log of what the inbox is told. */
+  async function finishedSession(resume: "fail" | "quit" | "hold" | undefined) {
+    const env: Record<string, string> = resume === undefined ? {} : { FAKE_CODEX_RESUME: resume };
+    const log: string[] = [];
+    const taken = new Set<string>();
+    const adapter = new CodexAdapter({
+      binPath: FAKE_BIN,
+      env,
+      delivery: {
+        claim: (id) => {
+          log.push(`claim ${id}`);
+          if (taken.has(id)) return false;
+          taken.add(id);
+          return true;
+        },
+        delivered: (id) => void log.push(`delivered ${id}`),
+        release: (id) => {
+          taken.delete(id);
+          log.push(`release ${id}`);
+        },
+        unknown: (id) => void log.push(`unknown ${id}`),
+      },
+    });
+    openAdapters.push(adapter);
+    const { events, exited } = collect(adapter);
+    const session = await adapter.startSession(sessionInput());
+    await exited;
+    const offer = (id: string, mode: "queue" | "steer") =>
+      adapter.sendInstruction({ id, sessionId: session.sessionId, text: `text of ${id}`, mode });
+    return { adapter, env, events, log, offer };
+  }
+
+  it.each(["queue", "steer"] as const)("waits again after Codex failed by itself, and the next resume runs it once (%s)", async (mode) => {
+    const { adapter, env, events, log, offer } = await finishedSession("fail");
+    await offer("i1", mode);
+    if (mode === "queue") await adapter.resume();
+    await waitFor(() => events.some((e) => e.type === "agent_failed"), 5000, "the process failed");
+    expect(log).toEqual(["claim i1", "release i1"]);
+    expect(adapter.pendingInstructions().map((i) => i.id)).toEqual(["i1"]);
+
+    delete env.FAKE_CODEX_RESUME;
+    // Offered again, as a session that is shown again does: it waits for the resume and starts nothing.
+    expect(await offer("i1", mode)).toBe("queued");
+    await adapter.resume();
+    await waitFor(() => resumeEvents(events).length === 1, 5000, "the instruction ran");
+    expect(resumeEvents(events)[0]?.text).toContain("text of i1");
+    expect(log).toEqual(["claim i1", "release i1", "claim i1", "delivered i1"]);
+    expect(adapter.pendingInstructions()).toEqual([]);
+  });
+
+  it.each(["quit", "hold"] as const)("may have run when nothing says that it did not (%s)", async (resume) => {
+    const { adapter, log, offer } = await finishedSession(resume);
+    expect(await offer("i1", "steer")).toBe("queued");
+    expect(log).toEqual(["claim i1"]);
+    if (resume === "hold") await adapter.stop();
+    await waitFor(() => log.length === 2, 5000, "the instruction is settled");
+    expect(log).toEqual(["claim i1", "unknown i1"]);
+    expect(adapter.pendingInstructions()).toEqual([]);
+  });
+
+  it("waits again when no process could be created, and the session can still be resumed", async () => {
+    const { adapter, events, log, offer } = await finishedSession(undefined);
+    await offer("i1", "queue");
+    const spawn = vi.spyOn(pty, "spawn").mockImplementationOnce(() => {
+      throw new Error("forkpty(3) failed.");
+    });
+    try {
+      await expect(adapter.resume()).rejects.toThrow("forkpty");
+    } finally {
+      spawn.mockRestore();
+    }
+    expect(log).toEqual(["claim i1", "release i1"]);
+    await adapter.resume();
+    await waitFor(() => resumeEvents(events).length === 1, 5000, "the instruction ran");
+    expect(log).toEqual(["claim i1", "release i1", "claim i1", "delivered i1"]);
+  });
+});
+
+it("records no start when the first process could not be created", async () => {
+  const adapter = createAdapter();
+  const { events } = collect(adapter);
+  const spawn = vi.spyOn(pty, "spawn").mockImplementationOnce(() => {
+    throw new Error("forkpty(3) failed.");
+  });
+  try {
+    await expect(adapter.startSession(sessionInput())).rejects.toThrow("forkpty");
+  } finally {
+    spawn.mockRestore();
+  }
+  expect(events).toEqual([]);
 });

@@ -344,8 +344,9 @@ export const SessionStatePayloadSchema = ContractSessionStatePayloadSchema.exten
 export type SessionStatePayload = z.infer<typeof SessionStatePayloadSchema>;
 
 /**
- * Desktop-side extension of the contracts agent:instructionState payload. mayHaveRun: the app stopped while it was
- * sending this one, so nothing sends it again by itself and the person decides.
+ * Desktop-side extension of the contracts agent:instructionState payload. mayHaveRun: the agent, or the app, stopped
+ * after this one was sent and before the agent reported its turn. Nothing sends it again by itself, and the person
+ * decides.
  */
 export const AgentInstructionStatePayloadSchema = ContractInstructionStatePayloadSchema.extend({
   pending: z.array(

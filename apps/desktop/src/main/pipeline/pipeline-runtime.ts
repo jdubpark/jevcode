@@ -23,7 +23,7 @@ import type {
 import { CodexAdapter, type InstructionDelivery } from "@jevcode/agent-codex";
 import type { CodingAgentAdapter } from "@jevcode/agent-core";
 import { InMemorySink } from "@jevcode/evidence-engine";
-import { emitInstructionState, type InstructionDeliveryResult } from "./instruction-router.js";
+import { openInstructions, type InstructionDeliveryResult } from "./instruction-router.js";
 import { createJevClient } from "@jevcode/jev-router";
 import type { JevClient } from "@jevcode/jev-router";
 import { PipelineCoordinator } from "@jevcode/semantic-core";
@@ -134,6 +134,8 @@ interface ActiveSession {
   launched: boolean;
   /** The agent runs a turn: from its start until it completes, fails, is interrupted or exits. */
   turnLive: boolean;
+  /** The instruction that the agent was started with, until it reports the turn or ends. */
+  startingInstruction: string | null;
   coordinator: PipelineCoordinator;
   /** The coordinator's stores: the session state counts the change units the unit store already holds (PL-3). */
   stores: PipelineStores;
@@ -222,6 +224,7 @@ export class PipelineRuntime {
       adapterKind: "none",
       launched: false,
       turnLive: false,
+      startingInstruction: null,
       coordinator: new PipelineCoordinator({ stores, onRebuildError: (error) => this.log(`pipeline rebuild failed (retried on the next sync): ${String(error)}`) }),
       stores,
       client: this.opts.jevClient ?? this.opts.createJevClient?.() ?? createJevClient(),
@@ -283,7 +286,7 @@ export class PipelineRuntime {
     }
 
     if (mode === "codex" || mode === "auto") {
-      const codex = new CodexAdapter({ sessionId, delivery: this.instructionDelivery(sessionId) });
+      const codex = new CodexAdapter({ sessionId, delivery: this.instructionDelivery(session) });
       const detection = await codex.detect();
       if (detection.available) {
         adapter = codex;
@@ -402,17 +405,35 @@ export class PipelineRuntime {
     this.emitAgentState(session);
   }
 
-  /** The inbox decides whether an instruction still runs, and learns of each launch before anything can offer it again. */
-  private instructionDelivery(sessionId: string): InstructionDelivery {
+  /**
+   * The inbox decides whether an instruction still runs, and learns what became of each one that was launched. A row
+   * that is never settled stays claimed, which the window shows as "May have run".
+   */
+  private instructionDelivery(session: ActiveSession): InstructionDelivery {
     const { db, emit } = this.opts;
-    return {
-      claim: (id) => db.claimInstruction(sessionId, id),
-      release: (id) => db.releaseInstruction(sessionId, id),
-      delivered: (id) => {
-        db.markInstructionDelivered(sessionId, id);
-        emitInstructionState(db, emit, sessionId);
-      },
+    const { sessionId } = session;
+    const changed = (starting: string | null, write?: () => void): void => {
+      session.startingInstruction = starting;
+      // The app is quitting: the database is closed or closes next.
+      if (session.stopping && !session.draining) return;
+      write?.();
+      emit(MainToRendererChannels.agentInstructionState, { sessionId, pending: openInstructions(db, sessionId, starting) });
     };
+    return {
+      claim: (id) => {
+        if (!db.claimInstruction(sessionId, id)) return false;
+        changed(id);
+        return true;
+      },
+      delivered: (id) => changed(null, () => db.markInstructionDelivered(sessionId, id)),
+      release: (id) => changed(null, () => db.releaseInstruction(sessionId, id)),
+      unknown: () => changed(null),
+    };
+  }
+
+  /** The instruction that the session's agent was started with, until the agent reports its turn or ends. */
+  startingInstruction(sessionId: string): string | null {
+    return this.sessions.get(sessionId)?.startingInstruction ?? null;
   }
 
   getIngestFailures(sessionId: string): number {
@@ -719,15 +740,6 @@ export class PipelineRuntime {
     this.unpark(session);
     this.refreshThreadId(session);
     return send();
-  }
-
-  async pendingInstructionIds(sessionId: string): Promise<string[]> {
-    const session = this.requireSession(sessionId);
-    const adapter = session.adapter as
-      | (CodingAgentAdapter & { pendingInstructions?: () => Promise<string[]> })
-      | null;
-    if (adapter?.pendingInstructions === undefined) return [];
-    return adapter.pendingInstructions();
   }
 
   async cancelAgentInstruction(
@@ -1141,7 +1153,8 @@ export class PipelineRuntime {
     session.baselineMissing = true;
     this.opts.db.appendTelemetry(BASELINE_MISSING, {}, session.sessionId);
     this.log(`session ${session.sessionId}: git could not be read before the turn; every change is reported`);
-    this.emitSessionState(session.sessionId);
+    // A session that starts is still a draft in the window, and its first turn brings this along.
+    if (session.launched) this.emitSessionState(session.sessionId);
   }
 
   /**

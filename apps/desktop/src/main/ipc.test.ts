@@ -512,8 +512,10 @@ describe("narrator setting and Inspect log (N-4, spec E15 and §6.3)", () => {
   });
 });
 
-/** The session:selected payloads main pushed to a stand-in main window while `run` ran. */
-async function selectionsDuring(run: () => Promise<void>): Promise<Record<string, unknown>[]> {
+const selectionsDuring = (run: () => Promise<void>): Promise<Record<string, unknown>[]> => pushesDuring("session:selected", run);
+
+/** The payloads of one channel that main pushed to a stand-in main window while `run` ran. */
+async function pushesDuring(channel: string, run: () => Promise<void>): Promise<Record<string, unknown>[]> {
   const send = vi.fn();
   setMainWindow({ isDestroyed: () => false, webContents: { send } } as unknown as Parameters<typeof setMainWindow>[0]);
   try {
@@ -521,7 +523,7 @@ async function selectionsDuring(run: () => Promise<void>): Promise<Record<string
   } finally {
     setMainWindow(null);
   }
-  return send.mock.calls.filter(([channel]) => channel === "session:selected").map(([, payload]) => payload as Record<string, unknown>);
+  return send.mock.calls.filter(([name]) => name === channel).map(([, payload]) => payload as Record<string, unknown>);
 }
 
 describe("a session whose agent is gone (reopened after a restart, or out of resumes)", () => {
@@ -710,7 +712,8 @@ describe("session:start acts on the draft it names and never selects", () => {
       Promise.resolve(
         handlers.get(RendererToMainChannels.sessionStart)!(TRUSTED_EVENT, { repoId: "repo_a", sessionId: "sess_draft", prompt: "go" }),
       );
-    await expect(start()).rejects.toThrow(/no agent/);
+    const told = await pushesDuring("session:state", () => expect(start()).rejects.toThrow(/no agent/));
+    expect(told).toEqual([expect.objectContaining({ sessionId: "sess_draft", prompt: "", state: "starting" })]);
     expect(db.findDraftSession("repo_a")?.id).toBe("sess_draft");
     state.session = db.getSession("sess_a")!;
     await expect(start()).rejects.toThrow(/no agent/);

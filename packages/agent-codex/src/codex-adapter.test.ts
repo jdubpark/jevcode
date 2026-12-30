@@ -278,7 +278,7 @@ describe("CodexAdapter PTY integration (fake codex binary)", () => {
       text: "use fetch instead",
       mode: "steer",
     });
-    expect(status).toBe("delivered");
+    expect(status).toBe("queued");
     await waitFor(
       () => events.some((e) => e.type === "agent_completed"),
       5000,
