@@ -13,9 +13,11 @@ export function StatusBar(props: StatusBarProps) {
         {repo ? `${repo.gitRoot} @ ${repo.baseCommit.slice(0, 8) || "no commit"}` : "No repository"}
       </span>
       <span className="status-session">
-        {sessionState
-          ? `${sessionState.state.replaceAll("_", " ")} · ${sessionState.changeUnitCount} changes · ${sessionState.decisionCount} decisions`
-          : "no active session"}
+        {sessionState === null
+          ? "no active session"
+          : (sessionState.prompt ?? "") === ""
+            ? "no task yet"
+            : `${sessionState.finishing === true ? "finishing" : sessionState.state.replaceAll("_", " ")} · ${sessionState.changeUnitCount} changes · ${sessionState.decisionCount} decisions`}
       </span>
     </footer>
   );

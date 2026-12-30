@@ -1,5 +1,6 @@
 import type { EvidenceFact, GitHunkDiff } from "@jevcode/contracts";
 import { diffBytes, diffHash } from "./diff.js";
+import { namedValueRedactor } from "./named-values.js";
 
 export interface RedactionResult {
   text: string;
@@ -19,8 +20,8 @@ interface RedactionRule {
 // sees `"[REDACTED:provider_key]"`.
 const UNREDACTED = String.raw`(?!["'\x60]?\[REDACTED:)`;
 
-// Order matters only for the label: specific token shapes run before the
-// generic key=value rules, which then skip the value through the guard.
+// Specific token shapes. They run before the named-value scan below, which then
+// skips the value through the guard, so each secret is counted once.
 const RULES: readonly RedactionRule[] = [
   {
     kind: "aws_key",
@@ -45,13 +46,20 @@ const RULES: readonly RedactionRule[] = [
   },
   {
     kind: "slack_token",
-    pattern: /\bxox[abposr]-[A-Za-z0-9-]{10,}/g,
+    pattern: /\b(?:xox[abposr]|xapp)-[A-Za-z0-9-]{10,}/g,
     replacement: "[REDACTED:slack_token]",
+  },
+  {
+    // The path of an incoming webhook is the credential.
+    kind: "webhook",
+    pattern:
+      /(https:\/\/(?:hooks\.slack(?:-gov)?\.com\/(?:services|workflows|triggers)|(?:\w+\.)?discord(?:app)?\.com\/api\/webhooks)\/)[\w/-]+/g,
+    replacement: "$1[REDACTED:webhook]",
   },
   {
     kind: "provider_key",
     pattern:
-      /\b(?:sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}|[rs]k_(?:live|test)_[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{35})\b/g,
+      /\b(?:sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}|[rs]k_(?:live|test)_[A-Za-z0-9]{16,}|whsec_[A-Za-z0-9+/]{24,}|AIza[0-9A-Za-z_-]{35}|gl(?:pat|dt|rt|cbt|ptt|ft|soat|agent)-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{36,}|hf_[A-Za-z0-9]{30,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}|dckr_pat_[A-Za-z0-9_-]{20,}|pypi-[A-Za-z0-9_-]{40,})(?![A-Za-z0-9])/g,
     replacement: "[REDACTED:provider_key]",
   },
   {
@@ -60,9 +68,29 @@ const RULES: readonly RedactionRule[] = [
     replacement: "$1 [REDACTED:bearer]",
   },
   {
+    // Base64 of user:password. Outside an Authorization header it needs a digit
+    // or padding, so "Basic authentication" stays.
+    kind: "basic_auth",
+    pattern: new RegExp(
+      String.raw`(\bauthorization\\*["'\x60]?[ \t]*[:=,][ \t]*\\*["'\x60]?Basic[ \t]+|\bBasic[ \t]+(?=[A-Za-z0-9+\/]*[0-9=]))${UNREDACTED}[A-Za-z0-9+\/_-]{8,}={0,2}`,
+      "gi",
+    ),
+    replacement: "$1[REDACTED:basic_auth]",
+  },
+  {
+    // curl -u name:password. Numeric ids (docker run -u 1000:1000) and
+    // environment references stay.
+    kind: "password",
+    pattern: new RegExp(
+      String.raw`((?:^|[ \t])(?:-[A-Za-z]{0,6}u|--(?:proxy-)?user)(?:[ \t]+|=)["']?[^\s:"'$]{1,128}:)${UNREDACTED}(?!\d+(?!\S)|\$)[^\s"']+`,
+      "gm",
+    ),
+    replacement: "$1[REDACTED:password]",
+  },
+  {
     kind: "url_credential",
     pattern: new RegExp(
-      String.raw`\b([a-z][a-z0-9+.-]*:\/\/[^\s:\/@]+:)${UNREDACTED}[^\s@\/]+@`,
+      String.raw`\b([a-z][a-z0-9+.-]*:\/\/[^\s:\/@]*:)${UNREDACTED}[^\s@\/]+@`,
       "gi",
     ),
     replacement: "$1[REDACTED:url_password]@",
@@ -75,34 +103,10 @@ const RULES: readonly RedactionRule[] = [
     ),
     replacement: "$1=[REDACTED:aws_secret]",
   },
-  {
-    kind: "password",
-    pattern: new RegExp(String.raw`\b(password|passwd|pwd)\b\s*=\s*${UNREDACTED}[^\s;,)]+`, "gi"),
-    replacement: "$1=[REDACTED:password]",
-  },
-  {
-    kind: "token",
-    pattern: new RegExp(
-      String.raw`\b(token|access_token|refresh_token|api[_-]?key|apikey|secret)\b\s*[:=]\s*${UNREDACTED}[^\s;,)]+`,
-      "gi",
-    ),
-    replacement: "$1=[REDACTED:token]",
-  },
-  {
-    kind: "env_value",
-    // KEY=value at a line start, after optional leading whitespace and
-    // `export `. One optional unified-diff prefix ("+", "-" or " ") is also
-    // accepted, so a whole diff passed here is still caught; the prefix,
-    // indentation and `export ` are kept. The value stays on its own line.
-    pattern: new RegExp(
-      String.raw`^([+\- ]?[ \t]*(?:export[ \t]+)?)([A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD)[A-Z0-9_]*)[ \t]*=[ \t]*${UNREDACTED}\S.*$`,
-      "gm",
-    ),
-    replacement: "$1$2=[REDACTED:env_value]",
-  },
 ];
 
-export function redactText(input: string): RedactionResult {
+/** Replaces the token shapes that are secret under any name. */
+function redactShapes(input: string): RedactionResult {
   let text = input;
   let count = 0;
   for (const rule of RULES) {
@@ -118,6 +122,29 @@ export function redactText(input: string): RedactionResult {
     count += matched;
   }
   return { text, count };
+}
+
+/** `file` names the file that the text is from. In a configuration file an unquoted value is never taken for code. */
+export function redactText(input: string, file?: string): RedactionResult {
+  const shaped = redactShapes(input);
+  const values = namedValueRedactor(file);
+  let count = shaped.count;
+  let inHunk = false;
+  const redact = (line: string, side?: Side): string => {
+    const result = values.redact(line, side);
+    count += result.count;
+    return result.text;
+  };
+  const lines = shaped.text.split("\n").map((line) => {
+    const hunk = line.startsWith("@@") ? HUNK_HEADER.exec(line)?.[0] : undefined;
+    const first = line.charAt(0);
+    if (hunk !== undefined || (inHunk && !/^[+\- \\]?$/.test(first))) values.reset();
+    inHunk = hunk !== undefined || (inHunk && /^[+\- \\]?$/.test(first));
+    if (hunk !== undefined) return hunk + redact(line.slice(hunk.length));
+    if (!inHunk || first === "") return redact(line);
+    return first === "\\" ? line : first + redact(line.slice(1), sideOf(first));
+  });
+  return { text: lines.join("\n"), count };
 }
 
 export function redactEvidenceFact(
@@ -204,6 +231,9 @@ const HUNK_HEADER = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/;
 const FILE_HEADER_LINE =
   /^(?:index |--- |\+\+\+ |(?:new|deleted) file mode |old mode |new mode |(?:dis)?similarity index |rename (?:from|to) |copy (?:from|to) |Binary files )/;
 
+type Side = "+" | "-" | " ";
+const sideOf = (prefix: string): Side | undefined => prefix === "+" || prefix === "-" || prefix === " " ? prefix : undefined;
+
 interface RedactedDiff {
   text: string;
   /** Output offset of the end of the line behind each redaction, in order. */
@@ -226,13 +256,14 @@ interface RedactedDiff {
  * redaction. A block runs through the next line containing "-----END …
  * PRIVATE KEY-----", or to the end of its hunk (the next `@@` or `diff --git`
  * line). Certificates and public keys are kept. Every other hunk line is
- * redacted after its one-character prefix. A line that is neither structure
+ * redacted after its one-character prefix, and a value over several lines is
+ * followed in the old and the new file on their own. A line that is neither structure
  * nor a counted hunk line is redacted whole.
  *
  * Stops once the output passes `stopAfterBytes` UTF-8 bytes, because the cap
  * keeps no more; a 2 MiB lockfile diff costs about as much as a 32 KiB one.
  */
-function redactDiffLines(diff: string, stopAfterBytes: number): RedactedDiff {
+function redactDiffLines(file: string, diff: string, stopAfterBytes: number): RedactedDiff {
   const out: string[] = [];
   const redactionEnds: number[] = [];
   let outLength = 0;
@@ -240,6 +271,12 @@ function redactDiffLines(diff: string, stopAfterBytes: number): RedactedDiff {
   // header: before the first "@@" of a file; hunk: inside a hunk body while
   // its line counts last; after: past a hunk body.
   let state: "header" | "hunk" | "after" = "header";
+  const values = namedValueRedactor(file);
+  const redactLine = (line: string, side?: Side): RedactionResult => {
+    const shaped = redactShapes(line);
+    const named = values.redact(shaped.text, side);
+    return { text: named.text, count: shaped.count + named.count };
+  };
   let oldLeft = 0;
   let newLeft = 0;
   let pos = 0;
@@ -267,16 +304,23 @@ function redactDiffLines(diff: string, stopAfterBytes: number): RedactedDiff {
   const collapseKeyBlock = (prefix: string, rest: string, eol: string): void => {
     let blockEol = eol;
     const begin = PRIVATE_KEY_BEGIN.exec(rest);
-    if (begin !== null && !PRIVATE_KEY_END.test(rest.slice(begin.index))) {
+    // What follows the block can close the quoted text that holds it.
+    const follow = (line: string, side?: Side): boolean => {
+      const end = PRIVATE_KEY_END.exec(line);
+      if (end !== null) values.redact(line.slice(end.index + end[0].length), side);
+      return end !== null;
+    };
+    if (begin !== null && !follow(rest.slice(begin.index), sideOf(prefix))) {
       while (
         pos < diff.length &&
         !diff.startsWith("@@", pos) &&
         !diff.startsWith("diff --git ", pos)
       ) {
         const inner = readLine();
-        if (/^[+\- ]/.test(inner.line)) countHunkLine(inner.line.charAt(0));
+        const side = sideOf(inner.line.charAt(0));
+        if (side !== undefined) countHunkLine(side);
         blockEol = inner.eol;
-        if (PRIVATE_KEY_END.test(inner.line)) break;
+        if (follow(inner.line, side)) break;
       }
     }
     push(`${prefix}[REDACTED:private_key]${blockEol}`, 1);
@@ -297,7 +341,7 @@ function redactDiffLines(diff: string, stopAfterBytes: number): RedactedDiff {
           collapseKeyBlock(first, content, eol);
           continue;
         }
-        const redacted = redactText(content);
+        const redacted = redactLine(content, first);
         push(first + redacted.text + eol, redacted.count);
         continue;
       }
@@ -306,6 +350,7 @@ function redactDiffLines(diff: string, stopAfterBytes: number): RedactedDiff {
     }
     if (line.startsWith("diff --git ")) {
       state = "header";
+      values.reset();
       push(line + eol, 0);
       continue;
     }
@@ -314,7 +359,9 @@ function redactDiffLines(diff: string, stopAfterBytes: number): RedactedDiff {
       oldLeft = hunk[1] === undefined ? 1 : Number(hunk[1]);
       newLeft = hunk[2] === undefined ? 1 : Number(hunk[2]);
       state = oldLeft > 0 || newLeft > 0 ? "hunk" : "after";
-      const heading = redactText(line.slice(hunk[0].length));
+      // The heading is an earlier line of both files. A value that it opens can go on in the hunk.
+      values.reset();
+      const heading = redactLine(line.slice(hunk[0].length));
       push(hunk[0] + heading.text + eol, heading.count);
       continue;
     }
@@ -329,7 +376,7 @@ function redactDiffLines(diff: string, stopAfterBytes: number): RedactedDiff {
       collapseKeyBlock(prefix, line.slice(prefix.length), eol);
       continue;
     }
-    const redacted = redactText(line);
+    const redacted = redactLine(line);
     push(redacted.text + eol, redacted.count);
   }
   return { text: out.join(""), redactionEnds };
@@ -382,7 +429,7 @@ export function prepareDiffForStorage(file: string, rawDiff: string): GitHunkDif
   if (isSecretPath(file)) {
     return { hash, bytes, truncated: false, redactions: 0, withheld: "secret_path" };
   }
-  const redacted = redactDiffLines(rawDiff, DIFF_TEXT_CAP_BYTES);
+  const redacted = redactDiffLines(file, rawDiff, DIFF_TEXT_CAP_BYTES);
   const capped = capDiffText(redacted.text);
   const kept = capped.text.length;
   return {

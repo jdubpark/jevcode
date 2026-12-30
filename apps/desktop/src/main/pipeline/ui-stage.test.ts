@@ -2,7 +2,7 @@ import type { EvidenceFact, UIIntent } from "@jevcode/contracts";
 import { PipelineCoordinator } from "@jevcode/semantic-core";
 import { describe, expect, it } from "vitest";
 
-import { compileChangeUnitSurface, type UiStageContext } from "./ui-stage.js";
+import { compileChangeUnitSurface, uiStageContext } from "./ui-stage.js";
 
 const SESSION = "sess_arch";
 const REPO = "repo_arch";
@@ -70,18 +70,17 @@ describe("ArchitectureDelta edges (console-explainer M-7)", () => {
       snapshot.graphEdges.some((e) => e.type === "DEPENDS_ON" && e.from.startsWith("file_") && e.to.startsWith("file_")),
     ).toBe(true);
 
-    const ctx: UiStageContext = {
+    const ctx = uiStageContext({
       sessionId: SESSION,
       facts: [],
-      validations: snapshot.validations,
-      failures: snapshot.failures,
       decisions: snapshot.decisions,
       semanticEvents: snapshot.events,
       graphNodes: snapshot.graphNodes,
       graphEdges: snapshot.graphEdges,
       agentEvents: [],
       units: snapshot.units,
-    };
+      acceptedUnits: 0,
+    });
     const spec = compileChangeUnitSurface(unit!, DIAGRAM, ctx);
     const element = Object.values(spec.elements).find((entry) => entry.type === "ArchitectureDelta");
     const props = element?.props as { nodes: { id: string }[]; edges: { from: string; to: string; label?: string }[] };

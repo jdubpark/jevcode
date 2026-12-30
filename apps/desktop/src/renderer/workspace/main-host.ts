@@ -8,6 +8,8 @@ export const DECISION_ANSWER_KEY = "decision";
 export interface MainHostDeps {
   bridge: Pick<JevcodeApi, "action" | "trace" | "overview">;
   sessionId: string;
+  /** False when the session's agent is gone: the viewer then offers no decision answers. */
+  canAnswer: boolean;
   repoRoot(): string | null;
   /** Appends a review note to this session's composer draft and focuses it (composerReducer "prefill"). */
   prefill(text: string): void;
@@ -33,11 +35,13 @@ export function createMainHost(deps: MainHostDeps): ViewerHost {
       if (request.sessionId !== deps.sessionId) return;
       deps.prefill(request.text);
     },
-    answerDecision: ({ decisionId, optionId }) =>
-      deps.bridge.action.invoke("answer_decision", {
-        decisionId,
-        decision: { [DECISION_ANSWER_KEY]: optionId },
-      }),
+    answerDecision: deps.canAnswer
+      ? ({ decisionId, optionId }) =>
+          deps.bridge.action.invoke(deps.sessionId, "answer_decision", {
+            decisionId,
+            decision: { [DECISION_ANSWER_KEY]: optionId },
+          })
+      : undefined,
     openTraceWindow: () => {
       void deps.bridge.trace.open(deps.sessionId).catch(report("trace:open"));
     },

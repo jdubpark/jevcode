@@ -5,6 +5,9 @@ import {
   GitHunkDiffSchema,
   SymbolInfoSchema,
   TestFailureSchema,
+  replacesTestRun,
+  testRunOutcome,
+  testRunStopped,
   type EvidenceFact,
 } from "./evidence.js";
 
@@ -217,6 +220,32 @@ describe("trace fields on evidence facts", () => {
   it("rejects an unknown withheld reason", () => {
     const result = GitHunkDiffSchema.safeParse({ hash: diff.hash, bytes: 1, truncated: false, redactions: 0, withheld: "too_big" });
     expect(result.success).toBe(false);
+  });
+
+  it.each([
+    ["counts that pass, and exit code 0", { passed: 7, exitCode: 0, commandFailed: true as const }, "failed", false],
+    ["counts that pass, and no exit code", { passed: 7, commandFailed: true as const }, "failed", false],
+    ["no test, and a failure report alone", { passed: 0, commandFailed: true as const }, "failed", true],
+    ["no test, and exit code 1", { passed: 0, exitCode: 1 }, "failed", true],
+    ["no test, and exit code 0", { passed: 0, exitCode: 0 }, "skipped", false],
+    ["counts that pass", { passed: 7 }, "passed", false],
+  ])("decides the outcome of a run with %s", (_name, run, outcome, stopped) => {
+    const result = { failed: 0, skipped: 0, failures: [], ...run };
+    expect([testRunOutcome(result), testRunStopped(result)]).toEqual([outcome, stopped]);
+  });
+
+  it("lets a run that stopped before its tests replace a pass, not the failing tests of an earlier run", () => {
+    const run = (passed: number, failed: number, exitCode: number) => ({ passed, failed, skipped: 0, failures: [], exitCode });
+    const [pass, failure, stopped, empty] = [run(3, 0, 0), run(2, 1, 1), run(0, 0, 1), run(0, 0, 0)];
+    expect([pass, failure, stopped].map((last) => replacesTestRun(stopped, last))).toEqual([true, false, true]);
+    expect([pass, failure, stopped].map((last) => replacesTestRun(empty, last))).toEqual([false, false, false]);
+    expect([failure, stopped].map((last) => replacesTestRun(pass, last))).toEqual([true, true]);
+  });
+
+  it("keeps commandFailed on test_result and command_executed", () => {
+    for (const fact of facts.filter((f) => f.type === "test_result" || f.type === "command_executed")) {
+      expect(EvidenceFactSchema.parse({ ...fact, commandFailed: true })).toEqual({ ...fact, commandFailed: true });
+    }
   });
 
   it("keeps sourceCallId on test_result and command_executed", () => {

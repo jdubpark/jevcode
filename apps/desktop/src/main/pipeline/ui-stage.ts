@@ -14,29 +14,87 @@ import type {
   MatrixRow,
   NormalizedAgentEvent,
   SemanticEvent,
+  TestFailure,
   TimelineEvent,
   UIIntent,
-  ValidationResult,
 } from "@jevcode/contracts";
+import { commandEndedInFailure, replacesTestRun, testRunOutcome, testRunStopped } from "@jevcode/contracts";
+import { normalizeCommand } from "@jevcode/trace-viewer/model";
 import { compileUI } from "@jevcode/ui-compiler";
 import type { CompilePayload, FailureData, TimelineData } from "@jevcode/ui-compiler";
-import type {
-  FailureRecord,
-  GraphEdge,
-  GraphNode,
-} from "@jevcode/semantic-core";
+import type { GraphEdge, GraphNode } from "@jevcode/semantic-core";
+
+import { lastTestRuns } from "./last-test-runs.js";
+
+type TestRun = Extract<EvidenceFact, { type: "test_result" }>;
+
+/** The last run of a test command, when it failed. */
+interface FailedRun {
+  run: TestRun;
+  failuresByFile: ReadonlyMap<string, readonly TestFailure[]>;
+  /** Another test command passed after it. */
+  otherPassedLater: boolean;
+}
 
 export interface UiStageContext {
   sessionId: string;
+  /** In the order they were found. */
   facts: readonly EvidenceFact[];
-  validations: readonly ValidationResult[];
-  failures: readonly FailureRecord[];
   decisions: readonly Decision[];
   semanticEvents: readonly SemanticEvent[];
   graphNodes: readonly GraphNode[];
   graphEdges: readonly GraphEdge[];
   agentEvents: readonly NormalizedAgentEvent[];
   units: readonly ChangeUnit[];
+  /** How many of the units the person accepted as they are now. */
+  acceptedUnits: number;
+  /** The last run of each test command, newest first. */
+  testRows: readonly MatrixRow[];
+  /** The commands whose last run failed, newest first. A failure stands until its own command passes. */
+  failedRuns: readonly FailedRun[];
+  unitIdsByFile: ReadonlyMap<string, readonly string[]>;
+}
+
+/** What the surfaces of one snapshot read. The test runs and the file index are worked out here, once for all of them. */
+export function uiStageContext(
+  snapshot: Omit<UiStageContext, "testRows" | "failedRuns" | "unitIdsByFile">,
+): UiStageContext {
+  const testRows: MatrixRow[] = [];
+  const failedRuns: FailedRun[] = [];
+  let passedLater = false;
+  const runs = lastTestRuns(
+    snapshot.facts.filter((fact) => fact.type === "test_result"),
+    (run) => run.commandId ?? normalizeCommand(run.command),
+    replacesTestRun,
+  );
+  for (const run of runs.reverse()) {
+    const status = testRunOutcome(run);
+    testRows.push({ name: run.command, status, passed: run.passed, failed: failedTests(run), skipped: run.skipped });
+    if (status === "passed") passedLater = true;
+    if (status === "failed") {
+      failedRuns.push({ run, failuresByFile: groupBy(run.failures, (failure) => [failure.file]), otherPassedLater: passedLater });
+    }
+  }
+  const unitsByFile = groupBy(snapshot.units, (unit) => unit.files);
+  const unitIdsByFile = new Map([...unitsByFile].map(([file, units]) => [file, units.map((unit) => unit.id)]));
+  return { ...snapshot, testRows, failedRuns, unitIdsByFile };
+}
+
+function groupBy<T>(items: readonly T[], keysOf: (item: T) => readonly string[]): Map<string, T[]> {
+  const groups = new Map<string, T[]>();
+  for (const item of items) {
+    for (const key of keysOf(item)) {
+      const group = groups.get(key);
+      if (group === undefined) groups.set(key, [item]);
+      else group.push(item);
+    }
+  }
+  return groups;
+}
+
+/** The number of failures the run reported. It can be more than the failures it named. */
+function failedTests(run: TestRun): number {
+  return run.failed || run.failures.length;
 }
 
 export function surfaceIdForUnit(unitId: string): string {
@@ -100,6 +158,33 @@ export function diffSpecs(
   };
 }
 
+function failureData(
+  { run, otherPassedLater }: FailedRun,
+  failures: readonly TestFailure[],
+  title: string,
+  ctx: UiStageContext,
+): FailureData {
+  const count = failedTests(run);
+  const named = run.failures.length;
+  const notes = [
+    ...(named < count ? [named === 0 ? "The output does not name the failing tests." : `The output names ${named} of the ${count} failing tests.`] : []),
+    ...(testRunStopped(run) ? ["How many tests fail is not known."] : count === 0 ? ["No test it reported failed, but the command did."] : []),
+    ...(run.exitCode === undefined ? ["The exit code was not reported."] : []),
+    ...(run.commandFailed && !commandEndedInFailure({ exitCode: run.exitCode }) ? ["The agent reported the command as failed."] : []),
+    ...(otherPassedLater ? ["A different test command passed after this run. This one has not passed since."] : []),
+  ];
+  return {
+    title,
+    command: run.command,
+    runner: run.runner,
+    // -1 means unknown (SPEC §10), as in the agent's own command events.
+    exitCode: run.exitCode ?? -1,
+    failures: [...failures],
+    linkedChangeUnits: [...new Set(failures.flatMap((failure) => ctx.unitIdsByFile.get(failure.file) ?? []))],
+    ...(notes.length > 0 ? { note: notes.join(" ") } : {}),
+  };
+}
+
 export function compileChangeUnitSurface(
   unit: ChangeUnit,
   intent: UIIntent,
@@ -110,17 +195,15 @@ export function compileChangeUnitSurface(
     return compileUI(summaryIntent, buildChangeUnitPayload(unit, summaryIntent, ctx));
   }
   if (intent.representation === "failure") {
-    const linkedFailures = ctx.failures.filter((failure) =>
-      unit.files.includes(failure.file),
-    );
-    if (linkedFailures.length === 0) {
+    const failure = unitFailure(unit, ctx);
+    if (failure === undefined) {
       const summaryIntent: UIIntent = { ...intent, representation: "summary" };
       return compileUI(summaryIntent, buildChangeUnitPayload(unit, summaryIntent, ctx));
     }
     const payload: CompilePayload = {
       kind: "failure",
-      failure: buildFailureData(unit, linkedFailures, ctx),
-      matrix: buildMatrixData(ctx, unit),
+      failure,
+      matrix: { rows: [...ctx.testRows] },
       actions: [
         { action: "show_exact_diff", params: { files: unit.files.slice(0, 3) } },
         { action: "pin_surface", params: { surfaceId: surfaceIdForUnit(unit.id) } },
@@ -201,29 +284,18 @@ export function compileCompletionSurface(ctx: UiStageContext): JsonRenderSpec {
     children.push(id);
   }
 
-  for (const [index, failure] of ctx.failures.entries()) {
+  for (const [index, failed] of ctx.failedRuns.entries()) {
     const id = `failure-${index}`;
-    const linkedChangeUnits = ctx.units
-      .filter((unit) => unit.files.includes(failure.file))
-      .map((unit) => unit.id);
-    elements[id] = {
-      type: "FailureAnalysis",
-      props: {
-        title: `Failing test: ${failure.testName}`,
-        command: "test",
-        runner: "vitest",
-        exitCode: 1,
-        failures: [
-          {
-            file: failure.file,
-            testName: failure.testName,
-            message: failure.message,
-          },
-        ],
-        linkedChangeUnits,
-      },
-      children: [],
-    };
+    const { run } = failed;
+    const count = failedTests(run);
+    const [firstFailure] = run.failures;
+    const title =
+      count === 0
+        ? `Test run failed${testRunStopped(run) ? " before it reported any test" : ""}`
+        : count === 1 && firstFailure !== undefined
+          ? `Failing test: ${firstFailure.testName}`
+          : `${count} failing test${count === 1 ? "" : "s"}`;
+    elements[id] = { type: "FailureAnalysis", props: { ...failureData(failed, run.failures, title, ctx) }, children: [] };
     children.push(id);
   }
 
@@ -248,23 +320,18 @@ export function compileCompletionSurface(ctx: UiStageContext): JsonRenderSpec {
     children.push(id);
   }
 
-  const rows: MatrixRow[] = ctx.validations.map((validation) => ({
-    name: validation.command,
-    status: validation.status,
-    passed: validation.passed,
-    failed: validation.failed,
-    skipped: validation.skipped,
-  }));
-
   const changedFiles = [
     ...new Set(ctx.units.flatMap((unit) => unit.files)),
   ].slice(0, COMPLETION_CHANGED_FILES_LIMIT);
   const openDecisions = ctx.decisions.filter(
     (decision) => decision.status === "open",
   ).length;
+  // Runs that failed and name no number of failing tests.
+  const uncounted = ctx.failedRuns.filter(({ run }) => failedTests(run) === 0).length;
   const summary =
-    `${ctx.units.length} change unit(s), ` +
-    `${ctx.failures.length} failing test(s), ` +
+    `${ctx.units.length} change unit(s)${ctx.acceptedUnits > 0 ? ` (${ctx.acceptedUnits} accepted)` : ""}, ` +
+    `${ctx.failedRuns.reduce((total, { run }) => total + failedTests(run), 0)} failing test(s), ` +
+    `${uncounted > 0 ? `${uncounted} test run(s) failed without a failing test, ` : ""}` +
     `${openDecisions} open decision(s)`;
 
   const actions: ActionRef[] = [
@@ -291,7 +358,7 @@ export function compileCompletionSurface(ctx: UiStageContext): JsonRenderSpec {
     props: {
       title: "Completion summary",
       summary,
-      rows,
+      rows: [...ctx.testRows],
       actions,
     },
     children,
@@ -349,9 +416,6 @@ function buildChangeUnitPayload(
   intent: UIIntent,
   ctx: UiStageContext,
 ): CompilePayload {
-  const linkedFailures = ctx.failures.filter((failure) =>
-    unit.files.includes(failure.file),
-  );
   const overview = overviewFor(unit);
   const actions: ActionRef[] = [
     { action: "show_exact_diff", params: { files: unit.files.slice(0, 3) } },
@@ -390,11 +454,8 @@ function buildChangeUnitPayload(
           }
         : undefined,
     dependencies: buildDependencyData(unit),
-    matrix: buildMatrixData(ctx, unit),
-    failure:
-      linkedFailures.length > 0
-        ? buildFailureData(unit, linkedFailures, ctx)
-        : undefined,
+    matrix: { rows: [...ctx.testRows] },
+    failure: unitFailure(unit, ctx),
     timeline: buildTimelineData(ctx),
     actions,
   };
@@ -517,58 +578,13 @@ function buildDependencyData(unit: ChangeUnit): {
   };
 }
 
-function buildMatrixData(
-  ctx: UiStageContext,
-  unit: ChangeUnit,
-): { rows: MatrixRow[] } {
-  const rows: MatrixRow[] = [];
-  for (const validation of ctx.validations) {
-    const row: MatrixRow = {
-      name: validation.command,
-      status: validation.status,
-      passed: validation.passed,
-      failed: validation.failed,
-      skipped: validation.skipped,
-    };
-    rows.push(row);
+/** The unit's failing tests in the newest failed run that names its files. */
+function unitFailure(unit: ChangeUnit, ctx: UiStageContext): FailureData | undefined {
+  for (const failed of ctx.failedRuns) {
+    const failures = unit.files.flatMap((file) => failed.failuresByFile.get(file) ?? []);
+    if (failures.length > 0) return failureData(failed, failures, unit.title, ctx);
   }
-  void unit;
-  return { rows };
-}
-
-function buildFailureData(
-  unit: ChangeUnit,
-  failures: readonly FailureRecord[],
-  ctx: UiStageContext,
-): FailureData {
-  const validationByFailure = new Map<string, ValidationResult>();
-  for (const validation of ctx.validations) {
-    validationByFailure.set(validation.id, validation);
-  }
-  const firstFailure = failures[0];
-  const validation = firstFailure !== undefined
-    ? validationByFailure.get(firstFailure.validationId)
-    : undefined;
-  const linkedUnits = new Set<string>();
-  for (const failure of failures) {
-    for (const candidate of ctx.units) {
-      if (candidate.files.includes(failure.file)) {
-        linkedUnits.add(candidate.id);
-      }
-    }
-  }
-  return {
-    title: unit.title,
-    command: validation?.command ?? "test",
-    runner: "vitest",
-    exitCode: validation !== undefined && validation.status === "failed" ? 1 : 0,
-    failures: failures.map((failure) => ({
-      file: failure.file,
-      testName: failure.testName,
-      message: failure.message,
-    })),
-    linkedChangeUnits: [...linkedUnits],
-  };
+  return undefined;
 }
 
 function buildTimelineData(ctx: UiStageContext): TimelineData {
@@ -587,7 +603,7 @@ function buildTimelineData(ctx: UiStageContext): TimelineData {
         add(event.ts, event.command, "command");
         break;
       case "command_completed":
-        add(event.ts, `${event.command} (exit ${event.exitCode})`, "command");
+        add(event.ts, `${event.command} (${event.commandFailed ? "failed, " : ""}exit ${event.exitCode})`, "command");
         break;
       case "test_completed":
         add(event.ts, `${event.command} (exit ${event.exitCode})`, "validation");

@@ -121,6 +121,12 @@ export function isSkippedPath(path: string): boolean {
   if (segments.slice(0, -1).some((segment) => SKIP_DIRS.has(segment))) return true;
   const base = segments[segments.length - 1] ?? "";
   if (GENERATED_FILES.has(base) || GENERATED_SUFFIX.test(base) || BINARY_EXTENSION.test(base)) return true;
+  return isSecretName(base);
+}
+
+/** A file whose name says that it holds a credential or a key. */
+export function isSecretName(path: string): boolean {
+  const base = path.slice(path.lastIndexOf("/") + 1);
   return SECRET_NAME.test(base) && !SECRET_TEMPLATE.test(base);
 }
 

@@ -10,6 +10,7 @@ import {
   subjectFromCategory,
   truncateTaskPrompt,
 } from "./state.js";
+import { isSuppressed } from "./guardrails.js";
 import type { SessionContext } from "./types.js";
 import {
   commandFact,
@@ -242,6 +243,16 @@ describe("attentionInputFromChangeUnit hint derivation", () => {
       "tests/auth/oauth.test.ts",
     ]);
     expect(otherInput.hints.testResults).toHaveLength(0);
+  });
+
+  it("reports a run that failed without a failed test, and never suppresses its unit as passing", () => {
+    const unit = makeUnit({ files: ["tests/rate-limit.test.ts"] });
+    const outcome = (exitCode: number) => {
+      const input = attentionInputFromChangeUnit(unit, ctx({ autoCollapsePassingTests: true, facts: [testResultFact({ passed: 42, failed: 0, exitCode })] }), 3);
+      return [input.hints.testResults[0]?.runFailed, isSuppressed(input).suppressed];
+    };
+    expect(outcome(0)).toEqual([false, true]);
+    expect(outcome(1)).toEqual([true, false]);
   });
 
   it("attaches passing test results only to units with test files", () => {

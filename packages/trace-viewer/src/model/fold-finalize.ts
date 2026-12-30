@@ -1,12 +1,12 @@
-import type { AgentState } from "@jevcode/contracts";
+import { commandEndedInFailure, testRunOutcome, type AgentState } from "@jevcode/contracts";
 
-import { isTurnClosed, missingEvidence, noiseOf, ownsRunOutcome, problemsOf } from "./classify.js";
+import { isTurnClosed, missingEvidence, noiseOf, ownsRunOutcome, problemsOf, runKey } from "./classify.js";
 import { buildChapter } from "./fold-chapters.js";
 import { buildEntity } from "./fold-evidence.js";
 import { explainerModelOf } from "./fold-explainer.js";
 import { overviewModelOf } from "./fold-overview.js";
 import { clockTs, type DisplayClock, type FoldState, type StepDraft, type TurnDraft } from "./fold-state.js";
-import { normalizeCommand, stepHeadline } from "./format.js";
+import { stepHeadline } from "./format.js";
 import {
   buildSignalScan,
   computeCoverage,
@@ -66,12 +66,13 @@ export interface FinalizeOptions {
 
 function settledStatus(draft: StepDraft): StepStatus {
   if (draft.command === undefined) return draft.status;
-  if (draft.tests !== undefined && draft.tests.failed > 0) return "failed";
-  const exitCode = draft.command.exitCode;
-  if (exitCode !== null && exitCode > 0) return "failed";
-  if (exitCode === 0) return "ok";
-  // exit -1 (Codex gave none) or no exit code: known only through a clean test result.
-  return draft.tests !== undefined && draft.tests.passed > 0 ? "ok" : "unknown";
+  if (draft.tests !== undefined) {
+    const outcome = testRunOutcome({ ...draft.tests, ...draft.command });
+    return outcome === "failed" ? "failed" : outcome === "passed" ? "ok" : "unknown";
+  }
+  if (commandEndedInFailure(draft.command)) return "failed";
+  // exit -1 (Codex gave none) or no exit code: not known.
+  return draft.command.exitCode === 0 ? "ok" : "unknown";
 }
 
 function headlineOf(draft: StepDraft): string {
@@ -83,6 +84,7 @@ function headlineOf(draft: StepDraft): string {
       ? { tests: { passed: draft.tests.passed, failed: draft.tests.failed, skipped: draft.tests.skipped } }
       : {}),
     ...(draft.command !== undefined ? { exitCode: draft.open ? null : draft.command.exitCode } : {}),
+    ...(draft.command?.testsStopped ? { testsStopped: true } : {}),
     ...(draft.decision !== undefined ? { decisionTitle: draft.decision.title } : {}),
     ...(draft.guardrail !== undefined ? { clampIds: draft.guardrail.clampIds } : {}),
   });
@@ -249,7 +251,7 @@ interface StepRecord {
   gaps: readonly Gap[];
   /** kind and failures of a test or check run: what validationOnlyStepIds and ownsRunOutcome read. */
   runSig: string;
-  /** normalizeCommand(target) of a test or check run with a target. */
+  /** runKey of a test or check run with a target. */
   runKey: string | null;
   /** isPlanText / isSuccessClaim of text, for the text they were computed from. */
   marks: { text: string; plan: boolean; claim: boolean } | null;
@@ -795,7 +797,7 @@ class Finalizer {
   private trackRun(record: StepRecord): void {
     const base = record.base;
     if (!isRunKind(base) || base.target === undefined) return;
-    record.runKey ??= normalizeCommand(base.target);
+    record.runKey ??= runKey(base);
     const d = this.d;
     const current = d.lastRuns.get(record.runKey);
     if (current === record.draft || (current !== undefined && current.firstSeq >= record.draft.firstSeq)) return;

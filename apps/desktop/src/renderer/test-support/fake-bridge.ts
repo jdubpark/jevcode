@@ -55,17 +55,18 @@ export function installFakeBridge() {
   };
 
   const calls = {
-    actionInvoke: vi.fn(async (_action: string, _params: Record<string, unknown>) => undefined),
+    actionInvoke: vi.fn(async (_sessionId: string, _action: string, _params: Record<string, unknown>) => undefined),
     sendInstruction: vi.fn(async (_sessionId: string, _text: string, _mode?: "queue" | "steer") => undefined),
     resume: vi.fn(async (_sessionId: string) => undefined),
     interrupt: vi.fn(async (_sessionId: string) => undefined),
     cancelInstruction: vi.fn(async (_sessionId: string, _instructionId: string) => undefined),
     switchTo: vi.fn(async (_sessionId: string) => undefined),
+    newTask: vi.fn(async (_repoId: string) => undefined),
     traceOpen: vi.fn(async (_sessionId: string) => undefined),
     traceRequestChanges: vi.fn(async (_request: unknown) => undefined),
     rescan: vi.fn(async (_repoRoot: string) => undefined),
-    pin: vi.fn(async (_surfaceId: string, _pinned: boolean) => undefined),
-    dismiss: vi.fn(async (_surfaceId: string) => undefined),
+    pin: vi.fn(async (_sessionId: string, _surfaceId: string, _pinned: boolean) => undefined),
+    dismiss: vi.fn(async (_sessionId: string, _surfaceId: string) => undefined),
   };
 
   const api = {
@@ -77,7 +78,12 @@ export function installFakeBridge() {
       listSessions: vi.fn(async () => []),
       close: vi.fn(async () => undefined),
     },
-    session: { start: vi.fn(async () => undefined), stop: vi.fn(async () => undefined), switchTo: calls.switchTo },
+    session: {
+      start: vi.fn(async () => undefined),
+      stop: vi.fn(async () => undefined),
+      switchTo: calls.switchTo,
+      newTask: calls.newTask,
+    },
     agent: {
       interrupt: calls.interrupt,
       resume: calls.resume,

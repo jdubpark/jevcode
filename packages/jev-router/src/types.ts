@@ -35,6 +35,8 @@ export interface TestResultHint {
   passed: number;
   failed: number;
   skipped: number;
+  /** True also when no test is counted as failed, such as a suite that could not load. */
+  runFailed: boolean;
   failureFiles: string[];
 }
 

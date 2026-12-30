@@ -113,6 +113,78 @@ describe("instruction inbox", () => {
     db.close();
   });
 
+  it("gives an instruction to one launch only, and to none once it is cancelled", () => {
+    const db = openSessionDb();
+    for (const id of ["i1", "i2", "i3"]) {
+      db.upsertInstruction({ sessionId: SESSION, instructionId: id, mode: "queue", text: id });
+    }
+    expect(db.claimInstruction(SESSION, "i1")).toBe(true);
+    expect(db.claimInstruction(SESSION, "i1")).toBe(false);
+    // A crash here leaves i1 claimed: it is not offered again, and still listed for the person to decide.
+    expect(db.listPendingInstructions(SESSION).map((entry) => entry.instructionId)).toEqual(["i2", "i3"]);
+    expect(db.listOpenInstructions(SESSION).map((entry) => [entry.instructionId, entry.status])).toEqual([
+      ["i1", "launching"],
+      ["i2", "pending"],
+      ["i3", "pending"],
+    ]);
+
+    db.markInstructionDelivered(SESSION, "i1");
+    db.releaseInstruction(SESSION, "i1");
+    db.markInstructionCancelled(SESSION, "i1");
+    expect(db.getInstruction(SESSION, "i1")?.status).toBe("delivered");
+
+    db.markInstructionCancelled(SESSION, "i2");
+    expect(db.claimInstruction(SESSION, "i2")).toBe(false);
+    db.markInstructionDelivered(SESSION, "i2");
+    expect(db.getInstruction(SESSION, "i2")?.status).toBe("cancelled");
+
+    // The process did not start: the instruction waits again.
+    expect(db.claimInstruction(SESSION, "i3")).toBe(true);
+    db.releaseInstruction(SESSION, "i3");
+    expect(db.claimInstruction(SESSION, "i3")).toBe(true);
+    // Not an inbox row (a decision answer, review feedback): nothing here stops it.
+    expect(db.claimInstruction(SESSION, "decision:d1")).toBe(true);
+    db.close();
+  });
+
+  it("marks a row that an earlier version left pending although it ran", () => {
+    const dbPath = tempDbPath();
+    const first = openDb({ dbPath });
+    first.upsertRepository({ id: "repo_fixture", path: "/work/fixture", gitRoot: "/work/fixture" });
+    first.createSession({ id: SESSION, repoId: "repo_fixture" });
+    first.close();
+    // Rows as the earlier version stored them: the relayed follow-up stayed 'pending'.
+    const raw = new Database(dbPath);
+    const row = raw.prepare(
+      "INSERT INTO instruction_inbox (sessionId, instructionId, mode, text, status, seq, createdAt, deliveredAt) VALUES (?, ?, 'queue', ?, ?, ?, ?, ?)",
+    );
+    row.run(SESSION, "ran", "add a changelog", "pending", 1, "2026-12-01T10:00:00.000Z", null);
+    row.run(SESSION, "waits", "add tests", "pending", 2, "2026-12-01T10:00:00.000Z", null);
+    row.run(SESSION, "asked_again", "start here", "pending", 3, "2026-12-01T10:00:00.000Z", null);
+    row.run(SESSION, "steered", "add a changelog", "delivered", 4, "2026-12-01T10:00:00.000Z", "2026-12-01T10:00:01.000Z");
+    raw.close();
+
+    const db = openDb({ dbPath });
+    const started = (prompt: string, ts: string) => db.appendAgentEvent(SESSION, { type: "agent_started", sessionId: SESSION, prompt, ts });
+    started("start here", "2026-12-01T09:00:00.000Z");
+    started("add a changelog", "2026-12-01T10:05:00.000Z");
+    db.flagInstructionsThatRan();
+    expect(db.listOpenInstructions(SESSION).map((entry) => [entry.instructionId, entry.status])).toEqual([
+      ["ran", "launching"],
+      ["waits", "pending"],
+      ["asked_again", "pending"],
+    ]);
+    expect(db.getInstruction(SESSION, "steered")?.status).toBe("delivered");
+
+    // This version releases a row when the agent failed before the turn. That one did not run, also after a restart.
+    expect(db.claimInstruction(SESSION, "waits")).toBe(true);
+    started("add tests", "2026-12-01T10:10:00.000Z");
+    db.releaseInstruction(SESSION, "waits");
+    db.flagInstructionsThatRan();
+    expect(db.getInstruction(SESSION, "waits")?.status).toBe("pending");
+    db.close();
+  });
+
   it("re-admission does not resurrect cancelled or delivered rows", () => {
     const db = openSessionDb();
     db.upsertInstruction({ sessionId: SESSION, instructionId: "i1", mode: "queue", text: "x" });

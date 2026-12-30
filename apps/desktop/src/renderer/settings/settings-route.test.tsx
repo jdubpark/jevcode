@@ -4,11 +4,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { DEFAULT_AGENT_PREFERENCES } from "../../shared/prefs.js";
 import { App } from "../App.js";
+import { installDialogShim } from "../test-support/dialog-shim.js";
 import { installFakeBridge } from "../test-support/fake-bridge.js";
 import type { FakeBridge } from "../test-support/fake-bridge.js";
 
 let bridge: FakeBridge;
 beforeEach(() => {
+  // The Inspect panel is a modal dialog, which jsdom cannot open.
+  installDialogShim();
   bridge = installFakeBridge();
   vi.mocked(bridge.api.prefs.get).mockResolvedValue({ ...DEFAULT_AGENT_PREFERENCES });
 });
@@ -112,7 +115,7 @@ describe("Settings route", () => {
     });
     const { row, workspace } = await openSettingsWith(() => {
       bridge.emit("repo:opened", repoA);
-      bridge.emit("session:state", sessionState("sess_a", 0));
+      bridge.emit("session:selected", sessionState("sess_a", 0));
     });
     const settingsHeading = () => screen.queryByRole("heading", { level: 1, name: "Settings" });
 
@@ -121,7 +124,7 @@ describe("Settings route", () => {
     expect(settingsHeading()).toBeTruthy();
     expect(workspace.hidden).toBe(true);
 
-    act(() => bridge.emit("session:state", sessionState("sess_b", 0)));
+    act(() => bridge.emit("session:selected", sessionState("sess_b", 0)));
     await waitFor(() => expect(settingsHeading()).toBeNull());
     expect(workspace.hidden).toBe(false);
     // The person clicked in the sidebar; focus does not jump to the Settings row.

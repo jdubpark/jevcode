@@ -43,6 +43,24 @@ describe("mergeSameFileFacts", () => {
     ];
     expect(mergeSameFileFacts(entries)).toHaveLength(2);
   });
+
+  it("keeps a failed run beside a later run of the command that ran no test", () => {
+    const entries: SequencedFact[] = [
+      { fact: testResult(tsOf(0), { failed: 1 }), factId: "f1", seq: 1, batchId: 0 },
+      { fact: testResult(tsOf(0), { skipped: 1 }), factId: "f2", seq: 2, batchId: 0 },
+    ];
+    expect(mergeSameFileFacts(entries)).toEqual(entries);
+  });
+
+  it("keeps the run that tells the most when a run of the command fails before it reports a test", () => {
+    const entry = (seq: number, overrides: Parameters<typeof testResult>[1]): SequencedFact => ({ fact: testResult(tsOf(0), overrides), factId: `f${seq}`, seq, batchId: 0 });
+    const kept = (...runs: Parameters<typeof testResult>[1][]) => mergeSameFileFacts(runs.map((run, index) => entry(index + 1, run))).map((merged) => merged.seq);
+    // A first run that stops has no known runner, and a later run of the same command still takes its place.
+    const stopped = { passed: 0, failed: 0, exitCode: 1, runner: "unknown" };
+    expect(kept({ passed: 3 }, stopped)).toEqual([2]);
+    expect(kept(stopped, { passed: 3 })).toEqual([2]);
+    expect(kept({ passed: 2, failed: 1 }, stopped)).toEqual([1]);
+  });
 });
 
 describe("PipelineCoordinator batching", () => {

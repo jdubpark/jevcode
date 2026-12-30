@@ -52,7 +52,7 @@ describe("degradeCategory evidence-type map", () => {
         makeInput({
           hints: {
             testResults: [
-              { runner: "vitest", passed: 1, failed: 2, skipped: 0, failureFiles: ["tests/a.test.ts"] },
+              { runner: "vitest", passed: 1, failed: 2, skipped: 0, runFailed: true, failureFiles: ["tests/a.test.ts"] },
             ],
           },
         }),
@@ -63,7 +63,7 @@ describe("degradeCategory evidence-type map", () => {
         makeInput({
           hints: {
             testResults: [
-              { runner: "vitest", passed: 2, failed: 0, skipped: 0, failureFiles: [] },
+              { runner: "vitest", passed: 2, failed: 0, skipped: 0, runFailed: false, failureFiles: [] },
             ],
           },
         }),
@@ -98,6 +98,7 @@ describe("degradeCategory evidence-type map", () => {
                 passed: 1,
                 failed: 1,
                 skipped: 0,
+                runFailed: true,
                 failureFiles: ["tests/auth/oauth.test.ts"],
               },
             ],
@@ -140,6 +141,7 @@ describe("degradeCategory evidence-type map", () => {
                 passed: 1,
                 failed: 1,
                 skipped: 0,
+                runFailed: true,
                 failureFiles: ["tests/users.test.ts"],
               },
             ],

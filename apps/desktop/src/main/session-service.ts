@@ -1,23 +1,34 @@
 import { nowIso } from "@jevcode/contracts";
 import type { AgentState } from "@jevcode/contracts";
-import { SessionStatePayloadSchema } from "@jevcode/contracts";
 import type { JevcodeDb } from "@jevcode/storage";
-import type { z } from "zod";
 
 import { IpcError } from "../shared/errors.js";
+import type { SessionStatePayload } from "../shared/local-channels.js";
 
-export type SessionStatePayload = z.infer<typeof SessionStatePayloadSchema>;
+/** The telemetry row that says a turn started without a baseline (EvidenceSession.begin). */
+export const BASELINE_MISSING = "evidence_baseline_missing";
 
-/**
- * changeUnitCount: the session's change units when the caller already holds them (the pipeline's unit store).
- * Otherwise the counts come from SQL COUNT(*): session:switch must not read and parse every unit and decision of the
- * session it opens (final review B M-3: 32 ms per listChangeUnits at 2,937 units).
- */
+/** What only the running app knows about a session; the rest of its state is read from the database. */
+export interface LiveSessionView {
+  /** PipelineRuntime.isResumable: whether Continue, Resume or a decision answer can reach the session's agent. */
+  resumable: boolean;
+  agentThreadId?: string | null;
+  /**
+   * The session's change units when the caller already holds them (the pipeline's unit store). Otherwise the counts
+   * come from SQL COUNT(*): session:switch must not read and parse every unit and decision of the session it opens
+   * (final review B M-3: 32 ms per listChangeUnits at 2,937 units).
+   */
+  changeUnitCount?: number;
+  /** Whether a turn of the session started without a baseline, when the caller knows. Otherwise the database says. */
+  baselineMissing?: boolean;
+  /** The agent has ended its turn and its last edits are still being read, so the stored state is not the end yet. */
+  finishing?: boolean;
+}
+
 export function buildSessionState(
   db: JevcodeDb,
   sessionId: string,
-  agentThreadId?: string | null,
-  changeUnitCount?: number,
+  live: LiveSessionView,
 ): SessionStatePayload {
   const session = db.getSession(sessionId);
   if (!session) {
@@ -26,57 +37,49 @@ export function buildSessionState(
   return {
     sessionId,
     state: session.state,
-    changeUnitCount: changeUnitCount ?? db.getChangeUnitCount(sessionId),
+    prompt: session.prompt,
+    startedAt: session.startedAt,
+    ...(session.endedAt !== null ? { endedAt: session.endedAt } : {}),
+    changeUnitCount: live.changeUnitCount ?? db.getChangeUnitCount(sessionId),
     decisionCount: db.getDecisionCount(sessionId),
-    ...(agentThreadId !== undefined && agentThreadId !== null
-      ? { agentThreadId }
+    openDecisionCount: db.getOpenDecisionCount(sessionId),
+    resumable: live.resumable,
+    ...((live.baselineMissing ?? db.hasTelemetry(sessionId, BASELINE_MISSING)) ? { baselineMissing: true } : {}),
+    ...(live.finishing === true ? { finishing: true } : {}),
+    ...(live.agentThreadId !== undefined && live.agentThreadId !== null
+      ? { agentThreadId: live.agentThreadId }
       : {}),
     ts: nowIso(),
   };
 }
 
-export function startSession(
-  db: JevcodeDb,
-  repoId: string,
-  prompt: string,
-  activeSessionId: string,
-): SessionStatePayload {
-  const session = db.getSession(activeSessionId);
-  if (!session || session.repoId !== repoId) {
-    throw new IpcError(
-      "NO_ACTIVE_SESSION",
-      `active session ${activeSessionId} does not belong to repo ${repoId}`,
-    );
+/**
+ * Stores the task on a draft session, which makes it a started one: a second start of the same draft is refused. The
+ * task's start time is now, not when the repo was opened.
+ */
+export function startSession(db: JevcodeDb, sessionId: string, prompt: string): void {
+  const session = db.getSession(sessionId);
+  if (session?.prompt !== "" || session.state !== "starting") {
+    throw new IpcError("NO_ACTIVE_SESSION", `session ${sessionId} already has a task. Open a new task instead.`);
   }
   db.setSessionPrompt(session.id, prompt);
   db.setSessionState(session.id, "starting");
-  return buildSessionState(db, session.id);
 }
 
-export function stopSession(
-  db: JevcodeDb,
-  sessionId: string,
-): SessionStatePayload {
+/** The database side of a stop, for a session the runtime may not hold. */
+export function stopSession(db: JevcodeDb, sessionId: string): void {
   const session = db.getSession(sessionId);
   if (!session) {
     throw new IpcError("UNKNOWN_SESSION", `no session with id ${sessionId}`);
   }
   if (session.state === "failed" || session.state === "completed") {
-    // A session that already ended keeps its terminal state.
+    // A session that already ended keeps its terminal state and its end time.
     db.setSessionEnded(sessionId);
-    return buildSessionState(db, sessionId);
+    return;
   }
-  // D10: stop pauses a live session. It stays resumable: no endedAt, and the
-  // execution claim is kept for the boot sweep's 24 h window.
+  // D10: stop pauses a live session: no endedAt, and the execution claim is
+  // kept for the boot sweep's 24 h window.
   db.setSessionState(sessionId, "paused");
-  return buildSessionState(db, sessionId);
-}
-
-export function switchSession(
-  db: JevcodeDb,
-  sessionId: string,
-): SessionStatePayload {
-  return buildSessionState(db, sessionId);
 }
 
 export function setSessionAgentState(

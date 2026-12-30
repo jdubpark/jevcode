@@ -1,17 +1,24 @@
-import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { lstat, readFile, realpath } from "node:fs/promises";
+import { lstat, open, readFile, realpath, rename, rm } from "node:fs/promises";
 import path from "node:path";
-import { promisify } from "node:util";
 import { isSkippedPath, normalizePath } from "@jevcode/codebase-map";
+import { runGit } from "@jevcode/evidence-engine/git-run";
 import { isSecretPath, redactText } from "@jevcode/evidence-engine/redactor";
 
-const exec = promisify(execFile);
 /** Set in every writer process so a hook fired inside a briefing run cannot start another one. */
 export const NESTED_ENV = "JEVCODE_BRIEFING";
 export const hash = (text: string | Buffer): string => createHash("sha1").update(text).digest("hex");
+/** Hides secrets. Name the file that a text is from: its kind decides what can be code. */
 // eslint-disable-next-line no-control-regex -- Strip terminal control and bidi characters from untrusted evidence.
-export const clean = (text: string): string => redactText(text).text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, "");
+export const clean = (text: string, file?: string): string => redactText(text, file).text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, "");
+/**
+ * Cleans a whole text and returns its lines under their own numbers. A line that is cut out first says nothing about
+ * the secret key above it, and a private key would become one line.
+ */
+export const cleanLines = (text: string, file?: string): string[] => clean(text.replace(
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g,
+  (block) => `[REDACTED:private_key]${block.replace(/[^\n]/g, "")}`,
+), file).split("\n");
 /** Redact values before JSON encoding so a replacement cannot consume JSON delimiters. */
 export function cleanData(value: unknown): unknown {
   if (typeof value === "string") return clean(value);
@@ -21,16 +28,23 @@ export function cleanData(value: unknown): unknown {
 }
 export const eligible = (file: string): boolean => normalizePath(file) === file && !isSkippedPath(file) && !isSecretPath(file);
 
-/** No shell, external diff driver, textconv, fsmonitor, or inherited Git redirection. */
+/** Read-only Git. No setting inside the repository can start a program (see `runGit`). */
 export async function git(root: string, args: string[]): Promise<string> {
-  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
   try {
-    return (await exec("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.pager=cat", "-C", root, ...args], {
-      encoding: "utf8", maxBuffer: 32 * 1024 * 1024, timeout: 30_000, env,
-    })).stdout;
+    return await runGit(root, args, { maxBuffer: 32 * 1024 * 1024, timeout: 30_000 });
   } catch {
     throw new Error(`Git could not complete ${args[0] ?? "the request"}. Check the repository and revision.`);
   }
+}
+
+/** Readers see the old content or the new content, never a part of it. */
+export async function replaceFile(target: string, content: string): Promise<void> {
+  const temporary = `${target}.${process.pid}.tmp`;
+  try {
+    const file = await open(temporary, "w", 0o600);
+    try { await file.writeFile(content); } finally { await file.close(); }
+    await rename(temporary, target);
+  } finally { await rm(temporary, { force: true }); }
 }
 
 /** Reject symlinks, including symlinked parents, escapes, binaries and secret paths. */

@@ -1,4 +1,4 @@
-import type { EvidenceFact, ValidationResult } from "@jevcode/contracts";
+import { testRunOutcome, type EvidenceFact, type ValidationResult } from "@jevcode/contracts";
 
 import { hashId } from "./ids.js";
 import type { FailureRecord } from "./persistence.js";
@@ -12,12 +12,12 @@ export function extractTestResult(
   fact: Extract<EvidenceFact, { type: "test_result" }>,
   sessionId: string,
 ): ExtractedValidation {
-  const key = `${fact.runner}\u0000${fact.command}\u0000${fact.ts}`;
+  const key = `${fact.runner}\u0000${fact.commandId ?? fact.command}\u0000${fact.ts}`;
   const validation: ValidationResult = {
     id: hashId("val", sessionId, key),
     kind: "test",
     command: fact.command,
-    status: fact.failed > 0 ? "failed" : "passed",
+    status: testRunOutcome(fact),
     passed: fact.passed,
     failed: fact.failed,
     skipped: fact.skipped,

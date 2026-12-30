@@ -27,10 +27,26 @@ export interface SurfaceEntry {
 
 export const TERMINAL_SURFACE_ID = "terminal";
 
+const DECISION_SURFACE_PREFIX = "decision:";
+
+/** The stored event types a session's Surfaces view is rebuilt from. Evidence facts, the bulk of a long session, are not among them. */
+const RESTORE_EVENT_TYPES = ["agent_event", "change_unit", "decision", "ui_snapshot"] as const;
+/** The newest rows of those types that a restore reads. */
+const RESTORE_EVENT_LIMIT = 2000;
+
 function slotForSurfaceId(surfaceId: string): "generative" | "raw" | "terminal" {
   if (surfaceId === TERMINAL_SURFACE_ID) return "terminal";
   if (surfaceId.startsWith("diff:") || surfaceId.startsWith("callsites:")) return "raw";
   return "generative";
+}
+
+/**
+ * How a surface enters the view. An open decision's card is pinned by the app: it stays until the decision is
+ * resolved, so a later surface cannot push the question off the screen.
+ */
+function surfaceInput(surfaceId: string, spec: UiSpecPayload["spec"]) {
+  const slot = slotForSurfaceId(surfaceId);
+  return surfaceId.startsWith(DECISION_SURFACE_PREFIX) ? { id: surfaceId, spec, slot, pinned: true } : { id: surfaceId, spec, slot };
 }
 
 export function eventKey(event: NormalizedAgentEvent): string {
@@ -116,7 +132,7 @@ export function useSessionSurfaces(bridge: JevcodeApi, sessionState: SessionStat
     if (!sessionId) return undefined;
     let cancelled = false;
     void bridge.debug
-      .listEvents(sessionId, 2000)
+      .listEvents(sessionId, RESTORE_EVENT_LIMIT, RESTORE_EVENT_TYPES)
       .then((stored) => {
         if (cancelled) return;
         const restored = stored.flatMap((record) => {
@@ -150,18 +166,22 @@ export function useSessionSurfaces(bridge: JevcodeApi, sessionState: SessionStat
           if (!validated.ok) continue;
           snapshots.set(surfaceId, { surfaceId, spec: validated.spec, seq: record.seq });
         }
-        const eligible = [...snapshots.values()]
-          .filter(
-            (snapshot) =>
-              !snapshot.surfaceId.startsWith("decision:") ||
-              decisionStatuses.get(snapshot.surfaceId.slice("decision:".length)) === "open",
-          )
-          .sort((a, b) => a.seq - b.seq);
-        const snapshot =
-          [...eligible].reverse().find((candidate) => candidate.surfaceId !== "completion") ??
-          eligible.find((candidate) => candidate.surfaceId === "completion");
-        if (snapshot !== undefined) {
-          manager.propose({ id: snapshot.surfaceId, spec: snapshot.spec, slot: slotForSurfaceId(snapshot.surfaceId) });
+        const ordered = [...snapshots.values()].sort((a, b) => a.seq - b.seq);
+        const isDecision = (snapshot: { surfaceId: string }): boolean =>
+          snapshot.surfaceId.startsWith(DECISION_SURFACE_PREFIX);
+        // The newest other surface (the completion review only when there is nothing else), then every decision that
+        // is still open, so each open question has its card.
+        const others = ordered.filter((snapshot) => !isDecision(snapshot));
+        const latest =
+          [...others].reverse().find((candidate) => candidate.surfaceId !== "completion") ??
+          others.find((candidate) => candidate.surfaceId === "completion");
+        const openDecisions = ordered.filter(
+          (snapshot) =>
+            isDecision(snapshot) &&
+            decisionStatuses.get(snapshot.surfaceId.slice(DECISION_SURFACE_PREFIX.length)) === "open",
+        );
+        for (const snapshot of [...(latest === undefined ? [] : [latest]), ...openDecisions]) {
+          manager.propose(surfaceInput(snapshot.surfaceId, snapshot.spec));
         }
       })
       .catch((error: unknown) => {
@@ -175,7 +195,7 @@ export function useSessionSurfaces(bridge: JevcodeApi, sessionState: SessionStat
       setRecordedFiles((current) => [...new Set([...current, ...payload.changeUnit.files])]);
     });
     const offDecisionResolved = bridge.on("decision:resolved", (payload) => {
-      if (payload.sessionId === sessionId) manager.dismiss(`decision:${payload.decisionId}`);
+      if (payload.sessionId === sessionId) manager.dismiss(`${DECISION_SURFACE_PREFIX}${payload.decisionId}`);
     });
     return () => {
       cancelled = true;
@@ -195,7 +215,7 @@ export function useSessionSurfaces(bridge: JevcodeApi, sessionState: SessionStat
         console.error(`dropping invalid ui:spec for ${payload.surfaceId}: ${validated.error}`);
         return;
       }
-      manager.propose({ id: payload.surfaceId, spec: validated.spec, slot: slotForSurfaceId(payload.surfaceId) });
+      manager.propose(surfaceInput(payload.surfaceId, validated.spec));
     });
     const offPatch = bridge.on("ui:specPatch", (payload: UiSpecPatchPayload) => {
       if (!accepts(payload.sessionId)) return;
@@ -218,19 +238,19 @@ export function useSessionSurfaces(bridge: JevcodeApi, sessionState: SessionStat
         surfacesApi.generative.find((surface) => surface.id === surfaceId) ??
         surfacesApi.raws.find((surface) => surface.id === surfaceId);
       const pinned = record?.pinned ?? false;
-      void bridge.surface.pin(surfaceId, !pinned);
+      if (sessionId !== null) void bridge.surface.pin(sessionId, surfaceId, !pinned);
       if (pinned) manager.unpin(surfaceId);
       else manager.pin(surfaceId);
     },
-    [bridge, manager, surfacesApi.generative, surfacesApi.raws],
+    [bridge, manager, sessionId, surfacesApi.generative, surfacesApi.raws],
   );
 
   const dismiss = useCallback(
     (surfaceId: string) => {
-      void bridge.surface.dismiss(surfaceId);
+      if (sessionId !== null) void bridge.surface.dismiss(sessionId, surfaceId);
       manager.dismiss(surfaceId);
     },
-    [bridge, manager],
+    [bridge, manager, sessionId],
   );
 
   const entries = useMemo(

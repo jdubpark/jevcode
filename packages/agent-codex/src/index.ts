@@ -2,6 +2,7 @@ export {
   CodexAdapter,
   type CodexAdapterOptions,
   type DeliveryAwareCodingAgentAdapter,
+  type InstructionDelivery,
   type InstructionDeliveryStatus,
 } from "./codex-adapter.js";
 export { mapCodexJsonlEvent } from "./jsonl.js";

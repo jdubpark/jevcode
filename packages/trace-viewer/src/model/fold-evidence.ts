@@ -1,5 +1,6 @@
 import {
   matchDestructive,
+  testRunStopped,
   type EvidenceFact,
   type TraceRow,
   type ValidationResult,
@@ -16,7 +17,7 @@ import {
   type StepDraft,
   type TurnDraft,
 } from "./fold-state.js";
-import { normalizeCommand, truncateMiddle } from "./format.js";
+import { editTotals, normalizeCommand, truncateMiddle } from "./format.js";
 import { commandKind } from "./registry.js";
 import { fileStableId, type DiffState, type Entity, type Step, type UnitStableId } from "./types.js";
 
@@ -55,6 +56,7 @@ function attachCall(state: FoldState, turn: TurnDraft, ctx: RowContext, fact: Ca
   step.command = {
     command: fact.command,
     exitCode: fact.type === "command_executed" ? fact.exitCode : null,
+    ...(fact.commandId !== undefined ? { commandId: fact.commandId } : {}),
     ...(pattern !== null ? { destructivePattern: pattern.name } : {}),
   };
   turn.commands.set(normalized, step);
@@ -66,12 +68,15 @@ function foldCallFact(state: FoldState, turn: TurnDraft, ctx: RowContext, fact: 
   if (step.seqs[0] !== ctx.seq) addRowToStep(state, step, ctx, true);
   else step.evidenceSeqs.push(ctx.seq);
   state.evidence.stepByEvidenceSeq.set(ctx.seq, step);
+  if (fact.commandFailed && step.command !== undefined) step.command.commandFailed = true;
   if (fact.type !== "test_result") return;
   state.capabilities.add("test_results");
-  step.tests = {
+  if (testRunStopped(fact) && step.command !== undefined) step.command.testsStopped = true;
+  else step.tests = {
     runner: fact.runner,
     passed: fact.passed,
-    failed: fact.failed,
+    // Results stored before 2026-12-30 can list failures and still count none.
+    failed: fact.failed || fact.failures.length,
     skipped: fact.skipped,
     failures: fact.failures.slice(0, MAX_FAILURES).map((failure) => ({
       file: failure.file,
@@ -80,6 +85,10 @@ function foldCallFact(state: FoldState, turn: TurnDraft, ctx: RowContext, fact: 
     })),
     resultSeq: ctx.seq,
   };
+  // The run's exit code, when no command row gave one.
+  if (fact.exitCode !== undefined && step.command !== undefined && (step.command.exitCode ?? -1) < 0) {
+    step.command.exitCode = fact.exitCode;
+  }
   setKind(state, step, testKind(fact.command));
   state.evidence.testRunByKey.set(`${normalizeCommand(fact.command)}\u0000${fact.ts}`, step);
 }
@@ -127,6 +136,8 @@ function applyHunk(step: StepDraft, ctx: RowContext, fact: HunkFact): void {
   if (step.edit === undefined) return;
   step.edit.added = fact.added;
   step.edit.removed = fact.removed;
+  if (fact.sessionTotal === undefined) delete step.edit.sessionTotal;
+  else step.edit.sessionTotal = fact.sessionTotal;
   step.edit.lockfile = step.edit.lockfile || fact.isLockfile;
   step.edit.formattingOnly = fact.isFormattingOnly;
   step.edit.diffSeq = ctx.seq;
@@ -256,8 +267,8 @@ export function foldValidation(state: FoldState, validation: ValidationResult, c
 }
 
 /** The file entity of one path (files only in v1), from the path's edit steps in seq order and the
- *  ids of the chapters whose files list it. added/removed come from the path's latest hunk (hunks
- *  are cumulative against the base commit); duplicate_poll steps are left out of stepIds. */
+ *  ids of the chapters whose files list it. added/removed count from the session's base commit (editTotals);
+ *  duplicate_poll steps are left out of stepIds. */
 export function buildEntity(
   path: string,
   edits: readonly Step[],
@@ -269,8 +280,7 @@ export function buildEntity(
     kind: "file",
     path,
     label: truncateMiddle(path, 48),
-    added: 0,
-    removed: 0,
+    ...editTotals(edits.filter((step) => !duplicates.has(step.id))),
     claimed: false,
     observed: false,
     stepIds: [],
@@ -283,10 +293,6 @@ export function buildEntity(
     entity.observed = entity.observed || edit.observed;
     if (duplicates.has(step.id)) continue;
     entity.stepIds.push(step.id);
-    if (edit.diffSeq !== undefined) {
-      entity.added = edit.added;
-      entity.removed = edit.removed;
-    }
   }
   return entity;
 }

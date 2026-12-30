@@ -28,6 +28,16 @@ function parseFixture(name: string, sessionId = "s1", turnId?: string) {
   return events;
 }
 
+describe("a command that Codex reports as failed", () => {
+  it.each([[null, -1], [undefined, -1], [0, 0], [2, 2]])("keeps the failure beside exit code %s", (exit_code, exitCode) => {
+    const item = { id: "item_1", type: "command_execution", command: "pnpm test", aggregated_output: "Tests  7 passed (7)", exit_code };
+    const completed = (status: string) =>
+      mapCodexJsonlEvent({ type: "item.completed", item: { ...item, status } }, defaultNormalizerContext("s1")).map((event) => NormalizedAgentEventSchema.parse(event))[0];
+    expect(completed("failed")).toMatchObject({ type: "command_completed", exitCode, commandFailed: true });
+    expect(completed("completed")).not.toHaveProperty("commandFailed");
+  });
+});
+
 describe("codex JSONL parser against recorded spike fixtures", () => {
   it("maps the recorded out-of-credits run to agent_failed events", () => {
     const events = parseFixture("recorded-credits-error.jsonl");

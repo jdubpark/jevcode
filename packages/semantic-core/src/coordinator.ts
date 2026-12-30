@@ -3,6 +3,8 @@ import {
   EvidenceFactSchema,
   NormalizedAgentEventSchema,
   SemanticEventSchema,
+  replacesTestRun,
+  testRunOutcome,
   type ChangeCategory,
   type ChangeUnit,
   type Decision,
@@ -527,7 +529,8 @@ function fileScope(fact: EvidenceFact): string | null {
     case "revert_detected":
       return fact.files.join("\u0000");
     case "test_result":
-      return `${fact.runner}\u0000${fact.command}`;
+      // A run that ran no test must not replace the result of one that did.
+      return testRunOutcome(fact) === "skipped" ? null : (fact.commandId ?? fact.command);
     case "command_executed":
       return null;
   }
@@ -544,9 +547,9 @@ export function mergeSameFileFacts(entries: readonly SequencedFact[]): Sequenced
     }
     const key = `${entry.fact.type}\u0000${scope}`;
     const existing = latestByKey.get(key);
-    if (existing === undefined || entry.seq > existing.seq) {
-      latestByKey.set(key, entry);
-    }
+    if (existing !== undefined && entry.seq <= existing.seq) continue;
+    if (entry.fact.type === "test_result" && existing?.fact.type === "test_result" && !replacesTestRun(entry.fact, existing.fact)) continue;
+    latestByKey.set(key, entry);
   }
   const merged = [...latestByKey.values(), ...nonScoped];
   merged.sort((a, b) => a.seq - b.seq);

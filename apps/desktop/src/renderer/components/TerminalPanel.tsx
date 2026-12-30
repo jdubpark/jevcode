@@ -10,6 +10,27 @@ interface TerminalPanelProps {
   repoPath: string | null;
 }
 
+/**
+ * The columns and rows that fit `container`, from the size xterm drew its current grid at. Null before xterm has
+ * drawn (no cell size yet) or while the container has no room.
+ */
+function gridThatFits(term: Terminal, container: HTMLElement): { cols: number; rows: number } | null {
+  const screen = container.querySelector<HTMLElement>(".xterm-screen");
+  const viewport = container.querySelector<HTMLElement>(".xterm-viewport");
+  if (screen === null) return null;
+  const drawn = screen.getBoundingClientRect();
+  const cellWidth = drawn.width / term.cols;
+  const cellHeight = drawn.height / term.rows;
+  if (!(cellWidth > 0) || !(cellHeight > 0)) return null;
+  const style = getComputedStyle(container);
+  const scrollbar = viewport === null ? 0 : viewport.offsetWidth - viewport.clientWidth;
+  const width = container.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight) - scrollbar;
+  const height = container.clientHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom);
+  const cols = Math.floor(width / cellWidth);
+  const rows = Math.floor(height / cellHeight);
+  return cols >= 2 && rows >= 1 ? { cols, rows } : null;
+}
+
 export function TerminalPanel(props: TerminalPanelProps) {
   const bridge = getBridge();
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -44,7 +65,18 @@ export function TerminalPanel(props: TerminalPanelProps) {
       if (sessionId) void bridge.terminal.resize(sessionId, cols, rows);
     });
 
+    // The grid follows the panel: every row is on screen and the shell wraps at the panel's width.
+    const container = containerRef.current;
+    const fit = (): void => {
+      const grid = gridThatFits(term, container);
+      if (grid !== null && (grid.cols !== term.cols || grid.rows !== term.rows)) term.resize(grid.cols, grid.rows);
+    };
+    const observer = new ResizeObserver(fit);
+    observer.observe(container);
+    fit();
+
     return () => {
+      observer.disconnect();
       offData();
       offInput.dispose();
       offResize.dispose();
@@ -60,6 +92,8 @@ export function TerminalPanel(props: TerminalPanelProps) {
     if (!term) return;
     term.reset();
     if (props.sessionId) {
+      // This session's shell has not heard the panel's size: onResize fires only when the grid changes.
+      void bridge.terminal.resize(props.sessionId, term.cols, term.rows);
       void bridge.terminal
         .getScrollback(props.sessionId, 500)
         .then((lines) => {

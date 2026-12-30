@@ -64,16 +64,37 @@ describe("openRepoByPath", () => {
     db.close();
   });
 
-  it("reuses the repository row on reopen but creates a new session", async () => {
+  it("reuses the repository row and its draft session on reopen, with the commit the repo is at now", async () => {
     const dir = tempDir();
     initRepo(dir);
     const db = openTempDb();
     const first = await openRepoByPath(db, dir);
+    writeFileSync(path.join(dir, "CHANGES.md"), "# later\n");
+    execFileSync("git", ["-c", "user.email=test@jevcode.local", "-c", "user.name=test", "add", "-A"], { cwd: dir });
+    execFileSync("git", ["-c", "user.email=test@jevcode.local", "-c", "user.name=test", "commit", "-m", "later"], { cwd: dir });
     const second = await openRepoByPath(db, dir);
+    await openRepoByPath(db, dir);
 
     expect(second.repo.id).toBe(first.repo.id);
+    expect(second.session.id).toBe(first.session.id);
+    expect(second.info.baseCommit).not.toBe(first.info.baseCommit);
+    expect(db.getSession(first.session.id)?.baseCommit).toBe(second.info.baseCommit);
+    // Three opens left one session row, and it is not listed until it has a task.
+    expect(db.listSessionsByStates(["starting"])).toHaveLength(1);
+    expect(db.listSessions(first.repo.id)).toEqual([]);
+    db.close();
+  });
+
+  it("opens a new draft session once the earlier one has a task", async () => {
+    const dir = tempDir();
+    initRepo(dir);
+    const db = openTempDb();
+    const first = await openRepoByPath(db, dir);
+    db.setSessionPrompt(first.session.id, "add rate limiting");
+    const second = await openRepoByPath(db, dir);
+
     expect(second.session.id).not.toBe(first.session.id);
-    expect(db.listSessions(first.repo.id)).toHaveLength(2);
+    expect(db.listSessions(first.repo.id).map((session) => session.id)).toEqual([first.session.id]);
     db.close();
   });
 

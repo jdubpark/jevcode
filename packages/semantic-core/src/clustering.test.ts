@@ -452,6 +452,81 @@ describe("clustering: validation and failure attachment", () => {
     expect(stale?.category).toBe("tests");
     expect(stale?.status).toBe("failed");
   });
+
+  it("takes a unit's status from its latest run, also after an idle gap and for a unit only a failure created", () => {
+    const red = (minute: number, seqNo: number) =>
+      seq({
+        fact: testResult(tsOf(minute, 10), {
+          failed: 1,
+          failures: [{ file: "tests/price.test.ts", testName: "adds tax", message: "boom" }],
+        }),
+        factId: `red${seqNo}`,
+        seq: seqNo,
+        batchId: minute * 120 + 20,
+      });
+    const green = (minute: number, seqNo: number, command?: string) =>
+      seq({
+        fact: testResult(tsOf(minute, 30), { passed: 3, ...(command === undefined ? {} : { command }) }),
+        factId: `green${seqNo}`,
+        seq: seqNo,
+        batchId: minute * 120 + 60,
+      });
+    const edit = seq({ fact: hunk("src/price.ts", tsOf(0, 0)), factId: "edit", seq: 1, batchId: 0 });
+    const statuses = (facts: Parameters<typeof run>[0]) =>
+      Object.fromEntries(run(facts).units.map((unit) => [unit.files.join(), unit.status]));
+
+    expect(statuses([edit, red(0, 2)])).toEqual({ "src/price.ts": "failed", "tests/price.test.ts": "failed" });
+    expect(statuses([edit, green(0, 2), red(5, 3)])).toMatchObject({ "tests/price.test.ts": "failed" });
+    // The pass comes five minutes later, in another idle bucket and with no edit in between.
+    expect(statuses([edit, red(0, 2), green(5, 3)])).toEqual({ "src/price.ts": "validated", "tests/price.test.ts": "validated" });
+    expect(statuses([edit, red(0, 2), green(5, 3), red(10, 4)])).toMatchObject({ "tests/price.test.ts": "failed" });
+    // Another command passing says nothing about the tests that failed.
+    expect(statuses([edit, red(0, 2), green(0, 3, "pnpm test:other")])).toEqual({ "src/price.ts": "failed", "tests/price.test.ts": "failed" });
+    // Neither does an edit in between.
+    const fix = seq({ fact: hunk("src/price.ts", tsOf(0, 20)), factId: "fix", seq: 3, batchId: 40 });
+    expect(statuses([edit, red(0, 2), fix, green(0, 4, "pnpm test:other")])).toEqual({ "src/price.ts": "failed", "tests/price.test.ts": "failed" });
+    expect(statuses([edit, red(0, 2), fix, green(0, 4)])).toEqual({ "src/price.ts": "validated", "tests/price.test.ts": "validated" });
+  });
+
+  it("keeps a failure until its own command passes, whatever another command names", () => {
+    const edit = seq({ fact: hunk("src/price.ts", tsOf(0, 0)), factId: "edit", seq: 1, batchId: 0 });
+    const failures = [{ file: "tests/a.test.ts", testName: "breaks", message: "boom" }];
+    const red = seq({ fact: testResult(tsOf(0, 10), { failed: 1, failures }), factId: "red", seq: 2, batchId: 20 });
+    const green = (command: string) => seq({ fact: testResult(tsOf(0, 20), { passed: 1, command }), factId: "green", seq: 3, batchId: 40 });
+    const statuses = (command: string) => new Set(run([edit, red, green(command)]).units.map((unit) => unit.status));
+
+    expect(statuses("vitest run tests/a.test.ts")).toEqual(new Set(["failed"]));
+    // The second half of this line never ran.
+    expect(statuses("vitest run tests/b.test.ts || vitest run tests/a.test.ts")).toEqual(new Set(["failed"]));
+    expect(statuses("pnpm test")).toEqual(new Set(["validated"]));
+  });
+
+  it("tells commands apart by their id when their text is the same after redaction", () => {
+    const command = "DB_PASSWORD=[REDACTED:env_value]";
+    const edit = seq({ fact: hunk("src/price.py", tsOf(0, 0)), factId: "edit", seq: 1, batchId: 0 });
+    const red = seq({ fact: testResult(tsOf(0, 10), { failed: 1, command, commandId: "one" }), factId: "red", seq: 2, batchId: 20 });
+    const green = (commandId: string, batchId: number) =>
+      seq({ fact: testResult(tsOf(0, 10), { passed: 1, command, commandId }), factId: "green", seq: 3, batchId });
+    const status = (...facts: SequencedFact[]) => run(facts).units.map((unit) => unit.status);
+
+    expect(status(edit, red, green("two", 40))).toEqual(["failed"]);
+    expect(status(edit, red, green("two", 20))).toEqual(["failed"]);
+    expect(status(edit, red, green("one", 40))).toEqual(["validated"]);
+  });
+
+  it("does not let a run that ran no test clear a failure or validate a unit", () => {
+    const edit = seq({ fact: hunk("src/price.ts", tsOf(0, 0)), factId: "edit", seq: 1, batchId: 0 });
+    const red = seq({ fact: testResult(tsOf(0, 10), { failed: 1 }), factId: "red", seq: 2, batchId: 20 });
+    const fix = seq({ fact: hunk("src/price.ts", tsOf(0, 20)), factId: "fix", seq: 3, batchId: 40 });
+    const skipped = seq({ fact: testResult(tsOf(0, 30), { skipped: 1 }), factId: "skipped", seq: 4, batchId: 60 });
+    const green = seq({ fact: testResult(tsOf(0, 40), { passed: 1 }), factId: "green", seq: 5, batchId: 80 });
+    const status = (...facts: SequencedFact[]) => run(facts).units.map((unit) => unit.status);
+
+    expect(status(edit, skipped)).toEqual(["detected"]);
+    expect(status(edit, red, skipped)).toEqual(["failed"]);
+    expect(status(edit, red, fix, skipped)).toEqual(["failed"]);
+    expect(status(edit, red, fix, skipped, green)).toEqual(["validated"]);
+  });
 });
 
 describe("clustering: passing-run attachment (SPEC 6.3)", () => {

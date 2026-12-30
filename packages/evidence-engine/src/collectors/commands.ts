@@ -31,7 +31,8 @@ export interface CommandCollector {
   readonly sink: FactSink;
   readonly facts: readonly EvidenceFact[];
   // sourceCallId: the agent call that ran the command (command_completed.callId).
-  observe(command: string, exitCode: number, sourceCallId?: string): EvidenceFact | null;
+  // commandFailed: the agent program reports the command as failed, whatever its exit code.
+  observe(command: string, exitCode: number, sourceCallId?: string, commandFailed?: true): EvidenceFact | null;
   observeAll(observations: readonly { command: string; exitCode: number }[]): EvidenceFact[];
 }
 
@@ -47,7 +48,7 @@ export function createCommandCollector(
     get facts(): readonly EvidenceFact[] {
       return sinkFacts(cfg.sink);
     },
-    observe(command: string, exitCode: number, sourceCallId?: string): EvidenceFact | null {
+    observe(command: string, exitCode: number, sourceCallId?: string, commandFailed?: true): EvidenceFact | null {
       const trimmed = command.trim();
       if (!trimmed) return null;
       const fact: EvidenceFact = {
@@ -56,6 +57,7 @@ export function createCommandCollector(
         sessionId: ctx.sessionId,
         command: trimmed,
         exitCode,
+        ...(commandFailed ? { commandFailed } : {}),
         isDestructive: classifyDestructive(trimmed),
         ...(sourceCallId !== undefined && sourceCallId !== "" ? { sourceCallId } : {}),
         ts: cfg.now(),

@@ -1,14 +1,12 @@
-import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { lstat, readFile, realpath } from "node:fs/promises";
 import path from "node:path";
-import { promisify } from "node:util";
+
+import { runGit } from "@jevcode/evidence-engine/git-run";
 
 import { buildManifest, tsconfigFromTexts } from "../core/manifest.js";
 import { compareText, isSkippedPath, languageOf, normalizePath } from "../core/paths.js";
 import type { ScannedFile, TsconfigPaths, WorkspaceManifest } from "../core/types.js";
-
-const execFileAsync = promisify(execFile);
 
 export type ScanErrorCode = "not-a-repo" | "git-unavailable" | "git-failed";
 
@@ -100,18 +98,11 @@ async function readCandidate(repoRoot: string, rel: string, maxBytes: number): P
 
 async function gitListFiles(repoRoot: string, pathspecs: readonly string[], signal?: AbortSignal): Promise<string[]> {
   if (repoRoot === "") throw new ScanError("git-failed", "Repository path is empty.");
-  // Drop every GIT_* variable (GIT_DIR, GIT_INDEX_FILE, ...) so an inherited one cannot redirect the listing.
-  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
   try {
-    const { stdout } = await execFileAsync(
-      "git",
-      [
-        "-c", "core.fsmonitor=false",
-        "-C", repoRoot,
-        "ls-files", "-z", "--cached", "--others", "--exclude-standard",
-        ...(pathspecs.length > 0 ? ["--", ...pathspecs] : []),
-      ],
-      { maxBuffer: GIT_MAX_BUFFER, signal, encoding: "utf8", env },
+    const stdout = await runGit(
+      repoRoot,
+      ["ls-files", "-z", "--cached", "--others", "--exclude-standard", ...(pathspecs.length > 0 ? ["--", ...pathspecs] : [])],
+      { maxBuffer: GIT_MAX_BUFFER, ...(signal ? { signal } : {}) },
     );
     return stdout.split("\0").filter((entry) => entry !== "");
   } catch (error) {

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
+  gitBaseline: vi.fn(async () => {}),
   gitCollect: vi.fn(),
   revertCheck: vi.fn(),
   watcherStart: vi.fn(),
@@ -18,7 +19,7 @@ vi.mock("@jevcode/evidence-engine", async (importOriginal) => {
       facts: [],
       collect: mocks.testCollect,
     })),
-    createGitCollector: vi.fn(() => ({ collect: mocks.gitCollect })),
+    createGitCollector: vi.fn(() => ({ baseline: mocks.gitBaseline, collect: mocks.gitCollect })),
     createRevertDetector: vi.fn(() => ({
       check: mocks.revertCheck,
       observeReset: vi.fn(),
@@ -28,6 +29,7 @@ vi.mock("@jevcode/evidence-engine", async (importOriginal) => {
       stop: mocks.watcherStop,
     })),
     createCommandCollector: vi.fn(() => ({ observe: mocks.commandObserve })),
+    runGit: vi.fn(async () => "head\n"),
   };
 });
 
@@ -88,6 +90,7 @@ describe("createEvidenceSession", () => {
 
     beforeEach(() => {
       vi.useFakeTimers();
+      mocks.gitBaseline.mockReset();
       mocks.gitCollect.mockReset();
       mocks.revertCheck.mockReset();
     });
@@ -96,9 +99,11 @@ describe("createEvidenceSession", () => {
       vi.useRealTimers();
     });
 
-    it("gives the git collector the desktop diff policy", () => {
-      makeSession();
-      const options = vi.mocked(createGitCollector).mock.calls.at(-1)?.[2];
+    it("gives the git collector the desktop diff policy", async () => {
+      const session = makeSession();
+      await session.begin();
+      await session.stop();
+      const options = vi.mocked(createGitCollector).mock.calls.at(-1)?.[1];
       // Checked first: before redactor.ts exports it, both sides are undefined.
       expect(prepareDiffForStorage).toBeTypeOf("function");
       expect(options?.prepareDiff).toBe(prepareDiffForStorage);
@@ -114,8 +119,11 @@ describe("createEvidenceSession", () => {
         onFact,
         log: () => {},
       });
+      // The first check only notes where the reflog stands.
+      mocks.revertCheck.mockResolvedValueOnce([]);
+      await session.begin();
       // Like the real collectors: push into the injected sink, then return.
-      const gitSink = vi.mocked(createGitCollector).mock.calls.at(-1)?.[2]?.sink as FactSink;
+      const gitSink = vi.mocked(createGitCollector).mock.calls.at(-1)?.[1]?.sink as FactSink;
       const revertSink = vi.mocked(createRevertDetector).mock.calls.at(-1)?.[1]?.sink as FactSink;
       mocks.gitCollect.mockImplementationOnce(async () => {
         gitSink.push(hunk);
@@ -124,11 +132,10 @@ describe("createEvidenceSession", () => {
       mocks.gitCollect.mockResolvedValue([]);
       mocks.revertCheck.mockImplementationOnce(async () => {
         revertSink.push(revert);
-        return revert;
+        return [revert];
       });
-      mocks.revertCheck.mockResolvedValue(null);
+      mocks.revertCheck.mockResolvedValue([]);
 
-      await session.start();
       await vi.advanceTimersByTimeAsync(5000);
 
       expect(onFact.mock.calls.map(([fact]) => (fact as EvidenceFact).type)).toEqual([
@@ -149,6 +156,7 @@ describe("createEvidenceSession", () => {
       unhandled = [];
       process.on("unhandledRejection", onUnhandled);
       vi.useFakeTimers();
+      mocks.gitBaseline.mockReset();
       mocks.gitCollect.mockReset();
       mocks.revertCheck.mockReset();
       mocks.watcherStart.mockReset();
@@ -160,36 +168,70 @@ describe("createEvidenceSession", () => {
       process.removeListener("unhandledRejection", onUnhandled);
     });
 
-    it("handles a rejecting initial collect and keeps polling", async () => {
-      mocks.gitCollect.mockRejectedValueOnce(ebadfError());
+    it("reads the baseline again when the first read fails, before the turn starts", async () => {
+      mocks.gitBaseline.mockRejectedValueOnce(ebadfError());
       mocks.gitCollect.mockResolvedValue([]);
-      mocks.revertCheck.mockResolvedValue(null);
+      mocks.revertCheck.mockResolvedValue([]);
       const logs: string[] = [];
       const session = makeSession((message) => logs.push(message));
 
-      await expect(session.start()).resolves.toBeUndefined();
+      const beginning = session.begin();
+      await vi.advanceTimersByTimeAsync(300);
+      await expect(beginning).resolves.toBe(true);
+      expect(mocks.gitBaseline).toHaveBeenCalledTimes(2);
+      expect(mocks.gitCollect).not.toHaveBeenCalled();
       expect(mocks.watcherStart).toHaveBeenCalledTimes(1);
-      expect(logs).toHaveLength(1);
-      expect(logs[0]).toContain("spawn EBADF");
-
-      await vi.advanceTimersByTimeAsync(5000);
-      expect(mocks.gitCollect).toHaveBeenCalledTimes(2);
-      expect(logs).toHaveLength(1);
+      expect(logs).toEqual([expect.stringContaining("spawn EBADF")]);
       expect(unhandled).toEqual([]);
       await session.stop();
     });
 
+    it.each([
+      ["fails", () => Promise.reject(ebadfError())],
+      ["hangs", () => new Promise<void>(() => {})],
+    ])("takes no later read as the baseline when every read before the turn %s", async (_how, baseline) => {
+      mocks.gitBaseline.mockImplementation(baseline);
+      mocks.gitCollect.mockResolvedValue([]);
+      mocks.revertCheck.mockResolvedValue([]);
+      const session = makeSession(() => {});
+
+      const beginning = session.begin();
+      await vi.advanceTimersByTimeAsync(10_000);
+      await expect(beginning).resolves.toBe(false);
+      const reads = mocks.gitBaseline.mock.calls.length;
+      expect(mocks.gitCollect).toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(mocks.gitBaseline).toHaveBeenCalledTimes(reads);
+      await session.stop();
+    });
+
+    it("lets a second call for the same turn wait for the same baseline", async () => {
+      let release: () => void = () => {};
+      mocks.gitBaseline.mockImplementationOnce(() => new Promise((resolve) => (release = resolve)));
+      mocks.revertCheck.mockResolvedValue([]);
+      const session = makeSession();
+      const order: string[] = [];
+      const calls = [session.begin(), session.begin()].map((call) => call.then(() => order.push("begun")));
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(order).toEqual([]);
+      release();
+      await Promise.all(calls);
+      expect(mocks.gitBaseline).toHaveBeenCalledTimes(1);
+      await session.stop();
+    });
+
     it("catches poll rejections and rate-limits warnings to every 10th failure", async () => {
+      mocks.gitBaseline.mockResolvedValue(undefined);
       mocks.gitCollect.mockRejectedValue(ebadfError());
-      mocks.revertCheck.mockResolvedValue(null);
+      mocks.revertCheck.mockResolvedValue([]);
       const logs: string[] = [];
       const session = makeSession((message) => logs.push(message));
 
-      await session.start();
+      await session.begin();
       await vi.advanceTimersByTimeAsync(10_000);
-      expect(logs).toEqual([expect.stringContaining("initial git collect")]);
+      expect(logs).toEqual([expect.stringContaining("git collect")]);
 
-      await vi.advanceTimersByTimeAsync(50_000);
+      await vi.advanceTimersByTimeAsync(40_000);
       expect(logs).toHaveLength(2);
       expect(logs[1]).toContain("10 consecutive");
       expect(unhandled).toEqual([]);
@@ -197,13 +239,15 @@ describe("createEvidenceSession", () => {
     });
 
     it("recovers the failure counter once a poll succeeds", async () => {
+      mocks.gitBaseline.mockResolvedValue(undefined);
       mocks.gitCollect.mockRejectedValueOnce(ebadfError());
       mocks.gitCollect.mockResolvedValue([]);
-      mocks.revertCheck.mockResolvedValue(null);
+      mocks.revertCheck.mockResolvedValue([]);
       const logs: string[] = [];
       const session = makeSession((message) => logs.push(message));
 
-      await session.start();
+      await session.begin();
+      await vi.advanceTimersByTimeAsync(5000);
       expect(logs).toHaveLength(1);
 
       await vi.advanceTimersByTimeAsync(50_000);
@@ -214,10 +258,10 @@ describe("createEvidenceSession", () => {
 
     it("stops polling after stop()", async () => {
       mocks.gitCollect.mockResolvedValue([]);
-      mocks.revertCheck.mockResolvedValue(null);
+      mocks.revertCheck.mockResolvedValue([]);
       const session = makeSession();
 
-      await session.start();
+      await session.begin();
       await session.stop();
       const calls = mocks.gitCollect.mock.calls.length;
       await vi.advanceTimersByTimeAsync(15_000);
@@ -225,14 +269,14 @@ describe("createEvidenceSession", () => {
       expect(mocks.watcherStop).toHaveBeenCalledTimes(1);
     });
 
-    it("polls again when started after stop() (a paused stop, then resume)", async () => {
+    it("polls again when the next turn begins after stop()", async () => {
       mocks.gitCollect.mockResolvedValue([]);
-      mocks.revertCheck.mockResolvedValue(null);
+      mocks.revertCheck.mockResolvedValue([]);
       const session = makeSession();
 
-      await session.start();
+      await session.begin();
       await session.stop();
-      await session.start();
+      await session.begin();
       const calls = mocks.gitCollect.mock.calls.length;
       await vi.advanceTimersByTimeAsync(5000);
       expect(mocks.gitCollect.mock.calls.length).toBe(calls + 1);
@@ -240,25 +284,35 @@ describe("createEvidenceSession", () => {
       await session.stop();
     });
 
-    it("starts no watcher or poll when stopped during the initial collect", async () => {
+    it("starts no second pass while one is still running", async () => {
+      mocks.revertCheck.mockResolvedValue([]);
+      const session = makeSession();
+      await session.begin();
       let release: (facts: EvidenceFact[]) => void = () => {};
-      mocks.gitCollect.mockImplementationOnce(
-        () =>
-          new Promise<EvidenceFact[]>((resolve) => {
-            release = resolve;
-          }),
-      );
+      mocks.gitCollect.mockImplementationOnce(() => new Promise((resolve) => (release = resolve)));
       mocks.gitCollect.mockResolvedValue([]);
-      mocks.revertCheck.mockResolvedValue(null);
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(mocks.gitCollect).toHaveBeenCalledTimes(1);
+      release([]);
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(mocks.gitCollect).toHaveBeenCalledTimes(2);
+      await session.stop();
+    });
+
+    it("starts no watcher or poll when stopped during the first pass", async () => {
+      let release: () => void = () => {};
+      mocks.gitBaseline.mockImplementationOnce(() => new Promise((resolve) => (release = resolve)));
+      mocks.gitCollect.mockResolvedValue([]);
+      mocks.revertCheck.mockResolvedValue([]);
       const session = makeSession();
 
-      const starting = session.start();
+      const starting = session.begin();
       await session.stop();
-      release([]);
+      release();
       await starting;
       await vi.advanceTimersByTimeAsync(15_000);
       expect(mocks.watcherStart).not.toHaveBeenCalled();
-      expect(mocks.gitCollect).toHaveBeenCalledTimes(1);
+      expect(mocks.gitCollect).not.toHaveBeenCalled();
     });
   });
 });

@@ -31,12 +31,25 @@ function createDb(): JevcodeDb {
 function addSession(
   db: JevcodeDb,
   id: string,
-  state: "running" | "paused" | "waiting_decision" | "completed" | "failed",
+  state: "starting" | "running" | "paused" | "waiting_decision" | "completed" | "failed",
   claim: string | null,
 ): void {
   db.createSession({ id, repoId: "repo_r", state });
   db.setExecutionClaim(id, claim);
 }
+
+describe("queued instructions at boot", () => {
+  it("flags one that ran although it is still stored as waiting", () => {
+    const db = createDb();
+    addSession(db, "sess_q", "completed", null);
+    db.upsertInstruction({ sessionId: "sess_q", instructionId: "i1", mode: "queue", text: "add a changelog" });
+    const later = new Date(Date.now() + 1000).toISOString();
+    db.appendAgentEvent("sess_q", { type: "agent_started", sessionId: "sess_q", prompt: "add a changelog", ts: later });
+    sweepStaleSessions(db, new Date());
+    expect(db.getInstruction("sess_q", "i1")?.status).toBe("launching");
+    db.close();
+  });
+});
 
 const NOW = Date.parse("2026-09-19T12:00:00.000Z");
 
@@ -58,6 +71,19 @@ describe("sweepStaleSessions", () => {
     ]);
     expect(db.getSession("s1")?.state).toBe("failed");
     expect(db.getSession("s1")?.executionClaimTs).toBeNull();
+    db.close();
+  });
+
+  it("fails a session that crashed in its first turn and leaves a never-started draft session alone", () => {
+    const db = createDb();
+    // The agent was launched (claim held) and the app died before the first turn was recorded.
+    addSession(db, "crashed", "starting", freshClaim());
+    // Opened and never given a task: no claim.
+    addSession(db, "draft", "starting", null);
+    const swept = sweepStaleSessions(db, new Date(NOW));
+    expect(swept).toEqual([{ sessionId: "crashed", fromState: "starting", reason: "running_at_boot" }]);
+    expect(db.getSession("crashed")).toMatchObject({ state: "failed", executionClaimTs: null });
+    expect(db.getSession("draft")?.state).toBe("starting");
     db.close();
   });
 

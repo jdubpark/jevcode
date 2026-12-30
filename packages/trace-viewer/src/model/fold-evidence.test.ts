@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { loadFixtureTrace } from "../test-support/fixture-rows.js";
 import { TraceBuilder, testMeta } from "../test-support/trace-builder.js";
 import { foldRows } from "./fold.js";
+import { describeGraphic, pickGraphic } from "./format.js";
 import type { Step, TraceSession } from "./types.js";
 
 function fold(builder: TraceBuilder, live = false): TraceSession {
@@ -72,6 +73,63 @@ describe("evidence attach", () => {
     const step = stepAt(fold(b), 2);
     expect(step).toMatchObject({ provenance: "inferred", status: "failed", headline: "pnpm test · 14/15" });
     expect(step.tests?.resultSeq).toBe(result);
+  });
+
+  it("fails a run stored with listed failures and a count of zero", () => {
+    const b = new TraceBuilder();
+    b.agent({ type: "agent_started", prompt: "p" });
+    b.agent({ type: "command_started", command: "pytest", callId: "t:1" });
+    b.agent({ type: "command_completed", command: "pytest", exitCode: -1, stdout: "", stderr: "", callId: "t:1" });
+    b.fact({ type: "test_result", runner: "pytest", command: "pytest", passed: 1, failed: 0, skipped: 0, failures: [{ file: "a.py", testName: "t", message: "x" }], sourceCallId: "t:1" });
+    expect(stepAt(fold(b), 2)).toMatchObject({ status: "failed", tests: { failed: 1 }, problems: ["tests_failed"] });
+  });
+
+  it("fails a run with no command row, or with one that lacks the exit code, by the exit code of its result", () => {
+    const b = new TraceBuilder();
+    b.agent({ type: "agent_started", prompt: "p" });
+    const alone = b.fact({ type: "test_result", runner: "vitest", command: "pnpm test", passed: 5, failed: 0, skipped: 0, failures: [], exitCode: 1 });
+    const start = b.agent({ type: "command_started", command: "pytest", callId: "t:1" });
+    b.agent({ type: "command_completed", command: "pytest", exitCode: -1, stdout: "", stderr: "", callId: "t:1" });
+    b.fact({ type: "test_result", runner: "pytest", command: "pytest", passed: 5, failed: 0, skipped: 0, failures: [], exitCode: 1, sourceCallId: "t:1" });
+    const session = fold(b);
+    for (const seq of [alone, start]) {
+      expect(stepAt(session, seq)).toMatchObject({ status: "failed", command: { exitCode: 1 }, problems: ["exit_nonzero"] });
+    }
+  });
+
+  it.each([[-1, undefined], [0, undefined], [2, 2]])("fails a run that the agent program reports as failed, with exit code %i and passing counts", (exitCode, factExit) => {
+    const b = new TraceBuilder();
+    b.agent({ type: "agent_started", prompt: "p" });
+    const start = b.agent({ type: "command_started", command: "pnpm test", callId: "t:1" });
+    b.agent({ type: "command_completed", command: "pnpm test", exitCode, commandFailed: true, stdout: "", stderr: "", callId: "t:1" });
+    b.fact({ type: "test_result", runner: "vitest", command: "pnpm test", passed: 7, failed: 0, skipped: 0, failures: [], commandFailed: true, exitCode: factExit, sourceCallId: "t:1" });
+    const other = b.agent({ type: "command_completed", command: "make", exitCode, commandFailed: true, stdout: "", stderr: "", callId: "t:2" });
+    const session = fold(b);
+    expect(stepAt(session, start)).toMatchObject({ status: "failed", tests: { passed: 7 }, problems: ["exit_nonzero"] });
+    expect(stepAt(session, other)).toMatchObject({ status: "failed", problems: ["exit_nonzero"] });
+    expect(describeGraphic(pickGraphic(stepAt(session, start), session)!)).toBe("7 passed, 0 failed, but the run failed");
+  });
+
+  it("says that a run failed before it reported any test, and takes it for the last word on a pass", () => {
+    const b = new TraceBuilder();
+    b.agent({ type: "agent_started", prompt: "p" });
+    const run = (passed: number, exitCode: number) => {
+      const start = b.agent({ type: "command_started", command: "pnpm test" });
+      b.agent({ type: "command_completed", command: "pnpm test", exitCode, stdout: "", stderr: "" });
+      b.fact({ type: "test_result", runner: "vitest", command: "pnpm test", passed, failed: 0, skipped: 0, failures: [], exitCode });
+      return start;
+    };
+    run(7, 0);
+    const stopped = run(0, 1);
+    b.agent({ type: "agent_message", role: "assistant", text: "All tests pass." });
+    b.agent({ type: "agent_completed" });
+    const session = fold(b);
+    const step = stepAt(session, stopped);
+    expect(step).toMatchObject({ status: "failed", headline: "pnpm test · failed before it reported any test", problems: ["exit_nonzero"] });
+    expect(step.tests).toBeUndefined();
+    expect(describeGraphic(pickGraphic(step, session)!)).toBe("failed before it reported any test");
+    expect(session.findings.map((finding) => finding.ruleId)).toEqual(["claim_contradicted"]);
+    expect(session.gaps).toEqual([]);
   });
 
   it("keeps at most 20 failures and makes a check command a check", () => {

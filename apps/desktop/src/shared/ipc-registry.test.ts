@@ -8,8 +8,9 @@ describe("ipc channel registry", () => {
     expect(parseToMain("repo:open", { path: "/work/repo" })).toEqual({
       path: "/work/repo",
     });
-    expect(parseToMain("session:start", { repoId: "r1", prompt: "hi" })).toEqual({
+    expect(parseToMain("session:start", { repoId: "r1", sessionId: "s1", prompt: "hi" })).toEqual({
       repoId: "r1",
+      sessionId: "s1",
       prompt: "hi",
     });
     expect(
@@ -30,7 +31,7 @@ describe("ipc channel registry", () => {
     expect(() => parseToMain("repo:open", {})).toThrowError(IpcError);
     expect(() => parseToMain("repo:open", { path: "" })).toThrowError(IpcError);
     try {
-      parseToMain("session:start", { repoId: "r1" });
+      parseToMain("session:start", { repoId: "r1", prompt: "hi" });
     } catch (error) {
       expect(error).toMatchObject({ code: "INVALID_PAYLOAD" });
     }
@@ -87,12 +88,14 @@ describe("ipc channel registry", () => {
   it("carries model and approvalMode through the session:start override", () => {
     const payload = parseToMain("session:start", {
       repoId: "r1",
+      sessionId: "s1",
       prompt: "hi",
       model: "gpt-5",
       approvalMode: "on-failure",
     });
     expect(payload).toEqual({
       repoId: "r1",
+      sessionId: "s1",
       prompt: "hi",
       model: "gpt-5",
       approvalMode: "on-failure",
@@ -100,6 +103,7 @@ describe("ipc channel registry", () => {
     expect(() =>
       parseToMain("session:start", {
         repoId: "r1",
+        sessionId: "s1",
         prompt: "hi",
         approvalMode: "always",
       }),

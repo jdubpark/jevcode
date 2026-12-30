@@ -6,8 +6,10 @@ import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import { collectRepository } from "./collect.js";
 import { readActivity } from "./activity.js";
+import { verifyClaims } from "./jev.js";
 import { renderBrief, validateBrief, type Brief } from "./report.js";
-import { readCheckpoint, saveCheckpoint, previousContext, resolveStateDirectory } from "./state.js";
+import { changesSince, checkpointOf, readCheckpoint, saveCheckpoint, previousContext, resolveStateDirectory } from "./state.js";
+import { isSecretName } from "@jevcode/codebase-map";
 import { isSecretPath } from "@jevcode/evidence-engine/redactor";
 import { OPENCODE_CONFIG, READ_RULES, parseOpenCodeEvents, resolveOpenCodeCommand, runCodex, runOpenCode } from "./runner.js";
 
@@ -144,6 +146,58 @@ describe("repository briefing boundary", () => {
     expect(malformed.omitted).toBe(4);
   });
 
+  it("redacts environment lines an agent read, whatever tool printed them", async () => {
+    const root = await fixture();
+    const log = path.join(root, "activity.jsonl");
+    const value = "Zx9mQ7planted";
+    const result = (text: string) => JSON.stringify({ type: "user", message: { role: "user", content: [{ type: "tool_result", content: text }] } });
+    await writeFile(log, [
+      result(`DB_PASSWORD=${value} first line`), result(`     1\tSTRIPE_KEY=${value}`), result(`1→STRIPE_KEY=${value}`), result(`.env:1:STRIPE_KEY=${value}`),
+      JSON.stringify({ type: "item.completed", item: { type: "command_execution", command: `STRIPE_KEY='${value} x' npm start`, exit_code: 0, aggregated_output: `password: ${value}` } }),
+    ].join("\n"));
+    const activity = await readActivity(log, "activity:1");
+    expect(activity.records).toHaveLength(5);
+    expect(JSON.stringify(activity)).not.toContain(value);
+  });
+
+  it("hides a value whose key is on an earlier line of a log or of a cited file", async () => {
+    const root = await fixture();
+    const log = path.join(root, "log.txt");
+    await writeFile(log, "$ cat config.yaml\npassword: |\n  Zx9mQ7planted\n  second\nretries: 3\n");
+    expect((await readActivity(log, "activity:01")).records.map(({ line, text }) => [line, text])).toEqual([
+      [1, "$ cat config.yaml"], [2, "password: |"], [3, "[REDACTED:password]"], [5, "retries: 3"],
+    ]);
+
+    await writeFile(path.join(root, "src/config.yaml"), [
+      "tls: |", "  -----BEGIN PRIVATE KEY-----", "  Zx9mQ7planted", "  -----END PRIVATE KEY-----", "password: >", "  one", "  two", "  Zx9mQ7planted", "  four", "retries: 3", "",
+    ].join("\n"));
+    const context = await collectRepository({ repo: root });
+    const claim = { text: "The service retries three times.", citations: [{ source: "src/config.yaml", line: 10 }] };
+    const sent: unknown[] = [];
+    await verifyClaims({ systemOne: async (request) => { sent.push(request.state); return { answers: {} }; } }, { ...report(), review: [], architecture: [claim] }, context).catch(() => {});
+    expect(JSON.stringify(sent)).toContain('"excerpt":"[REDACTED:password] [REDACTED:password] retries: 3"');
+  });
+
+  it("takes nothing in a configuration file for code, wherever its text goes", async () => {
+    const root = await fixture();
+    await writeFile(path.join(root, "src/settings.toml"), "retries = 3\n");
+    await exec("git", ["-C", root, "add", "."]);
+    const secrets = "db_password = true!Zx9mQ7planted\napi_token = get(planted)\n";
+    await writeFile(path.join(root, "src/settings.toml"), `retries = 3\n${secrets}`);
+    await writeFile(path.join(root, "src/config.yaml"), secrets.replaceAll(" =", ":"));
+    const context = await collectRepository({ repo: root });
+    expect(context.patches.map((patch) => patch.path)).toEqual(expect.arrayContaining(["src/settings.toml", "src/config.yaml"]));
+    const claim = { text: "The database needs a password.", citations: [{ source: "src/config.yaml", line: 1 }] };
+    const sent: unknown[] = [];
+    const brief = { ...report(), review: [], architecture: [claim] };
+    await verifyClaims({ systemOne: async (request) => { sent.push(request.state); return { answers: {} }; } }, brief, context).catch(() => {});
+    const { snapshot } = await checkpointOf(context, brief);
+    for (const text of [JSON.stringify(context.patches), JSON.stringify(sent), JSON.stringify(snapshot)]) {
+      expect(text).toContain("db_password");
+      expect(text).not.toContain("planted");
+    }
+  });
+
   it("validates real source lines, rejects stale and fabricated evidence, and isolates durable state by checkout", async () => {
     const root = await fixture();
     const context = await collectRepository({ repo: root });
@@ -152,6 +206,11 @@ describe("repository briefing boundary", () => {
     const valid = await validateBrief(withSecret, context);
     expect(valid.summary).not.toContain("must-not-appear");
     expect(renderBrief(valid, context)).toContain("Review first");
+    // A backslash from the writer must not cancel the escape in front of its own markup.
+    const hostile = { ...valid, summary: String.raw`\<img src="https://host.invalid/p.png" alt=\> \[open\](https://host.invalid) \\<b>` };
+    const markup = [...renderBrief(hostile, context).split("\n")[0]!.matchAll(/(\\*)[<>[\]]/g)];
+    expect(markup).toHaveLength(6);
+    for (const [, slashes] of markup) expect(slashes!.length % 2).toBe(1);
     const invalid = report();
     invalid.architecture[0]!.citations[0]!.line = 900;
     await expect(validateBrief(invalid, context)).rejects.toThrow("unavailable source");
@@ -160,18 +219,19 @@ describe("repository briefing boundary", () => {
     await symlink(root, path.join(state, "alias-to-source"));
     await expect(resolveStateDirectory(path.join(state, "alias-to-source/checkpoints"), root)).rejects.toThrow("outside the target");
     await rm(path.join(state, "alias-to-source"));
-    await saveCheckpoint(state, context, valid);
-    const saved = await readCheckpoint(state, root);
-    expect(saved?.brief.summary).toBe(valid.summary);
+    await saveCheckpoint(state, root, () => checkpointOf(context, valid));
+    const saved = (await readCheckpoint(state, root))!;
+    expect(saved.brief.summary).toBe(valid.summary);
     expect(await readCheckpoint(state, root + "-different-worktree")).toBeNull();
     await writeFile(path.join(root, "src/auth/policy.ts"), "export const allowed = () => true;\n");
     await expect(validateBrief(report(), context)).rejects.toThrow("Source changed");
-    const next = await collectRepository({ repo: root });
-    expect(previousContext(saved, next)).toMatchObject({ changedSinceBrief: ["src/auth/policy.ts"] });
+    const since = await changesSince(saved, root);
+    expect(previousContext(saved, since)).toMatchObject({ changedSinceBrief: ["src/auth/policy.ts"] });
     // A previous run's removal disclosure is not handed back as an open question.
-    const noted = { ...saved!, brief: { ...saved!.brief, unknowns: ["Is caching intended?", "2 generated entries were removed from changes because the cited evidence did not support them."] } };
-    expect(previousContext(noted, next)).toMatchObject({ unknowns: ["Is caching intended?"] });
-    expect(await readdir(state)).toHaveLength(1);
+    const noted = { ...saved, brief: { ...saved.brief, unknowns: ["Is caching intended?", "2 generated entries were removed from changes because the cited evidence did not support them."] } };
+    expect(previousContext(noted, since)).toMatchObject({ unknowns: ["Is caching intended?"] });
+    // The checkpoint, its readable copy and the pointer for other worktrees; no temporary file stays behind.
+    expect((await readdir(state)).map((file) => file.replace(/^[0-9a-f]{40}/, "")).filter((file) => file !== ".json.lock").sort()).toEqual([".family.json", ".json", ".md"]);
   });
 
   it("honors an explicit commit base and rejects changes outside the final report's citations", async () => {
@@ -317,6 +377,7 @@ process.stdin.on('end', () => {
     expect(permission).toMatchObject({ "*": "deny", glob: "allow", read: { "*": "allow", "*/.env*": "deny", "*.pem": "deny" } });
     expect(permission.bash ?? permission.edit ?? permission.webfetch).toBeUndefined();
     expect(call.env.config.mcp).toEqual({});
+    expect(call.env.config.agent.title).toEqual({ disable: true });
     // The per-run config home and session database are removed afterwards.
     await expect(readdir(path.dirname(call.env.XDG_CONFIG_HOME))).rejects.toThrow();
   });
@@ -403,18 +464,169 @@ process.stdin.on('end', () => {
     expect(envelope).not.toHaveProperty("usage");
   });
 
-  it("denies exactly the secret paths Jevcode excludes, and grep entirely", () => {
-    // OpenCode semantics: "*" matches any run of characters including "/", and the last matching rule wins.
-    const decide = (file: string) => Object.entries(READ_RULES).filter(([pattern]) => new RegExp(`^${pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".")}$`).test(file)).at(-1)?.[1];
+  /** OpenCode semantics: "*" matches any run of characters including "/", and the last matching rule wins. */
+  const decide = (file: string, rules: Record<string, string> = READ_RULES) => Object.entries(rules).filter(([pattern]) => new RegExp(`^${pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".")}$`).test(file)).at(-1)?.[1];
+
+  it("denies exactly the secret paths evidence collection excludes, and grep entirely", () => {
     const samples = [".env", "config/.env.local", ".env.example", "deploy/server.pem", "certs/tls.key", "id_rsa", "id_rsa.pub", "home/.ssh/id_ed25519", "home/.ssh/id_ed25519.pub", "keys/store.jks", "a/b.p12", ".npmrc", "a/.netrc", "aws/credentials",
+      "home/.git-credentials", "web/.htpasswd", "gcp/credentials.json", "service-account.json", "gcp/service-account-prod.json", "infra/terraform.tfvars", "AuthKey_ABC.p8", "backup.gpg", "private.asc", ".ENV", "deploy/SERVER.PEM",
       "src/index.ts", "README.md", "docs/credentials.md", "src/env.ts", "keys/public.pem.txt"];
     for (const file of samples) {
-      for (const candidate of [file, `/work/repo/${file}`]) expect([candidate, decide(candidate)]).toEqual([candidate, isSecretPath(file) ? "deny" : "allow"]);
+      for (const candidate of [file, `/work/repo/${file}`]) expect([candidate, decide(candidate)]).toEqual([candidate, isSecretPath(file) || isSecretName(file) ? "deny" : "allow"]);
     }
     const permission = OPENCODE_CONFIG.agent["jevcode-brief"].permission as Record<string, unknown>;
     expect(permission.grep).toBeUndefined();
     expect(permission["*"]).toBe("deny");
   });
+
+  it("denies links that lead out of the checkout or to a secret file, and no other link", async () => {
+    const root = await fixture();
+    const outside = await mkdtemp(path.join(tmpdir(), "jevcode-outside-"));
+    temporary.push(outside);
+    await writeFile(path.join(outside, "private.txt"), "outside\n");
+    await writeFile(path.join(root, ".env"), "NAME=value\n");
+    await symlink(path.join(outside, "private.txt"), path.join(root, "notes.md"));
+    await exec("git", ["-C", root, "add", "notes.md"]);
+    await symlink(outside, path.join(root, "src/ext"));
+    await symlink(path.join(outside, "later.txt"), path.join(root, "42"));
+    await symlink(".env", path.join(root, "settings.txt"));
+    await symlink("README.md", path.join(root, "guide.md"));
+    const record = await fakeOpenCode({ "meta/muse-spark-1.3#high": "{\"finished\":true}" });
+    await runOpenCode({ repo: root, prompt: "inspect", model: "meta/muse-spark-1.3", variant: "high" });
+    const { config } = JSON.parse((await readFile(record, "utf8")).trim()).env;
+    for (const read of [config.permission.read, config.agent["jevcode-brief"].permission.read]) {
+      const decisions = ["notes.md", "src/ext/private.txt", "42", "settings.txt", "guide.md", "src/auth/policy.ts"].map((file) => [file, decide(file, read), decide(path.join(root, file), read)]);
+      expect(decisions).toEqual([
+        ["notes.md", "deny", "deny"], ["src/ext/private.txt", "deny", "deny"], ["42", "deny", "deny"], ["settings.txt", "deny", "deny"],
+        ["guide.md", "allow", "allow"], ["src/auth/policy.ts", "allow", "allow"],
+      ]);
+    }
+  });
+
+  it("counts the scan for links toward the time limit, and stops it when cancelled", async () => {
+    const root = await fixture();
+    const record = await fakeOpenCode({ "meta/muse-spark-1.3#high": "{\"finished\":true}" });
+    // A checkout whose files take three seconds to list.
+    await writeFile(path.join(path.dirname(record), "bin/git"), `#!/bin/sh\ncase "$*" in *ls-files*) exec sleep 3;; esac\nPATH='${originalPath ?? ""}' exec git "$@"\n`, { mode: 0o700 });
+    const attempt = { repo: root, prompt: "inspect", model: "meta/muse-spark-1.3", variant: "high" };
+    const started = Date.now();
+    await expect(runOpenCode({ ...attempt, timeoutMs: 200 })).rejects.toThrow("Briefing timed out");
+    await expect(runOpenCode({ ...attempt, signal: AbortSignal.timeout(200) })).rejects.toThrow("Briefing cancelled");
+    expect(Date.now() - started).toBeLessThan(3000);
+    await expect(readFile(record, "utf8")).rejects.toThrow();
+  }, 15_000);
+
+  it("stops the writer when auto is terminated, and records what it had used", async () => {
+    const root = await fixture();
+    await writeFile(path.join(root, "src/auth/policy.ts"), "export const allowed = () => true;\n");
+    const outside = await mkdtemp(path.join(tmpdir(), "jevcode-cancel-"));
+    temporary.push(outside);
+    const state = path.join(outside, "state");
+    const pidFile = path.join(outside, "writer.pid");
+    for (const dir of ["bin", "tmp", "config"]) await mkdir(path.join(outside, dir));
+    await writeFile(path.join(outside, "bin/opencode"), `#!/usr/bin/env node
+if (process.argv.includes('--version')) { console.log('opencode v2.5.1'); process.exit(0); }
+console.log(JSON.stringify({ type: 'step_finish', part: { tokens: { input: 700, output: 30 } } }));
+require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+process.stdin.resume();
+setInterval(() => {}, 1000);
+`, { mode: 0o700 });
+    const env = { ...process.env, PATH: `${path.join(outside, "bin")}${path.delimiter}${originalPath ?? ""}`, TMPDIR: path.join(outside, "tmp"), XDG_CONFIG_HOME: path.join(outside, "config"), JEV_API_KEY: "", TYPESAFE_API_KEY: "" };
+    const cli = new URL("../dist/cli.js", import.meta.url).pathname;
+    const running = exec(process.execPath, [cli, "auto", "--trigger", "host", "--repo", root, "--state-dir", state, "--no-verify"], { env });
+    const settled = running.then(() => null, (error: { stdout: string }) => error);
+    let pid = 0;
+    for (let attempt = 0; attempt < 400 && pid === 0; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      pid = Number(await readFile(pidFile, "utf8").catch(() => "0"));
+    }
+    running.child.kill("SIGTERM");
+    expect((await settled)?.stdout).toContain("failed: Briefing cancelled");
+    expect(() => process.kill(pid, 0)).toThrow();
+    expect(await readdir(path.join(outside, "tmp"))).toEqual([]);
+    const ledger = (await readFile(path.join(state, (await readdir(state)).find((file) => file.endsWith(".ledger.jsonl"))!), "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+    expect(ledger.at(-1)).toMatchObject({ kind: "run", ok: false, attempts: 1, writer: "muse", writerUsage: { input: 700, output: 30 } });
+  }, 30_000);
+
+  it.runIf(process.platform === "darwin")("leaves a checkout to a run that is suspended, and ends the writer with a run that is killed", async () => {
+    const root = await fixture();
+    await writeFile(path.join(root, "src/auth/policy.ts"), "export const allowed = () => true;\n");
+    const outside = await mkdtemp(path.join(tmpdir(), "jevcode-owner-"));
+    temporary.push(outside);
+    const [state, writers, go] = ["state", "writers", "go"].map((name) => path.join(outside, name)) as [string, string, string];
+    for (const dir of ["bin", "config"]) await mkdir(path.join(outside, dir));
+    // Notes that it started, and answers once the test says so.
+    await writeFile(path.join(outside, "bin/opencode"), `#!/usr/bin/env node
+if (process.argv.includes('--version')) { console.log('opencode v2.5.1'); process.exit(0); }
+const fs = require('node:fs');
+fs.appendFileSync(${JSON.stringify(writers)}, process.pid + '\\n');
+process.on('SIGTERM', () => {});
+setInterval(() => {
+  if (!fs.existsSync(${JSON.stringify(go)})) return;
+  console.log(JSON.stringify({ type: 'text', part: { text: ${JSON.stringify(JSON.stringify(report()))} } }));
+  process.exit(0);
+}, 20);
+`, { mode: 0o700 });
+    const env = { ...process.env, PATH: `${path.join(outside, "bin")}${path.delimiter}${originalPath ?? ""}`, XDG_CONFIG_HOME: path.join(outside, "config"), JEV_API_KEY: "", TYPESAFE_API_KEY: "" };
+    const cli = new URL("../dist/cli.js", import.meta.url).pathname;
+    const start = () => {
+      const running = exec(process.execPath, [cli, "auto", "--trigger", "host", "--repo", root, "--state-dir", state, "--no-verify"], { env });
+      return { child: running.child, output: running.then(({ stdout }) => stdout, (error: { stdout: string }) => error.stdout) };
+    };
+    const until = async (condition: () => Promise<boolean>) => {
+      for (let attempt = 0; attempt < 400; attempt += 1) {
+        if (await condition()) return;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      throw new Error("The awaited state did not come.");
+    };
+    const started = async () => (await readFile(writers, "utf8").catch(() => "")).split("\n").filter(Boolean).map(Number);
+
+    const both = [start(), start()];
+    const loser = await Promise.race(both.map(async (run, index) => { await run.output; return index; }));
+    expect(await both[loser]!.output).toContain("coalesced: another automatic brief is running");
+    const owner = both[1 - loser]!;
+    await until(async () => (await started()).length === 1);
+    owner.child.kill("SIGSTOP");
+    // What the file says is no longer a claim. A lease would have ended by now.
+    for (const file of (await readdir(state)).filter((name) => name.endsWith(".auto.lock"))) {
+      await writeFile(path.join(state, file), JSON.stringify({ pid: owner.child.pid, token: "expired", expiresAt: 1 }));
+    }
+    expect(await start().output).toContain("coalesced: another automatic brief is running");
+    owner.child.kill("SIGCONT");
+    await writeFile(go, "");
+    expect(await owner.output).toContain("run: full brief written by muse");
+    expect(await started()).toHaveLength(1);
+
+    await rm(go);
+    await writeFile(path.join(root, "src/auth/policy.ts"), "export const allowed = () => null;\n");
+    await rm(path.join(state, (await readdir(state)).find((name) => /^[0-9a-f]{40}\.json$/.test(name))!));
+    const killed = start();
+    await until(async () => (await started()).length === 2);
+    killed.child.kill("SIGKILL");
+    const orphan = (await started())[1]!;
+    await until(async () => { try { process.kill(orphan, 0); return false; } catch { return true; } });
+    await writeFile(go, "");
+    expect(await start().output).toContain("run: full brief written by muse");
+  }, 60_000);
+
+  it("opens status and show with the warning when briefs keep failing, also for invalid settings", async () => {
+    const root = await fixture();
+    const outside = await mkdtemp(path.join(tmpdir(), "jevcode-health-"));
+    temporary.push(outside);
+    const state = path.join(outside, "state");
+    await mkdir(path.join(outside, "jevcode"));
+    const settings = path.join(outside, "jevcode/auto.json");
+    await writeFile(settings, "{ not json");
+    const cli = new URL("../dist/cli.js", import.meta.url).pathname;
+    const jevcode = (...args: string[]) => exec(process.execPath, [cli, ...args, "--repo", root, "--state-dir", state], { env: { ...process.env, XDG_CONFIG_HOME: outside, JEV_API_KEY: "", TYPESAFE_API_KEY: "" } }).catch((error: { stdout: string; stderr: string }) => error);
+    for (let run = 0; run < 3; run += 1) expect((await jevcode("auto")).stderr).toContain(`Invalid Jevcode auto configuration in ${settings}`);
+    await rm(settings);
+    expect((await jevcode("status")).stdout).toMatch(/^Automatic briefs are failing: 3 runs in a row[^\n]*\nLast error: Invalid Jevcode auto configuration/);
+    const shown = await jevcode("show");
+    expect(shown.stdout).toMatch(/^Automatic briefs are failing: 3 runs in a row/);
+    expect(shown.stderr).toContain("No generated brief exists");
+  }, 30_000);
 
   it("falls back from Muse to DeepSeek through the CLI and records the writer that succeeded", async () => {
     const root = await fixture();

@@ -32,8 +32,10 @@ DeepSeek alone; `--runner codex` keeps the original Codex runner (`exec`,
 `--ignore-user-config`, `--ephemeral`, `--sandbox read-only`, `--output-schema`).
 `--model` and `--variant` override the selected runner's model. The model time
 limit is 600 seconds, configurable with `--timeout`; schema repairs, fallback
-writers and evidence repairs share that budget. Cancellation and timeout
-terminate the process group. Raw agent transcripts are not printed.
+writers and evidence repairs share that budget, and so does the scan for links
+before each OpenCode attempt. Cancellation, timeout and the end of the `jevcode`
+process, also when it is killed, terminate the writer's process group. Raw agent
+transcripts are not printed.
 
 `--base` is an exact commit-to-working-tree comparison. Resolve a merge base
 yourself if that is the desired scope. The default is HEAD: only uncommitted
@@ -132,8 +134,8 @@ to `auto.log` in the state directory. Each run takes the cheapest exit
 available:
 
 1. Skip with no model call when HEAD, `git status` and the size and mtime of
-   dirty paths match the last check, and the session transcript grew by less
-   than 2 KiB since then. Small turns add up across checks.
+   dirty paths match the last check, no other brief was stored since, and the
+   session transcript grew by less than 2 KiB. Small turns add up across checks.
 2. Skip with no model call when the source matches the last brief, the last
    brief is younger than the debounce window and the change is small, or the
    previous automatic run failed within that window. A run that failed because
@@ -153,16 +155,47 @@ available:
    the excerpt they used to cite comes along as text. Other sections are
    carried forward verbatim, fresh open questions join the carried ones, and
    the claim check covers the merged brief. The checkout is polled every 15
-   seconds while the writer runs, and the writer is stopped as soon as it
-   moves, since its brief would fail the freshness check anyway.
+   seconds while the writer runs. When something moved, the freshness check runs,
+   and the writer is stopped only when HEAD, the collected source or another
+   source path that differs from the base changed. That includes a path that the
+   scan leaves out, such as a file over 1 MiB, a binary file, a link or a
+   submodule. The kind and the executable bit of a
+   changed file count as Git sees them. Staging files, a database or a lockfile
+   does not stop it. The same check runs once more after the claim check, when the
+   stored brief is locked and nothing is left to do but write it. A run that was
+   cancelled, or that lost its lock, saves nothing.
+
+The configured base moves with every push, pull or rebase. That alone does not
+force a run: the debounce and the gate decide as usual, and the ledger says that
+the comparison base moved. When the gate then chooses an update, the change list
+and the diagrams are always revised, because they described changes against the
+old base. An older brief that does not name its base is treated the same way. Only
+an explicit `--base` forces a full rebuild, when the brief has another base or
+does not name one.
+
+A checkout without a brief starts from the newest brief of another worktree of
+the same repository, found through their shared Git directory
+(`<hash>.family.json` in the state directory). Only the files that differ are
+weighed. When the decision is a skip, that brief is saved for the new worktree,
+after the same last check as a new brief, with links into it and a coverage note
+that names the original checkout, so `jevcode show` works.
+When fewer than 80% of the files are identical, or when `--base` asks for another
+base, the checkout gets a full brief of its own.
 
 One run per checkout holds a lock. The lock file is linked into place fully
-written and records its owner's PID and the owner's own expiry, refreshed at
-each pass (the writer timeout plus five minutes); a lock whose owner is gone,
-that expired, or that is unreadable is reclaimed, since PIDs are reused after a
-crash or reboot. A trigger that arrives meanwhile leaves a marker, and the
-active run re-checks once before it exits, without the debounce. A marker left
-during that re-check stays for the next run. A missing transcript counts as no
+written and records its owner's PID and an expiry five minutes ahead, which the
+owner renews every minute while it works; a lock whose owner is gone, that
+expired, or that is unreadable is reclaimed, since PIDs are reused after a
+crash or reboot. Only one of the runs that find a stale lock can replace it, and
+a run that cannot renew its lock stops and saves nothing. A trigger that arrives
+meanwhile leaves a marker, and the
+active run re-checks once before it exits, without the debounce. The marker
+(`<hash>.pending.<id>` in the state directory, readable by its owner only) holds
+the session, the paths of its transcripts and its stdin activity after redaction,
+with a hash and a size for each line. A later stop of the same session replaces it.
+The re-check weighs the activity of all waiting sessions together with its own, up
+to the limit of five logs. The other markers, and any left during that re-check,
+stay for the next run. A missing transcript counts as no
 activity. Writer processes run
 with `JEVCODE_BRIEFING=1`; `auto` and the hook do nothing when it is set, so a
 briefing run never starts another.
@@ -183,11 +216,26 @@ exclude rules are used. Every field is optional:
 
 `base` is `merge-base` (the merge base with the upstream default branch, or HEAD on
 the default branch itself), `head` (uncommitted work only), or a revision.
-`jevcode show` prints the latest brief. `jevcode status` prints global settings,
-tuning and recent decisions, plus whether the API key is visible; it does not
-report per-repository state. Neither command calls a model. Both read the session
-transcript's tail, not its beginning, so a long live session contributes its
-recent activity.
+`jevcode show` prints the latest brief below one line that says how old it is and
+how many source files changed since. Changes outside the scan count as well. When a
+brief has no record of what such a file held, because an older version wrote it or
+its base commit is gone, the line says that the file may have changed. Both come from one file that is replaced in
+one step, so a brief is never shown with the age of another one. `jevcode status` prints global settings,
+tuning and recent decisions, the writer tokens of all checkouts in the last day
+and week, and whether the API key is visible. Neither command calls a model.
+
+Hook runs have no terminal, so failures would otherwise stay in `auto.log`. Each
+automatic run updates `health.json` in the state directory: `failures` (runs that
+failed in a row, counted over all checkouts), `since`, `lastError` and
+`lastSuccess`. From three failures in a row, `jevcode show` and `jevcode status`
+start with a warning and the last error. One successful brief clears it. Skips, a
+checkout that moved during the run and a cancelled run do not count. A wrapper
+that starts the hook can read this file to show the same warning. Runs in
+different checkouts take turns to update it (`health.json.lock`), so each failure
+counts.
+
+Automatic runs read the session transcript's tail, not its beginning, so a long
+live session contributes its recent activity.
 
 ## Host integration
 
@@ -203,20 +251,25 @@ jevcode auto --trigger host --format json --activity-stdin --session <id> \
 Stdin carries that session's bounded recorded chat
 as JSONL; a host usually sends a sliding window, so new activity is measured
 after the last record seen at the previous check and at the previous brief.
-`--base` fixes the comparison commit; a checkpoint built over another base is
-rebuilt rather than returned. The output is one JSON object: `decision`
+`--base` fixes the comparison commit; a checkpoint built over another base, or one
+that does not name its base, is rebuilt and never returned. The output is one JSON object: `decision`
 (`action`, `reason`, `judge`, `worthwhile`, `scope`) plus the current brief
 envelope (`repo`, `head`, `base`, `generatedAt`, `fingerprint`, `brief`,
-`evidence`, `coverage`), or `brief: null` when none exists yet. A skipped run
+`evidence`, `coverage`), or `brief: null` when none exists for that base. A skipped run
 returns the existing brief; `generatedAt` says which snapshot it describes.
 The exit code is non-zero only when a refresh was attempted and failed.
+SIGINT and SIGTERM stop the writer and its process group, release the lock and
+record a cancelled run, which does not count as a failure.
 Pass `--report-usage` to opt in to a top-level `usage` object on a `run` decision; Jevcode reports token totals only when the writer's billed calls are attributable to one provider/model, and omits usage after fallback across models or when token figures are unavailable.
 
 ## Self-correction
 
 Every automatic decision, every run (automatic or manual) and every piece of
 feedback is appended to a per-checkout ledger with its signals, Jev
-probabilities, writer, token usage, repairs, churn and removed claims. Churn
+probabilities, writer, token usage, repairs, churn and removed claims. Attempts
+and token usage cover every writer that was tried, also when the run failed,
+timed out or was stopped; steps that OpenCode had not finished are not reported
+and not counted. Churn
 is the share of revised sections whose wording materially changed; an update
 is measured only over the sections it was asked to revise.
 
@@ -255,11 +308,14 @@ Check the provider's terms for how submitted content may be retained or used.
 The writer receives the prompt packet (source excerpts, diffs, component map,
 redacted agent activity and the previous brief) and can read any file in the
 checkout whose name Jevcode does not treat as secret (`.env*`, `*.pem`,
-`*.key`, private SSH keys, keystores, `.npmrc`, `.netrc`, `.pgpass`,
-`.pypirc`, `credentials`). Secrets inside other files are not filtered from
-what the writer reads. Jev receives the gate state (changed paths, component
+`*.key`, `*.p8`, `*.asc`, `*.gpg`, `*.tfvars`, SSH keys, keystores, `.npmrc`,
+`.netrc`, `.pgpass`, `.pypirc`, `.htpasswd`, `.git-credentials`, `credentials`,
+`credentials.json`, `service-account*.json`). Secrets inside other files are not
+filtered from what the writer reads. Jev receives the gate state (changed paths, component
 counts, recent activity excerpts and the previous brief's headlines) and the
-claim excerpts. Redaction is pattern-based. If no checkout content should leave
+claim excerpts. Redaction is pattern-based: it covers the shapes and key names listed under
+"Redaction details" in `docs/security.md`, in YAML, JSON, source, commands and environment lines that a
+tool printed with line numbers. If no checkout content should leave
 the machine under those terms, disable automatic briefs globally with
 `"enabled": false`; do not run a manual brief on content that must stay on-device.
 
@@ -311,7 +367,13 @@ database (`OPENCODE_DB`), plus `OPENCODE_PURE`, `OPENCODE_DISABLE_PROJECT_CONFIG
 directories are deleted after the run. Provider credentials stay under
 `XDG_DATA_HOME`, which is not changed. The single agent denies every
 permission, then allows `read` and `glob`. Read rules deny the same secret
-file names that evidence collection excludes (`isSecretPath`). `grep` is
+file names that evidence collection excludes (`isSecretPath` and `isSecretName`),
+in lower case and in capitals. OpenCode checks the path a model asks for, not
+where a link leads, so each run also denies every link in the checkout that ends
+outside it or at a secret file. Links that Git ignores, links created during the
+run and a mixed-case spelling on a case-insensitive disk are not covered.
+OpenCode's title agent is disabled, because it would send the whole assignment a
+second time. `grep` is
 denied: OpenCode checks it against the search pattern rather than the file
 and searches hidden files, so it could return lines from secret files.
 Denied tools are never offered to the model, and an MCP-free config means no
@@ -325,25 +387,35 @@ lists what is available.
 
 ## State and source boundaries
 
-Successful briefs save source hashes, the generated report and cited activity/diff excerpts under
-`~/.local/state/jevcode/repo-agent/`, keyed by the real checkout path. Beside
-each checkpoint are the rendered brief (`.md`), the outcome ledger
-(`.ledger.jsonl`), tuning (`.tuning.json`), the redacted snapshot of dirty
-files the refresh gate diffs against (`.snapshot.json`) and automatic-run state
-(`.auto.json`, `.auto.lock`); detached hook runs log to `auto.log`. Worktrees
-remain separate. The next run receives changed/removed paths and unresolved
+Each successful brief is one checkpoint file, `<hash>.json`, under
+`~/.local/state/jevcode/repo-agent/`, keyed by the real checkout path. It holds the
+generated report, cited activity/diff excerpts, the hashes of the files it was
+written from, and the redacted snapshot of dirty files that the refresh gate diffs
+against. A `.snapshot.json` file is from an older version and is read only for a
+checkpoint of that version. Beside each checkpoint are a copy of the brief to open
+in an editor (`.md`, which Jevcode never reads), the outcome ledger
+(`.ledger.jsonl`), tuning (`.tuning.json`) and automatic-run state
+(`.auto.json`, `.auto.lock`); detached hook runs log to `auto.log`, and
+`health.json` covers all checkouts. Each worktree
+keeps its own state. The next run receives changed/removed paths and unresolved
 questions from that brief. This is a comparison with the last generated brief,
 not the last human review; it does not advance the Git diff base or retain old
 source text. `--no-state` disables reads and writes. `--state-dir` overrides the
 directory and must be outside the target repository. Delete that repository's
 checkpoint to reset its history. Atomic writes and a per-checkout lock prevent
-partially written or older reports replacing newer state. A stale `.lock` after
-a machine crash must be removed after confirming no run is active.
+partially written or older reports replacing newer state. On macOS the operating
+system holds the lock for as long as the run exists, also while the run is
+suspended. The `.lock` files stay behind and mean nothing by themselves. On Linux
+a `.lock` file names its owner and expiry, and the next run replaces one that a
+crash left.
 
 The collector reuses `codebase-map` and `evidence-engine` for layout, import
 resolution and redaction. JavaScript/TypeScript have static import edges;
 other languages still have components and source-based agent investigation.
-Generated, binary, secret and symlinked source are excluded from the packet.
+Generated, binary, secret and symlinked source are excluded from the packet. Git
+runs with every setting off that would let the repository start a program, as
+described under "Git settings inside a repository" in `docs/security.md`. One
+effect is that uncommitted edits inside a submodule are not reported.
 The scan caps candidates at 20,000; change and activity excerpts also have caps.
 These limits are reported rather than treated as complete coverage.
 
@@ -361,7 +433,9 @@ review assignment; the CLI is not a general-purpose hostile-code sandbox.
 The final report is schema-checked. Source references must resolve to collected
 files and actual lines, retained activity records, or supplied patch excerpts.
 The collected source hashes and HEAD are rechecked before output, including
-uncited files and deletions within the scan scope. This validates provenance and
+uncited files and deletions within the scan scope, and so are the other source
+paths that differ from the base, with the kind and the executable bit that Git
+sees for each changed file. This validates provenance and
 snapshot freshness; it does not prove that every natural language assertion
 follows from its citation or cover files excluded by collection limits.
 Failed, timed-out or invalid reports do not

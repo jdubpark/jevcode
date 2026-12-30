@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { JevcodeApi } from "../../shared/api.js";
 import { DECISION_ANSWER_KEY, createMainHost } from "./main-host.js";
 
-function deps(repoRoot: string | null = "/work/api") {
+function deps(repoRoot: string | null = "/work/api", canAnswer = true) {
   const bridge = {
     action: { invoke: vi.fn(async () => undefined) },
     trace: { open: vi.fn(async () => undefined), requestChanges: vi.fn(async () => undefined) },
@@ -14,6 +14,7 @@ function deps(repoRoot: string | null = "/work/api") {
   const host = createMainHost({
     bridge: bridge as unknown as Pick<JevcodeApi, "action" | "trace" | "overview">,
     sessionId: "s1",
+    canAnswer,
     repoRoot: () => repoRoot,
     prefill,
     log: (line) => lines.push(line),
@@ -35,10 +36,15 @@ describe("createMainHost (spec §9)", () => {
     const { bridge, host } = deps();
     await host.answerDecision?.({ decisionId: "dec_1", optionId: "fail_open" });
     expect(DECISION_ANSWER_KEY).toBe("decision");
-    expect(bridge.action.invoke).toHaveBeenCalledWith("answer_decision", {
+    expect(bridge.action.invoke).toHaveBeenCalledWith("s1", "answer_decision", {
       decisionId: "dec_1",
       decision: { decision: "fail_open" },
     });
+  });
+
+  it("offers no decision answer for a session whose agent is gone", () => {
+    // The viewer shows Choose buttons only when the host has answerDecision.
+    expect(deps("/work/api", false).host.answerDecision).toBeUndefined();
   });
 
   it("opens the trace window for its own session", () => {
@@ -70,6 +76,7 @@ describe("createMainHost smoke locations", () => {
     const base = {
       bridge: {} as Pick<JevcodeApi, "action" | "trace" | "overview">,
       sessionId: "s1",
+      canAnswer: true,
       repoRoot: () => null,
       prefill: () => undefined,
       log: (line: string) => lines.push(line),

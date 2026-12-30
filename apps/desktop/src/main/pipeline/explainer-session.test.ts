@@ -144,11 +144,11 @@ class World {
     sqlite.prepare("UPDATE sessions SET lastEventSeq = ? WHERE id = ?").run(next, SESSION);
   }
 
-  tests(failed: number, file = "tests/a.test.ts"): void {
+  tests(failed: number, file = "tests/a.test.ts", passed = 14): void {
     this.agent({ type: "test_started", command: "pnpm test" });
     this.agent({ type: "test_completed", command: "pnpm test", exitCode: failed > 0 ? 1 : 0 });
     this.db.appendEvidenceFact(SESSION, {
-      type: "test_result", repoId: REPO, sessionId: SESSION, runner: "vitest", command: "pnpm test", passed: 14, failed, skipped: 0,
+      type: "test_result", repoId: REPO, sessionId: SESSION, runner: "vitest", command: "pnpm test", passed, failed, skipped: 0,
       failures: failed > 0 ? [{ file, testName: "returns 503", message: "expected 200" }] : [], ts: this.ts(),
     });
   }
@@ -1298,6 +1298,38 @@ describe("session explainer: sessions and restarts", () => {
     await explainer.idle();
     expect(w.rows("story")).toEqual([]);
     expect(w.rows(undefined, OTHER)).toEqual([]);
+  });
+
+  it("keeps the failed run when the same command later runs no test", async () => {
+    const w = new World();
+    w.agent({ type: "agent_started", prompt: PROMPT });
+    w.tests(1);
+    w.tests(0, undefined, 0);
+    const explainer = createSessionExplainer(w.deps(null));
+    explainer.onPipelineSync(w.sync([], []));
+    await explainer.idle();
+    expect(storyOf(w.rows("story")[0]).sentences.map((s) => s.text)).toContain("Latest tests: 14 passed, 1 failed.");
+  });
+
+  it("tells the story of a test command that then fails before it reports a test, or whose counts all pass", () => {
+    const w = new World();
+    w.agent({ type: "agent_started", prompt: PROMPT });
+    w.tests(0);
+    const run = (passed: number) => {
+      w.agent({ type: "command_started", command: "pnpm test" });
+      w.agent({ type: "command_completed", command: "pnpm test", exitCode: -1, commandFailed: true, stdout: "", stderr: "" });
+      w.db.appendEvidenceFact(SESSION, {
+        type: "test_result", repoId: REPO, sessionId: SESSION, runner: "vitest", command: "pnpm test", passed, failed: 0, skipped: 0, failures: [], commandFailed: true, ts: w.ts(),
+      });
+      const session = w.fold();
+      const input = sessionStoryInput(session, [], []);
+      return { tests: input.tests, headline: input.recentSteps.at(-1)?.headline, story: ruleStory(session, input, [], []).map((sentence) => sentence.text) };
+    };
+    const stopped = run(0);
+    expect(stopped.tests).toMatchObject({ passed: 0, failed: 0, failedRuns: 1 });
+    expect(stopped.headline).toBe("pnpm test · failed before it reported any test");
+    expect(stopped.story).toContain("The latest test run failed before any test passed or failed.");
+    expect(run(14).story).toContain("Latest tests: 14 passed, 0 failed, and 1 test run failed without a failing test.");
   });
 
   it("setNarrator(null) aborts the story in flight, writes the rule story and asks for nothing more until it is back", async () => {

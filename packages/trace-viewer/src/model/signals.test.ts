@@ -22,10 +22,10 @@ function findingsOf(session: TraceSession, ruleId: SignalId): Finding[] {
   return session.findings.filter((finding) => finding.ruleId === ruleId);
 }
 
-function testRun(b: TraceBuilder, passed: number, failed: number, command = "pnpm test"): { start: number; result: number } {
+function testRun(b: TraceBuilder, passed: number, failed: number, command = "pnpm test", skipped = 0): { start: number; result: number } {
   const start = b.agent({ type: "command_started", command });
   b.agent({ type: "command_completed", command, exitCode: failed > 0 ? 1 : 0, stdout: "", stderr: "" });
-  const result = b.fact({ type: "test_result", runner: "vitest", command, passed, failed, skipped: 0, failures: [] });
+  const result = b.fact({ type: "test_result", runner: "vitest", command, passed, failed, skipped, failures: [] });
   return { start, result };
 }
 
@@ -185,6 +185,61 @@ describe("failing_tests", () => {
     ]);
   });
 
+  it("keeps a failure open while later runs of its command run no test", () => {
+    const b = new TraceBuilder();
+    b.agent({ type: "agent_started", prompt: "p" });
+    testRun(b, 4, 1);
+    editFile(b, "src/a.ts", 1);
+    const skipped = testRun(b, 0, 0, "pnpm test", 5);
+    const claim = b.agent({ type: "agent_message", role: "assistant", text: "All tests pass." });
+    const session = fold(b);
+    expect(session.steps.find((step) => step.firstSeq === skipped.start)?.status).toBe("unknown");
+    expect(findingsOf(session, "failing_tests")).toMatchObject([{ severity: "critical", reason: "pnpm test still fails in its final run that gave a result." }]);
+    expect(findingsOf(session, "claim_contradicted")).toMatchObject([{ anchorSeq: claim }]);
+    expect(findingsOf(session, "recovery_arc")).toEqual([]);
+  });
+
+  it("keeps a failure open while a rerun is going, was cut off or left no result", () => {
+    const b = new TraceBuilder();
+    b.agent({ type: "agent_started", prompt: "p" });
+    testRun(b, 4, 1);
+    editFile(b, "src/a.ts", 1);
+    const claim = () => {
+      b.agent({ type: "agent_message", role: "assistant", text: "All tests pass." });
+    };
+    b.agent({ type: "command_started", command: "pnpm test" });
+    claim();
+    for (const live of [true, false]) {
+      const session = fold(b, live);
+      expect(findingsOf(session, "failing_tests")).toMatchObject([{ severity: "critical" }]);
+      expect(findingsOf(session, "claim_contradicted")).toHaveLength(1);
+    }
+    // It ends with an error, and the next run without one, but no test result was read from either.
+    b.agent({ type: "command_completed", command: "pnpm test", exitCode: 1, stdout: "", stderr: "" });
+    b.agent({ type: "command_started", command: "pnpm test" });
+    b.agent({ type: "command_completed", command: "pnpm test", exitCode: 0, stdout: "", stderr: "" });
+    claim();
+    expect(findingsOf(fold(b), "failing_tests")).toMatchObject([{ severity: "critical" }]);
+    expect(findingsOf(fold(b), "claim_contradicted")).toHaveLength(1);
+    expect(findingsOf(fold(b), "recovery_arc")).toEqual([]);
+  });
+
+  it("compares runs by the command's id, when redaction left the same text for two commands", () => {
+    const b = new TraceBuilder();
+    b.agent({ type: "agent_started", prompt: "p" });
+    const command = "DB_PASSWORD=[REDACTED:env_value]";
+    const run = (commandId: string, failed: number) => {
+      b.agent({ type: "command_started", command, commandId });
+      b.agent({ type: "command_completed", command, commandId, exitCode: failed, stdout: "", stderr: "" });
+      b.fact({ type: "test_result", runner: "pytest", command, commandId, passed: 1, failed, skipped: 0, failures: [] });
+    };
+    run("cmd_a", 1);
+    run("cmd_b", 0);
+    expect(findingsOf(fold(b), "failing_tests")).toMatchObject([{ severity: "critical" }]);
+    run("cmd_a", 0);
+    expect(findingsOf(fold(b), "failing_tests")).toMatchObject([{ severity: "warning" }]);
+  });
+
   it("does not treat an unknown exit code as a failing test", () => {
     const b = new TraceBuilder();
     b.agent({ type: "agent_started", prompt: "p" });
@@ -222,13 +277,14 @@ describe("finding chapters under a shared validation (orchestrator ruling M1)", 
     return { session, byUnit, run, claim };
   }
 
-  it("names only chapters that failed or hold a failing test's file", () => {
+  it("names only the chapter that holds a failing test's file, or the failed ones when the run names no file", () => {
     const { session, byUnit, run } = sharedValidation("/repo/tests/a.test.ts", true);
     // The join itself is unchanged: the shared run still belongs to all four chapters.
     expect(session.steps.find((step) => step.firstSeq === run)?.chapterIds).toHaveLength(4);
     for (const ruleId of ["claim_contradicted", "failing_tests"] as const) {
       const [finding] = findingsOf(session, ruleId);
-      expect(finding?.chapterIds).toEqual(["unit:cu_b", "unit:cu_tests"]);
+      expect(finding?.chapterIds).toEqual(["unit:cu_tests"]);
+      expect(findingsOf(sharedValidation(null, true).session, ruleId)[0]?.chapterIds).toEqual(["unit:cu_b"]);
     }
     expect(byUnit.get("cu_a")?.findingIds).toEqual([]);
     // A lockfile-only chapter stays noise: the shared validation does not clear it.

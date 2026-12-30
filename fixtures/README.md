@@ -123,9 +123,8 @@ with `n` counting calls in line order. Each derived `command_executed` and `test
 fact carries `sourceCallId`, the `callId` of the command that produced it. Every `git_hunk`
 carries `diff` (`{hash, bytes, text, truncated, redactions}`): the unified diff of
 `repo/<file>` → `changes/<file>` after the desktop redaction policy, so the text shows
-`[REDACTED:<kind>]` where a rule matched (for example `token: string` parameters in oauth).
-A file the policy withholds would carry `withheld: "secret_path"` and no `text`; no
-fixture has one. `added`/`removed` equal that diff's `+`/`-` lines. Each decision row
+`[REDACTED:<kind>]` where a rule matched. A file the policy withholds would carry
+`withheld: "secret_path"` and no `text`. No fixture has either. `added`/`removed` equal that diff's `+`/`-` lines. Each decision row
 carries `ts`, the source time of its status: the open row takes the time of the record
 before it, and the answered row the time of the user's decision message. oauth has one
 `agent_reasoning` line before the final "all checks pass" claim. All of these fields are

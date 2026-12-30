@@ -1,5 +1,4 @@
-import { hasSevereClamp, ownsRunOutcome } from "./classify.js";
-import { normalizeCommand } from "./format.js";
+import { hasSevereClamp, ownsRunOutcome, replacesRun, runKey } from "./classify.js";
 import { clampMeta, severityRank } from "./registry.js";
 import {
   CAPABILITIES,
@@ -176,29 +175,12 @@ export interface SignalRule extends SignalMeta {
 
 // ------------------------------------------------------------ shared helpers
 
-/** normalizeCommand memo: signals run on every finalize, over every run step. Bounded. */
-const normalized = new Map<string, string>();
-
-function commandKey(command: string): string {
-  let key = normalized.get(command);
-  if (key === undefined) {
-    if (normalized.size >= 4_096) normalized.clear();
-    key = normalizeCommand(command);
-    normalized.set(command, key);
-  }
-  return key;
-}
-
 function isRun(step: Step): boolean {
   return step.kind === "test" || step.kind === "check";
 }
 
 function runFailed(step: Step): boolean {
   return step.status === "failed";
-}
-
-function runPassed(step: Step): boolean {
-  return step.status === "ok" && (step.tests === undefined || step.tests.failed === 0);
 }
 
 /** seq of the test_result behind a run, else its first row. */
@@ -216,8 +198,9 @@ function sortStepIds(ids: readonly StepId[], steps: ReadonlyMap<StepId, Step>): 
 
 /** The chapters a finding about a test or check run names (spec §6.7 "Finding chapters"). One
  *  validation is often cited by every unit, so the run belongs to every chapter; only the chapters
- *  that own the failure count: of the run's chapters, those whose unit failed or whose files hold a
- *  failing test's file, else the latest of them (session order). This keeps a shared validation from
+ *  that own the failure count (ownsRunOutcome): of the run's chapters, those whose files hold a
+ *  failing test's file, or whose unit failed when the run names no file, else the latest of them
+ *  (session order). This keeps a shared validation from
  *  making every chapter a finding chapter and from clearing noise on lockfile or formatting chapters. */
 export function runChapters(run: Step, chapterById: ReadonlyMap<UnitStableId, Chapter>): UnitStableId[] {
   const owners = run.chapterIds.filter((id) => {
@@ -352,7 +335,8 @@ const claimContradicted: SignalRule & { readonly id: "claim_contradicted" } = {
     const drafts: FindingDraft[] = [];
     for (const step of visit) {
       if (isRun(step) && step.target !== undefined) {
-        latestByTarget.set(commandKey(step.target), step);
+        const key = runKey(step);
+        if (replacesRun(step, latestByTarget.get(key))) latestByTarget.set(key, step);
         continue;
       }
       if (!claimIds.has(step.id)) continue;
@@ -367,7 +351,9 @@ const claimContradicted: SignalRule & { readonly id: "claim_contradicted" } = {
         severity: "critical",
         headline: "Claim contradicted by tests",
         reason: `The agent said "${text}" but ${failed.target ?? "the latest run"} had ${
-          tests.failed > 0 ? `${tests.failed} failing test${tests.failed === 1 ? "" : "s"}` : "a non-zero exit"
+          tests.failed > 0
+            ? `${tests.failed} failing test${tests.failed === 1 ? "" : "s"}`
+            : (failed.command?.exitCode ?? 0) > 0 ? "a non-zero exit" : "a failed run"
         }.`,
         stepIds: sortStepIds([step.id, failed.id], stepById),
         chapterIds: chaptersOfRun(failed),
@@ -410,22 +396,31 @@ const failingTests: SignalRule & { readonly id: "failing_tests" } = {
     const scan = scanOf(input);
     const runs = scan === undefined ? session.steps : at(scan, scan.runs);
     const finalRun = new Map<string, Step>();
+    // Commands whose later runs gave no result: they ran no test, or have not finished.
+    const noResultSince = new Set<string>();
     for (const step of runs) {
-      if (isRun(step) && step.target !== undefined) finalRun.set(commandKey(step.target), step);
+      if (!isRun(step) || step.target === undefined) continue;
+      const key = runKey(step);
+      if (!replacesRun(step, finalRun.get(key))) {
+        noResultSince.add(key);
+        continue;
+      }
+      noResultSince.delete(key);
+      finalRun.set(key, step);
     }
     return runs
       .filter((step) => isRun(step) && step.tests !== undefined && step.tests.failed > 0)
       .map((step) => {
         const tests = step.tests ?? { passed: 0, failed: 0, skipped: 0 };
-        const final = step.target !== undefined ? finalRun.get(commandKey(step.target)) : undefined;
-        const unresolved = final !== undefined && runFailed(final);
+        const final = finalRun.get(runKey(step));
+        const unresolved = final === undefined || runFailed(final);
         return {
           anchorSeq: runSeq(step),
           anchorStepId: step.id,
           severity: unresolved ? "critical" : "warning",
           headline: `${tests.failed} failing test${tests.failed === 1 ? "" : "s"}`,
           reason: unresolved
-            ? `${step.target ?? "The test command"} still fails in its final run.`
+            ? `${step.target ?? "The test command"} still fails in its final run${noResultSince.has(runKey(step)) ? " that gave a result" : ""}.`
             : `${step.target ?? "The test command"} passed in a later run.`,
           stepIds: [step.id],
           chapterIds: chaptersOfRun(step),
@@ -527,14 +522,14 @@ const recoveryArc: SignalRule & { readonly id: "recovery_arc" } = {
         continue;
       }
       if (!isRun(step) || step.target === undefined) continue;
-      const target = commandKey(step.target);
+      const target = runKey(step);
       if (runFailed(step)) {
         const pending = openFailure.get(target);
         if (pending === undefined || pending.edits.length > 0) openFailure.set(target, { failed: step, edits: [] });
         continue;
       }
       const pending = openFailure.get(target);
-      if (pending === undefined || !runPassed(step)) continue;
+      if (pending === undefined || !replacesRun(step, pending.failed)) continue;
       if (pending.edits.length === 0) {
         openFailure.delete(target);
         continue;

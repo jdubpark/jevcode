@@ -160,6 +160,115 @@ describe("redactText", () => {
   });
 });
 
+// Synthetic values only. Every line holds the planted value once.
+const PLANTED = "Zx9mQ7planted";
+const WORD = "correcthorse";
+const LONG = "A1b2C3d4E5f6G7h8I9j0K1l2M3n4";
+
+describe("named and shaped secrets", () => {
+  const secrets: [shape: string, line: string, secret: string][] = [
+    ["JSON password", `{"user": "a", "password": "${PLANTED}", "port": 1}`, PLANTED],
+    ["JSON token", `"token": "${PLANTED}"`, PLANTED],
+    ["JSON api_key", `"api_key": "${PLANTED}",`, PLANTED],
+    ["JSON client_secret", `{"client_secret": "${PLANTED}"}`, PLANTED],
+    ["JSON inside a string", `{\\"password\\": \\"${PLANTED}\\"}`, PLANTED],
+    ["JSON quote in the value", `"password": "a \\" ${PLANTED}"`, PLANTED],
+    ["JSON far into a long line", `{"note": "a \\" b", "text": "${"x ".repeat(400)}", "password":"${PLANTED}"}`, PLANTED],
+    ["YAML password", `password: ${PLANTED}`, PLANTED],
+    ["YAML password of plain words", `  db_password: two words ${WORD}`, WORD],
+    ["YAML secret of plain letters", `JWT_SECRET: ${WORD}`, WORD],
+    ["YAML token of mixed-case letters", "api_key: QwErTyUiOpAsDf,", "QwErTyUiOpAsDf"],
+    ["YAML client_secret", `client_secret: ${PLANTED}`, PLANTED],
+    ["compose mapping", `      POSTGRES_PASSWORD: ${PLANTED}`, PLANTED],
+    ["compose list", `      - POSTGRES_PASSWORD=${PLANTED}`, PLANTED],
+    ["compose default", `POSTGRES_PASSWORD: \${DB_PASSWORD:-${PLANTED}}`, PLANTED],
+    ["ini lower case", `db_password=${PLANTED}`, PLANTED],
+    ["punctuation in the value", `token: ab;${PLANTED}`, PLANTED],
+    ["connection string", `Server=x;Password=${PLANTED};User=y`, PLANTED],
+    ["TypeScript constant", `const dbPassword = "${PLANTED}";`, PLANTED],
+    ["TypeScript typed constant", `const clientSecret: string = '${PLANTED}';`, PLANTED],
+    ["TypeScript property", `login({ user, password: "${PLANTED}" })`, PLANTED],
+    ["TypeScript fallback", `password: process.env.DB_PASSWORD ?? "${PLANTED}",`, PLANTED],
+    ["TypeScript comparison", `if (password === "${PLANTED}") {`, PLANTED],
+    ["Python default", `SECRET_KEY = os.environ.get("SECRET_KEY", "${PLANTED}")`, PLANTED],
+    ["Go declaration", `password := "${PLANTED}"`, PLANTED],
+    ["PHP array", `'password' => '${PLANTED}',`, PLANTED],
+    ["numbered env line, tab", `     1\tDB_PASSWORD=${PLANTED}`, PLANTED],
+    ["numbered env line, arrow", `1→STRIPE_KEY=${PLANTED}`, PLANTED],
+    ["env line from a search", `config/.env:12:STRIPE_KEY=${PLANTED}`, PLANTED],
+    ["env context line from a search", `.env-3-STRIPE_KEY=${PLANTED}`, PLANTED],
+    ["env line in an encoded string", `{"output":"PORT=1\\nDB_PASSWORD=${PLANTED}"}`, PLANTED],
+    ["env value in a command", `docker run -e STRIPE_KEY=${PLANTED} image`, PLANTED],
+    ["flag with a space", `deploy --password ${PLANTED} prod`, PLANTED],
+    ["flag with =", `deploy --token=${PLANTED}`, PLANTED],
+    ["curl -u", `curl -sSu admin:${PLANTED} https://x.test`, PLANTED],
+    ["URL query", `https://x.test/?token=${PLANTED}&page=1`, PLANTED],
+    ["URL password without a user", `redis://:${PLANTED}@cache:6379`, PLANTED],
+    ["Basic auth", `Authorization: Basic YWRtaW46${LONG}`, LONG],
+    ["short bearer", `token: Bearer ${PLANTED}`, PLANTED],
+    ["registry token", `//registry.npmjs.org/:_authToken=${PLANTED}`, PLANTED],
+    ["GitLab token", `glpat-${LONG.slice(0, 20)}`, LONG.slice(0, 20)],
+    ["npm token", `npm_${LONG}abcd1234`, LONG],
+    ["Hugging Face token", `hf_${LONG}abcdef`, LONG],
+    ["SendGrid key", `SG.${LONG.slice(0, 22)}.${LONG}abcdefghijk`, LONG],
+    ["Slack webhook", `https://hooks.slack.com/services/T000/B000/${LONG}`, LONG],
+  ];
+  it.each(secrets)("redacts %s once, and a second pass changes nothing", (_shape, line, secret) => {
+    const first = redactText(line);
+    expect(first.text).not.toContain(secret);
+    expect(first.count).toBe(1);
+    expect(redactText(first.text)).toEqual({ text: first.text, count: 0 });
+  });
+
+  it("keeps the text around a redacted value readable", () => {
+    expect(redactText(`{"password": "${PLANTED}", "port": 1}`).text).toBe(
+      '{"password": "[REDACTED:password]", "port": 1}',
+    );
+    expect(redactText(`     7\tDB_PASSWORD=${PLANTED}`).text).toBe(
+      "     7\tDB_PASSWORD=[REDACTED:env_value]",
+    );
+  });
+
+  it.each([
+    "password: string;",
+    "  password: string",
+    "password?: string | null;",
+    "secret: SecretStore,",
+    "token = getToken()",
+    "const token = await fetchToken(user);",
+    "apiKey: process.env.API_KEY,",
+    'SECRET_KEY = os.environ["SECRET_KEY"]',
+    "function verify(token: string): boolean {",
+    "password: z.string().min(8),",
+    "this.token = token;",
+    "{ token: accessToken }",
+    "token = request.token",
+    'if (token === "function") {',
+    "password: hashedPassword,",
+    "POSTGRES_PASSWORD: ${DB_PASSWORD}",
+    "token: ${{ secrets.GITHUB_TOKEN }}",
+    "deploy --token $TOKEN",
+    "the --token flag is required",
+    "maxTokens: 4096",
+    'const STORAGE_KEY = "app.session";',
+    'z.enum(["password", "token"])',
+    'count === 1 ? "secret" : "secrets"',
+    'console.log("Found token:", token);',
+    "docker run -u 1000:1000 image",
+    "Basic authentication is required",
+    'password: ""',
+  ])("leaves code and prose alone: %s", (line) => {
+    expect(redactText(line)).toEqual({ text: line, count: 0 });
+  });
+
+  it("redacts a YAML password added in a stored diff", () => {
+    const raw = `diff --git a/c.yml b/c.yml\n--- a/c.yml\n+++ b/c.yml\n@@ -1 +1,2 @@\n a: 1\n+db_password: ${PLANTED}\n`;
+    const diff = prepareDiffForStorage("c.yml", raw);
+    expect(diff.redactions).toBe(1);
+    expect(diff.text).toContain("+db_password: [REDACTED:password]");
+  });
+});
+
 describe("redactEvidenceFact", () => {
   it("redacts test failure messages", () => {
     const { fact, count } = redactEvidenceFact({

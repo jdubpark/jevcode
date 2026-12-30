@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import type { RepoOpenedPayload, SessionStatePayload } from "./payload-types.js";
+import type { RepoOpenedPayload, SessionSelectedPayload } from "./payload-types.js";
 
 import {
   DEFAULT_AGENT_PREFERENCES,
@@ -22,13 +22,12 @@ import { SettingsPage } from "./settings/SettingsPage.js";
 export function App() {
   const bridge = getBridge();
   const [repo, setRepo] = useState<RepoOpenedPayload | null>(null);
-  const [sessionState, setSessionState] = useState<SessionStatePayload | null>(
-    null,
-  );
+  // The session on screen, with its inbox. Main selects it; the pushes about it only update it.
+  const [sessionState, setSessionState] = useState<SessionSelectedPayload | null>(null);
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [debugOpen, setDebugOpen] = useState(false);
-  const [activePrompt, setActivePrompt] = useState("");
-  const [activeStartedAt, setActiveStartedAt] = useState<string | null>(null);
+  // What New task puts in the task box: empty from the sidebar's "+", the old task from a session that has ended.
+  const [taskSeed, setTaskSeed] = useState("");
   const [traceError, setTraceError] = useState<string | null>(null);
   const [prefs, setPrefs] = useState<PreferencesView>(
     DEFAULT_AGENT_PREFERENCES,
@@ -50,10 +49,19 @@ export function App() {
 
   useEffect(() => {
     const offRepo = bridge.on("repo:opened", setRepo);
-    const offSession = bridge.on("session:state", setSessionState);
+    const offSelected = bridge.on("session:selected", setSessionState);
+    // Every session reports its state here. Only the one on screen is this component's to update.
+    const offSession = bridge.on("session:state", (next) => {
+      setSessionState((shown) => (shown?.sessionId === next.sessionId ? { ...next, pending: shown.pending } : shown));
+    });
+    const offInstructions = bridge.onInstructionState((next) => {
+      setSessionState((shown) => (shown?.sessionId === next.sessionId ? { ...shown, pending: next.pending } : shown));
+    });
     return () => {
       offRepo();
+      offSelected();
       offSession();
+      offInstructions();
     };
   }, [bridge]);
 
@@ -62,34 +70,6 @@ export function App() {
     const offPrefs = bridge.onPrefsUpdated(setPrefs);
     return offPrefs;
   }, [bridge]);
-
-  useEffect(() => {
-    if (!repo || !sessionState) {
-      setActivePrompt("");
-      setActiveStartedAt(null);
-      return;
-    }
-    let cancelled = false;
-    void bridge.repo
-      .listSessions(repo.repoId)
-      .then((sessions) => {
-        if (cancelled) return;
-        const active = sessions.find(
-          (session) => session.sessionId === sessionState.sessionId,
-        );
-        setActivePrompt(active?.prompt ?? "");
-        setActiveStartedAt(active?.startedAt ?? null);
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setActivePrompt("");
-          setActiveStartedAt(null);
-        }
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [bridge, repo, sessionState?.sessionId]);
 
   useEffect(() => {
     setTraceError(null);
@@ -103,6 +83,23 @@ export function App() {
     focusRowOnClose.current = false;
     setSettingsOpen(false);
   }, [openRepoId, activeSessionId]);
+
+  // A seed belongs to the repository it was taken in.
+  useEffect(() => {
+    setTaskSeed("");
+  }, [openRepoId]);
+
+  const handleNewTask = useCallback(
+    (seed: string) => {
+      if (openRepoId === null) return;
+      setTaskSeed(seed);
+      setTraceError(null);
+      void bridge.session.newTask(openRepoId).catch((error: unknown) => {
+        setTraceError(`Could not open a new task: ${error instanceof Error ? error.message : String(error)}`);
+      });
+    },
+    [bridge, openRepoId],
+  );
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -141,8 +138,6 @@ export function App() {
       void bridge.repo.close(repo.repoId);
       setRepo(null);
       setSessionState(null);
-      setActivePrompt("");
-      setActiveStartedAt(null);
       setTraceError(null);
     }
   }, [bridge, repo]);
@@ -152,8 +147,6 @@ export function App() {
       <Header
         repo={repo}
         sessionState={sessionState}
-        sessionPrompt={activePrompt}
-        sessionStartedAt={activeStartedAt}
         terminalOpen={terminalOpen}
         debugOpen={debugOpen}
         onOpenRepo={() => void bridge.repo.browse()}
@@ -165,7 +158,7 @@ export function App() {
       <div className="body">
         <aside className="sidebar">
           <RecentRepos selectedRepoId={repo?.repoId ?? null} onSelect={(path) => void bridge.repo.open(path)} />
-          <SessionSwitcher repo={repo} sessionState={sessionState} />
+          <SessionSwitcher repo={repo} sessionState={sessionState} onNewTask={() => handleNewTask("")} />
           <section className="agent-settings">
             <button
               ref={settingsRow}
@@ -189,13 +182,15 @@ export function App() {
             <WorkspaceHost
               repo={repo}
               sessionState={sessionState}
-              activePrompt={activePrompt}
               agentLine={agentSummaryLabel(prefs)}
+              taskSeed={taskSeed}
               onStart={async (prompt) => {
-                if (!repo) return;
-                await bridge.session.start(repo.repoId, prompt);
-                setActivePrompt(prompt);
+                if (!repo || !sessionState) throw new Error("The repository is still opening. Try again in a moment.");
+                await bridge.session.start(repo.repoId, sessionState.sessionId, prompt);
+                setTaskSeed("");
               }}
+              onNewTask={handleNewTask}
+              onOpenRepo={() => bridge.repo.browse()}
             />
             {terminalOpen && (
               <TerminalPanel
@@ -211,7 +206,7 @@ export function App() {
       </div>
       <StatusBar repo={repo} sessionState={sessionState} />
       {debugOpen && (
-        <DebugPanel sessionId={sessionState?.sessionId} onClose={() => setDebugOpen(false)} />
+        <DebugPanel sessionId={sessionState?.sessionId} pending={sessionState?.pending ?? []} onClose={() => setDebugOpen(false)} />
       )}
     </div>
   );

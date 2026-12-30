@@ -1,10 +1,13 @@
 import type { Spec } from "@json-render/core";
 import { JSONUIProvider, Renderer } from "@json-render/react";
 
+import { SurfaceReadOnlyContext } from "./read-only.js";
 import { catalogActionHandlers, registry } from "./registry.js";
 
 export interface CatalogSurfaceProps {
   spec: Spec;
+  /** The session cannot take actions (its agent is gone): the surface shows its content without action buttons. */
+  readOnly?: boolean;
 }
 
 /**
@@ -20,10 +23,12 @@ export interface CatalogSurfaceProps {
  *
  * Button clicks go to the dispatcher set with setActionDispatcher().
  */
-export function CatalogSurface({ spec }: CatalogSurfaceProps) {
+export function CatalogSurface({ spec, readOnly = false }: CatalogSurfaceProps) {
   return (
-    <JSONUIProvider registry={registry} handlers={catalogActionHandlers}>
-      <Renderer spec={spec} registry={registry} />
-    </JSONUIProvider>
+    <SurfaceReadOnlyContext.Provider value={readOnly}>
+      <JSONUIProvider registry={registry} handlers={catalogActionHandlers}>
+        <Renderer spec={spec} registry={registry} />
+      </JSONUIProvider>
+    </SurfaceReadOnlyContext.Provider>
   );
 }

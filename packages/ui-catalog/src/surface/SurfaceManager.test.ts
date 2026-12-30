@@ -117,6 +117,23 @@ describe("SurfaceManager", () => {
     expect(manager.getGenerative()[1]?.pinned).toBe(true);
   });
 
+  it("shows a surface proposed as pinned at once and keeps it when later surfaces arrive", () => {
+    const manager = new SurfaceManager();
+    manager.propose(inputFor("changeunit:a", "A"));
+    // A is inside its minimum lifetime, so an ordinary proposal would wait in the one pending slot.
+    const decision = manager.propose(inputFor("decision:d1", "Fail open?", { pinned: true }));
+    expect(decision.status).toBe("applied");
+    expect(manager.getGenerative().map((s) => s.id)).toEqual(["decision:d1", "changeunit:a"]);
+
+    vi.advanceTimersByTime(20_000);
+    manager.propose(inputFor("changeunit:b", "B"));
+    manager.propose(inputFor("decision:d1", "Fail open? (updated)", { pinned: true }));
+    expect(manager.getGenerative().map((s) => s.id)).toEqual(["changeunit:b", "decision:d1"]);
+    const kept = manager.getGenerative()[1];
+    expect(kept?.pinned).toBe(true);
+    expect(kept?.spec.elements["root"]?.props?.["title"]).toBe("Fail open? (updated)");
+  });
+
   it("unpinning releases a queued replacement", () => {
     const manager = new SurfaceManager();
     manager.propose(inputFor("changeunit:a", "A"));

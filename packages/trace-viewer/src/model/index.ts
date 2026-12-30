@@ -4,6 +4,7 @@ export * from "./short-title.js";
 export * from "./registry.js";
 export * from "./rows.js";
 export * from "./fold.js";
+export { replacesRun, runKey } from "./classify.js";
 export * from "./signals.js";
 export * from "./search.js";
 export * from "./lookup.js";

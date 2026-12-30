@@ -38,7 +38,7 @@ interface TestRun {
   bucketIndex: number;
   /** The fact's 500ms batch window. */
   window: number;
-  /** Tells a command's first run in its bucket from a repeat: the trimmed command. */
+  /** Which command it ran: the command's id, or its text for a fact stored without one. */
   command: string;
   failed: boolean;
   hosts: string[];
@@ -720,7 +720,7 @@ export function clusterSession(input: SessionInput): SemanticProjection {
           entry,
           bucketIndex: index,
           window: entry.batchId,
-          command: validation.command.trim(),
+          command: fact.commandId ?? validation.command.trim(),
           failed: validation.status === "failed",
           hosts: [],
         });
@@ -908,10 +908,10 @@ export function clusterSession(input: SessionInput): SemanticProjection {
   // - on its command's first run in the bucket, the windows after the last run that
   //   came before the most recent change. With edits since the previous run that is
   //   the same range; with none, it is the batch the previous run covered.
-  // A passing run also reaches every unit whose latest attached run of the bucket
-  // failed (red to green, flaky rerun); "latest" is by window, and a failure in that
-  // window wins. Every run of a window is decided from earlier windows only. Attaching
-  // runs bucket-wide grew each unit by every run (PL-1).
+  // A passing run also reaches every unit with a failure that it clears, whatever the
+  // bucket (red to green, flaky rerun). Every run of a window
+  // is decided from earlier windows only, and a failure wins over a pass in the same
+  // window. Attaching runs bucket-wide grew each unit by every run (PL-1).
   const bucketWindowFiles = new Map<number, Map<number, Set<string>>>();
   for (let index = 0; index < buckets.length; index += 1) {
     const bucket = buckets[index];
@@ -930,22 +930,23 @@ export function clusterSession(input: SessionInput): SemanticProjection {
     bucketWindowFiles.set(index, windows);
   }
 
-  const failureHostsByRun = new Map<string, string[]>();
-  for (const failure of failures) {
-    const hosts = failureHostsByRun.get(failure.validationId) ?? [];
-    hosts.push(...(failureHosts.get(failure.id) ?? []));
-    failureHostsByRun.set(failure.validationId, hosts);
+  const failuresByRun = new Map<string, FailureRecord[]>();
+  for (const failure of new Map(failures.map((failure) => [failure.id, failure])).values()) {
+    const failed = failuresByRun.get(failure.validationId) ?? [];
+    failed.push(failure);
+    failuresByRun.set(failure.validationId, failed);
   }
 
   const unitsTouching = (files: ReadonlySet<string>, alsoHost: (id: string) => boolean = () => false): string[] => {
     const hosts: string[] = [];
     for (const id of unitsInOrder) {
       const draft = drafts.get(id);
-      if (draft === undefined || draft.createdByFailure) continue;
+      if (draft === undefined) continue;
       if (alsoHost(id)) {
         hosts.push(id);
         continue;
       }
+      if (draft.createdByFailure) continue;
       for (const file of draft.fileSet) {
         if (files.has(file)) {
           hosts.push(id);
@@ -958,10 +959,16 @@ export function clusterSession(input: SessionInput): SemanticProjection {
 
   const runsByBucket = new Map<number, TestRun[]>();
   for (const testRun of runs.values()) {
+    // A run that ran no test reaches no unit: it proves nothing and clears no failure.
+    if (testRun.validation.status === "skipped") continue;
     const bucketRuns = runsByBucket.get(testRun.bucketIndex) ?? [];
     bucketRuns.push(testRun);
     runsByBucket.set(testRun.bucketIndex, bucketRuns);
   }
+  // Per unit with a run: the commands whose last run failed. This decides the unit's status
+  // below. Only the same command clears a failure, once it passes: another command may run
+  // fewer tests, or none of the failed ones. An edit changes nothing.
+  const failedCommands = new Map<string, Set<string>>();
   for (const [bucketIndex, bucketRuns] of runsByBucket) {
     const windowFiles = bucketWindowFiles.get(bucketIndex) ?? new Map<number, Set<string>>();
     const runsByWindow = new Map<number, TestRun[]>();
@@ -998,30 +1005,26 @@ export function clusterSession(input: SessionInput): SemanticProjection {
       }
       return files;
     };
-    const latestRun = new Map<string, { window: number; failed: boolean }>();
-    const noteRun = (unitId: string, window: number, failed: boolean): void => {
-      const latest = latestRun.get(unitId);
-      if (latest === undefined || window > latest.window) {
-        latestRun.set(unitId, { window, failed });
-      } else if (window === latest.window && failed) {
-        latest.failed = true;
-      }
-    };
     const hostsFor = (testRun: TestRun): string[] => {
       const changed = filesBetween(rangeStart(testRun), testRun.window);
       if (testRun.failed) {
         // A failing rerun with no edit since the previous run still reaches the latest batch, so a red run is never orphaned.
         return unitsTouching(changed.size > 0 ? changed : filesBetween(latestBatchStart(testRun), testRun.window));
       }
-      return unitsTouching(changed, (id) => latestRun.get(id)?.failed === true);
+      return unitsTouching(changed, (id) => failedCommands.get(id)?.has(testRun.command) ?? false);
     };
     for (const window of [...runsByWindow.keys()].sort((a, b) => a - b)) {
       const inWindow = runsByWindow.get(window) ?? [];
       for (const testRun of inWindow) testRun.hosts = hostsFor(testRun);
-      for (const testRun of inWindow) {
-        for (const id of testRun.hosts) noteRun(id, window, testRun.failed);
-        if (!testRun.failed) continue;
-        for (const id of failureHostsByRun.get(testRun.validation.id) ?? []) noteRun(id, window, true);
+      // Passes first: a failure in the same window wins.
+      for (const testRun of [...inWindow].sort((a, b) => Number(a.failed) - Number(b.failed))) {
+        const failed = failuresByRun.get(testRun.validation.id) ?? [];
+        for (const id of new Set([...testRun.hosts, ...failed.flatMap((failure) => failureHosts.get(failure.id) ?? [])])) {
+          const commands = failedCommands.get(id) ?? new Set<string>();
+          failedCommands.set(id, commands);
+          if (testRun.failed) commands.add(testRun.command);
+          else commands.delete(testRun.command);
+        }
       }
     }
   }
@@ -1064,15 +1067,14 @@ export function clusterSession(input: SessionInput): SemanticProjection {
     const draft = drafts.get(id);
     if (draft === undefined) continue;
     if (draft.files.length === 0 && draft.evidence.length === 0) continue;
-    const attachedFailures = failures.filter((failure) => {
-      const hosts = failureHosts.get(failure.id) ?? [];
-      return hosts.includes(draft.id);
-    });
     const attachedValidations = new Set<string>();
     for (const [validationId, bucketUnits] of validationHostUnits) {
       if (bucketUnits.includes(draft.id)) attachedValidations.add(validationId);
     }
-    for (const failure of attachedFailures) attachedValidations.add(failure.validationId);
+    for (const failure of failures) {
+      if (failureHosts.get(failure.id)?.includes(draft.id)) attachedValidations.add(failure.validationId);
+    }
+    const failed = failedCommands.get(draft.id);
     let status: ChangeUnit["status"] = "detected";
     const filesSuperseded = draft.files.some((file) => supersedeMarkers.has(file));
     const filesReverted = draft.files.some((file) => revertMarkers.has(file));
@@ -1080,10 +1082,8 @@ export function clusterSession(input: SessionInput): SemanticProjection {
       status = "superseded";
     } else if (filesReverted) {
       status = "reverted";
-    } else if (attachedFailures.length > 0) {
-      status = "failed";
-    } else if (attachedValidations.size > 0) {
-      status = "validated";
+    } else if (failed !== undefined) {
+      status = failed.size > 0 ? "failed" : "validated";
     }
     const interfacesChanged: InterfaceChange[] = [];
     for (const name of draft.symbolOrder) {

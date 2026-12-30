@@ -10,6 +10,7 @@ export interface SweptSession {
 }
 
 const SWEEP_STATES: readonly AgentState[] = [
+  "starting",
   "running",
   "paused",
   "waiting_decision",
@@ -18,10 +19,16 @@ const SWEEP_STATES: readonly AgentState[] = [
 /**
  * Crash recovery: at boot, no agent process holds any session. A session in
  * "running" state therefore never survived the restart and is failed
- * unconditionally. "paused" and "waiting_decision" sessions are interrupted
- * states; they are kept when their execution claim is fresh (< 24h) so the
- * user can resume them (the codex thread id is preserved on the session row),
- * and failed when the claim is missing or stale.
+ * unconditionally, and so is a "starting" session that holds an execution
+ * claim: its agent was launched and died before its first turn was recorded.
+ * A "starting" session with no claim is a repository's draft session, which
+ * was opened and never given a task; it is left alone. "paused" and
+ * "waiting_decision" sessions are interrupted states; they keep their state
+ * while their execution claim is fresh (< 24h) and are failed when the claim
+ * is missing or stale. A kept session can be read but not continued: the
+ * codex thread id lives only in the running app's memory (SPEC §3.1), so the
+ * window offers a new task instead of Resume. Queued instructions that an
+ * earlier version left waiting although they ran are flagged as well.
  */
 export function sweepStaleSessions(
   db: JevcodeDb,
@@ -31,14 +38,18 @@ export function sweepStaleSessions(
   if (Number.isNaN(nowMs)) {
     throw new TypeError(`sweepStaleSessions: invalid now value ${String(now)}`);
   }
+  db.flagInstructionsThatRan();
   const swept: SweptSession[] = [];
   for (const session of db.listSessionsByStates([...SWEEP_STATES])) {
     let reason: SweptSession["reason"] | null = null;
-    if (session.state === "running") {
+    const claim = session.executionClaimTs;
+    const claimed = claim !== null && claim !== "";
+    if (session.state === "starting") {
+      if (claimed) reason = "running_at_boot";
+    } else if (session.state === "running") {
       reason = "running_at_boot";
     } else {
-      const claim = session.executionClaimTs;
-      if (claim === null || claim === "") {
+      if (!claimed) {
         reason = "missing_claim";
       } else {
         const claimMs = Date.parse(claim);

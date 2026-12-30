@@ -1,4 +1,6 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { readdirSync } from "node:fs";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -145,6 +147,43 @@ describe("createFileWatcher", () => {
     }
   }, 20000);
 
+  it("reports no file that Git ignores, and opens none of them", async () => {
+    execFileSync("git", ["-C", tempDir, "init", "-q", "--template="]);
+    await writeFile(join(tempDir, ".gitignore"), "dist/\n.venv/\n*.log\n");
+    await mkdir(join(tempDir, "dist"));
+    await writeFile(join(tempDir, "dist/kept.js"), "1\n");
+    execFileSync("git", ["-C", tempDir, "add", "-f", ".gitignore", "dist/kept.js"]);
+    await mkdir(join(tempDir, ".venv/lib"), { recursive: true });
+    for (let i = 0; i < 300; i++) await writeFile(join(tempDir, `.venv/lib/${i}.py`), "1\n");
+
+    const openFiles = () => readdirSync("/dev/fd").length;
+    const before = openFiles();
+    const watcher = createFileWatcher(tempDir, { debounceMs: 100 });
+    watcher.start();
+    await watcher.ready();
+    if (process.platform === "darwin") expect(openFiles() - before).toBeLessThan(50);
+
+    await writeFile(join(tempDir, ".venv/lib/0.py"), "2\n");
+    await writeFile(join(tempDir, "dist/built.js"), "1\n");
+    await writeFile(join(tempDir, "dist/kept.js"), "2\n");
+    await writeFile(join(tempDir, "debug.log"), "1\n");
+    await mkdir(join(tempDir, "sub/dist"), { recursive: true });
+    await writeFile(join(tempDir, "sub/dist/out.js"), "1\n");
+    await writeFile(join(tempDir, "sub/source \u00e9.ts"), "1\n");
+    try {
+      await vi.waitFor(() => expect(paths(watcher)).toEqual(["dist/kept.js", "sub/source \u00e9.ts"]), { timeout: 5000 });
+      // Files that arrive later in a folder found to be ignored are not opened at all.
+      const opened = openFiles();
+      for (let i = 0; i < 300; i++) await writeFile(join(tempDir, `sub/dist/${i}.js`), "1\n");
+      await writeFile(join(tempDir, "last.ts"), "1\n");
+      await vi.waitFor(() => expect(paths(watcher)).toContain("last.ts"), { timeout: 5000 });
+      if (process.platform === "darwin") expect(openFiles() - opened).toBeLessThan(50);
+    } finally {
+      await watcher.stop();
+    }
+    expect(paths(watcher)).toEqual(["dist/kept.js", "last.ts", "sub/source \u00e9.ts"]);
+  }, 20000);
+
   it("rejects events outside the repo root", () => {
     const watcher = createFileWatcher(tempDir, {
       repoId: "repo-1",
@@ -155,6 +194,10 @@ describe("createFileWatcher", () => {
     expect(watcher.facts).toHaveLength(0);
   });
 });
+
+function paths(watcher: ReturnType<typeof createFileWatcher>): string[] {
+  return [...new Set(watcher.facts.map((fact) => (fact.type === "file_changed" ? fact.path : "")))].sort();
+}
 
 function waitForFact(
   watcher: ReturnType<typeof createFileWatcher>,

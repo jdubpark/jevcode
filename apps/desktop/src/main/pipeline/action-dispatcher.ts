@@ -14,13 +14,14 @@ export interface ActionDispatcherDeps {
   runtime: PipelineRuntime;
   db: JevcodeDb;
   terminals: TerminalSink;
-  activeSessionId: () => string | null;
   repoPath: () => string | null;
   log: (message: string) => void;
 }
 
+/** sessionId: the session the window shows, already checked to belong to the open repo. */
 export async function dispatchAction(
   deps: ActionDispatcherDeps,
+  sessionId: string,
   action: string,
   rawParams: Record<string, unknown>,
 ): Promise<void> {
@@ -36,10 +37,6 @@ export async function dispatchAction(
       "INVALID_ACTION_PARAMS",
       `${action}: ${parsed.error.message}`,
     );
-  }
-  const sessionId = deps.activeSessionId();
-  if (sessionId === null) {
-    throw new IpcError("NO_ACTIVE_SESSION", "no open repo session");
   }
   const params = parsed.data as Record<string, unknown>;
   await handlers[action](deps, sessionId, params);

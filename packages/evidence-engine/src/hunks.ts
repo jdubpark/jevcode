@@ -1,38 +1,9 @@
-export interface FileCounts {
-  added: number;
-  removed: number;
-}
-
 export interface DiffHunk {
   addedLines: string[];
   removedLines: string[];
 }
 
 const HUNK_HEADER = /^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/;
-
-export function parseNumstat(output: string): Map<string, FileCounts> {
-  const counts = new Map<string, FileCounts>();
-  for (const rawLine of output.split(/\r?\n/)) {
-    if (!rawLine.trim()) continue;
-    const line = rawLine.trimEnd();
-    const tab1 = line.indexOf("\t");
-    const tab2 = tab1 === -1 ? -1 : line.indexOf("\t", tab1 + 1);
-    if (tab1 === -1 || tab2 === -1) continue;
-    const addedRaw = line.slice(0, tab1);
-    const removedRaw = line.slice(tab1 + 1, tab2);
-    const file = line.slice(tab2 + 1);
-    if (!file) continue;
-    if (addedRaw === "-" || removedRaw === "-") {
-      counts.set(file, { added: 0, removed: 0 });
-      continue;
-    }
-    counts.set(file, {
-      added: Number.parseInt(addedRaw, 10) || 0,
-      removed: Number.parseInt(removedRaw, 10) || 0,
-    });
-  }
-  return counts;
-}
 
 export function parseDiffHunks(diffText: string): DiffHunk[] {
   const hunks: DiffHunk[] = [];

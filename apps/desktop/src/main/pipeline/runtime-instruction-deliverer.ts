@@ -35,17 +35,8 @@ export class RuntimeInstructionDeliverer implements InstructionDeliverer {
     }
   }
 
-  async pending(): Promise<string[]> {
-    const ids: string[] = [];
-    for (const [instructionId, sessionId] of this.sessionByInstruction) {
-      try {
-        const sessionPending = await this.runtime.pendingInstructionIds(sessionId);
-        if (sessionPending.includes(instructionId)) ids.push(instructionId);
-      } catch {
-        // session gone: not pending anywhere
-      }
-    }
-    return ids;
+  starting(sessionId: string): string | null {
+    return this.runtime.startingInstruction(sessionId);
   }
 
   async cancel(instructionId: string): Promise<void> {

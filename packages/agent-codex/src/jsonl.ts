@@ -62,6 +62,11 @@ export function extractCodexThreadId(raw: unknown): string | null {
     : null;
 }
 
+/** Codex reports on a turn, so it took the prompt. Its items can also be warnings from before the turn. */
+export function reportsCodexTurn(raw: unknown): boolean {
+  return parse(raw)?.type.startsWith("turn.") === true;
+}
+
 /**
  * Correlates the start and the completion of one Codex item:
  * `${turnId}:${item.id}` when the adapter minted a turn id, else the bare item
@@ -283,6 +288,7 @@ function mapCommandCompleted(
       command,
       // -1 means Codex reported no exit code; readers show it as unknown.
       exitCode: item.exit_code ?? -1,
+      ...(item.status === "failed" ? { commandFailed: true } : {}),
       stdout: output,
       stderr: "",
       ts: ctx.now(),

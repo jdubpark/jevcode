@@ -1,4 +1,5 @@
 export * from "./sink.js";
+export * from "./git-run.js";
 export * from "./hunks.js";
 export * from "./diff.js";
 export * from "./destructive.js";

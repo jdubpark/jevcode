@@ -35,8 +35,9 @@ function passingTestsOnly(input: AttentionInput): boolean {
   // a passing test run.
   return (
     h.autoCollapsePassingTests &&
-    h.testResults.length > 0 &&
-    h.testResults.every((t) => t.failed === 0) &&
+    h.testResults.every((t) => !t.runFailed) &&
+    // A run without a single test proves nothing.
+    h.testResults.some((t) => t.passed > 0) &&
     h.diffStats.added === 0 &&
     h.diffStats.removed === 0
   );

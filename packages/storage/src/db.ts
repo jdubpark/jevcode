@@ -33,7 +33,7 @@ import type {
   Role,
   ValidationResult,
 } from "@jevcode/contracts";
-import { newId, nowIso, classifyDestructive } from "@jevcode/contracts";
+import { newId, nowIso, classifyDestructive, testRunOutcome } from "@jevcode/contracts";
 
 import {
   CommandRecordSchema,
@@ -96,6 +96,9 @@ export interface OverviewStateValue {
   narrative: OverviewSnapshot["narrative"];
 }
 
+/** Preference: the rows that an earlier version left in the instruction inbox were checked (flagInstructionsThatRan). */
+const EARLIER_INBOX_CHECKED_KEY = "inbox.earlierRowsChecked";
+
 const ComponentTextValueSchema = z.object({
   purpose: ComponentSchema.shape.purpose,
   role: RoleSchema,
@@ -147,7 +150,11 @@ export interface SessionRecord {
   resumeAttempts: number;
 }
 
-export type InstructionStatus = "pending" | "delivered" | "cancelled";
+/**
+ * pending: waits to be sent. launching: a process that runs it is being started; a row that is still here after the
+ * app stopped may or may not have run. delivered and cancelled are final.
+ */
+export type InstructionStatus = "pending" | "launching" | "delivered" | "cancelled";
 
 export type InstructionMode = "queue" | "steer";
 
@@ -355,14 +362,24 @@ export class JevcodeDb {
     return toStoredEvent(event);
   }
 
-  listEvents(sessionId: string, opts?: { fromSeq?: number; limit?: number }): StoredEvent[] {
+  /**
+   * A session's events after fromSeq, oldest first. order "desc" returns the newest `limit` rows instead, newest
+   * first, so a reader that wants a session's latest state does not get its first page. types keeps only those rows.
+   */
+  listEvents(
+    sessionId: string,
+    opts?: { fromSeq?: number; limit?: number; types?: readonly EventStoreType[]; order?: "asc" | "desc" },
+  ): StoredEvent[] {
     const fromSeq = opts?.fromSeq ?? 0;
     const limit = opts?.limit ?? 1000;
-    const rows = this.statements
+    const types = opts?.types ?? [];
+    const typeFilter = types.length === 0 ? "" : ` AND type IN (${types.map(() => "?").join(", ")})`;
+    // A type list has a variable number of placeholders, so that statement is not kept (see statements).
+    const rows = (types.length === 0 ? this.statements : this.db)
       .prepare(
-        "SELECT id, sessionId, seq, type, payloadJson, ts FROM events WHERE sessionId = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
+        `SELECT id, sessionId, seq, type, payloadJson, ts FROM events WHERE sessionId = ? AND seq > ?${typeFilter} ORDER BY seq ${opts?.order === "desc" ? "DESC" : "ASC"} LIMIT ?`,
       )
-      .all(sessionId, fromSeq, limit) as EventRow[];
+      .all(sessionId, fromSeq, ...types, limit) as EventRow[];
     return rows.map(toStoredEvent);
   }
 
@@ -640,13 +657,32 @@ export class JevcodeDb {
     return (row as SessionRecord | undefined) ?? undefined;
   }
 
+  /** A repository's sessions that have a task, newest first. Its draft session (no prompt yet) is not one of them. */
   listSessions(repoId: string, limit = 50): SessionRecord[] {
     const rows = this.statements
       .prepare(
-        "SELECT id, repoId, prompt, baseCommit, branch, state, lastEventSeq, startedAt, endedAt, createdAt, execution_claim_ts AS executionClaimTs, resume_attempts AS resumeAttempts FROM sessions WHERE repoId = ? ORDER BY startedAt DESC LIMIT ?",
+        "SELECT id, repoId, prompt, baseCommit, branch, state, lastEventSeq, startedAt, endedAt, createdAt, execution_claim_ts AS executionClaimTs, resume_attempts AS resumeAttempts FROM sessions WHERE repoId = ? AND prompt <> '' ORDER BY startedAt DESC LIMIT ?",
       )
       .all(repoId, limit) as SessionRecord[];
     return rows;
+  }
+
+  /**
+   * The repository's newest session that was opened but never given a task: no prompt, no events, no execution
+   * claim. Opening a repository reuses it, so each open does not leave another empty session behind.
+   */
+  findDraftSession(repoId: string): SessionRecord | undefined {
+    const row = this.statements
+      .prepare(
+        "SELECT id, repoId, prompt, baseCommit, branch, state, lastEventSeq, startedAt, endedAt, createdAt, execution_claim_ts AS executionClaimTs, resume_attempts AS resumeAttempts FROM sessions WHERE repoId = ? AND prompt = '' AND state = 'starting' AND lastEventSeq = 0 AND execution_claim_ts IS NULL ORDER BY startedAt DESC LIMIT 1",
+      )
+      .get(repoId) as unknown;
+    return (row as SessionRecord | undefined) ?? undefined;
+  }
+
+  /** The commit and branch a session starts from; a reused draft session takes the repository's current ones. */
+  setSessionBase(id: string, baseCommit: string, branch: string): void {
+    this.statements.prepare("UPDATE sessions SET baseCommit = ?, branch = ? WHERE id = ?").run(baseCommit, branch, id);
   }
 
   listSessionsByStates(states: readonly AgentState[]): SessionRecord[] {
@@ -679,6 +715,11 @@ export class JevcodeDb {
     return row?.resume_attempts ?? 0;
   }
 
+  /** A turn completed: the resume budget counts failed resumes in a row, so it starts over. */
+  resetResumeAttempts(id: string): void {
+    this.statements.prepare("UPDATE sessions SET resume_attempts = 0 WHERE id = ?").run(id);
+  }
+
   getResumeAttempts(id: string): number {
     const row = this.statements
       .prepare("SELECT resume_attempts FROM sessions WHERE id = ?")
@@ -686,12 +727,19 @@ export class JevcodeDb {
     return row?.resume_attempts ?? 0;
   }
 
-  setSessionPrompt(id: string, prompt: string): void {
-    this.statements.prepare("UPDATE sessions SET prompt = ? WHERE id = ?").run(prompt, id);
+  /** Stores the task. The task starts now: startedAt moves from the time the repository was opened to this call. */
+  setSessionPrompt(id: string, prompt: string, startedAt = nowIso()): void {
+    this.statements.prepare("UPDATE sessions SET prompt = ?, startedAt = ? WHERE id = ?").run(prompt, startedAt, id);
   }
 
+  /** Records when the session's last turn ended. A session that already has an end time keeps it. */
   setSessionEnded(id: string, endedAt = nowIso()): void {
-    this.statements.prepare("UPDATE sessions SET endedAt = ? WHERE id = ?").run(endedAt, id);
+    this.statements.prepare("UPDATE sessions SET endedAt = COALESCE(endedAt, ?) WHERE id = ?").run(endedAt, id);
+  }
+
+  /** A new turn started: the session is no longer ended. */
+  clearSessionEnded(id: string): void {
+    this.statements.prepare("UPDATE sessions SET endedAt = NULL WHERE id = ?").run(id);
   }
 
   // ------------------------------------------------------------------
@@ -702,10 +750,16 @@ export class JevcodeDb {
     return "sessionId, instructionId, mode, text, status, seq, createdAt, deliveredAt";
   }
 
+  /** The instructions that wait to be sent. Only these may be offered to an agent. */
   listPendingInstructions(sessionId: string): InstructionInboxRecord[] {
+    return this.listOpenInstructions(sessionId).filter((row) => row.status === "pending");
+  }
+
+  /** The instructions a person still has to know about: those that wait, and those that may have run. */
+  listOpenInstructions(sessionId: string): InstructionInboxRecord[] {
     const rows = this.db
       .prepare(
-        `SELECT ${this.selectInstructionColumns()} FROM instruction_inbox WHERE sessionId = ? AND status = 'pending' ORDER BY seq ASC`,
+        `SELECT ${this.selectInstructionColumns()} FROM instruction_inbox WHERE sessionId = ? AND status IN ('pending', 'launching') ORDER BY seq ASC`,
       )
       .all(sessionId) as InstructionInboxRecord[];
     return rows;
@@ -753,10 +807,28 @@ export class JevcodeDb {
     return upsert();
   }
 
+  /**
+   * Takes a waiting instruction for the process that is about to run it. False when it was taken before or cancelled,
+   * so it must not run. True for an id that is not in the inbox.
+   */
+  claimInstruction(sessionId: string, instructionId: string): boolean {
+    const { changes } = this.statements
+      .prepare("UPDATE instruction_inbox SET status = 'launching' WHERE sessionId = ? AND instructionId = ? AND status = 'pending'")
+      .run(sessionId, instructionId);
+    return changes > 0 || this.getInstruction(sessionId, instructionId) === undefined;
+  }
+
+  /** The instruction certainly did not run: it waits again. */
+  releaseInstruction(sessionId: string, instructionId: string): void {
+    this.statements
+      .prepare("UPDATE instruction_inbox SET status = 'pending' WHERE sessionId = ? AND instructionId = ? AND status = 'launching'")
+      .run(sessionId, instructionId);
+  }
+
   markInstructionDelivered(sessionId: string, instructionId: string): void {
     this.statements
       .prepare(
-        "UPDATE instruction_inbox SET status = 'delivered', deliveredAt = ? WHERE sessionId = ? AND instructionId = ?",
+        "UPDATE instruction_inbox SET status = 'delivered', deliveredAt = ? WHERE sessionId = ? AND instructionId = ? AND status IN ('pending', 'launching')",
       )
       .run(nowIso(), sessionId, instructionId);
   }
@@ -764,9 +836,26 @@ export class JevcodeDb {
   markInstructionCancelled(sessionId: string, instructionId: string): void {
     this.statements
       .prepare(
-        "UPDATE instruction_inbox SET status = 'cancelled' WHERE sessionId = ? AND instructionId = ?",
+        "UPDATE instruction_inbox SET status = 'cancelled' WHERE sessionId = ? AND instructionId = ? AND status <> 'delivered'",
       )
       .run(sessionId, instructionId);
+  }
+
+  /**
+   * For the start of the app, when no agent runs. Earlier versions left a queued instruction pending after it ran.
+   * A later turn that started with the same text says that it probably did, so the person decides about it. Done once
+   * for each database: this version leaves a row pending only when it did not run.
+   */
+  flagInstructionsThatRan(): void {
+    if (this.getPreference(EARLIER_INBOX_CHECKED_KEY) === true) return;
+    this.db
+      .prepare(
+        `UPDATE instruction_inbox SET status = 'launching' WHERE status = 'pending' AND EXISTS (
+           SELECT 1 FROM agent_events AS turn WHERE turn.sessionId = instruction_inbox.sessionId AND turn.type = 'agent_started'
+             AND turn.ts >= instruction_inbox.createdAt AND json_extract(turn.payloadJson, '$.prompt') = instruction_inbox.text)`,
+      )
+      .run();
+    this.setPreference(EARLIER_INBOX_CHECKED_KEY, true);
   }
 
   // ------------------------------------------------------------------
@@ -861,6 +950,14 @@ export class JevcodeDb {
   getDecisionCount(sessionId: string): number {
     const row = this.statements
       .prepare("SELECT COUNT(*) AS n FROM decisions WHERE sessionId = ?")
+      .get(sessionId) as { n: number };
+    return row.n;
+  }
+
+  /** Decisions still waiting for an answer, counted in SQL. */
+  getOpenDecisionCount(sessionId: string): number {
+    const row = this.statements
+      .prepare("SELECT COUNT(*) AS n FROM decisions WHERE sessionId = ? AND status = 'open'")
       .get(sessionId) as { n: number };
     return row.n;
   }
@@ -1036,6 +1133,13 @@ export class JevcodeDb {
           .all(limit) as { payloadJson: string }[]);
     return rows.map((row, i) =>
       parseWith(TelemetryEventSchema, row.payloadJson, `telemetry[${i}]`),
+    );
+  }
+
+  hasTelemetry(sessionId: string, type: string): boolean {
+    return (
+      this.statements.prepare("SELECT 1 FROM telemetry_events WHERE sessionId = ? AND type = ? LIMIT 1").get(sessionId, type) !==
+      undefined
     );
   }
 
@@ -1289,8 +1393,8 @@ export class JevcodeDb {
       .run(event.id, parsed.repoId, event.sessionId, event.seq, parsed.type, event.payloadJson, parsed.ts);
 
     if (parsed.type === "test_result") {
-      const validationId = `${parsed.runner}|${parsed.command}|${parsed.ts}`;
-      const status = parsed.failed > 0 ? "failed" : parsed.passed > 0 ? "passed" : "skipped";
+      const validationId = `${parsed.runner}|${parsed.commandId ?? parsed.command}|${parsed.ts}`;
+      const status = testRunOutcome(parsed);
       const validationPayload = JSON.stringify({
         id: validationId,
         kind: "test",

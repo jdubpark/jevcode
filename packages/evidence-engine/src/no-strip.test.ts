@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { canonicalJson, EvidenceFactSchema, type EvidenceFact } from "@jevcode/contracts";
 
 import { createCommandCollector } from "./collectors/commands.js";
-import { createGitCollector, type GitExec } from "./collectors/git.js";
+import { createGitCollector, STATUS_ARGS, type GitExec } from "./collectors/git.js";
 import { createRevertDetector } from "./collectors/revert.js";
 import { createTestCollector } from "./collectors/tests.js";
 
@@ -21,20 +21,22 @@ function expectNoStrip(fact: EvidenceFact | null): void {
 }
 
 const GIT_RESPONSES: Record<string, string> = {
-  "status --porcelain": " M src/app.ts\n",
-  "diff HEAD -- src/app.ts": [
-    "diff --git a/src/app.ts b/src/app.ts",
-    "--- a/src/app.ts",
-    "+++ b/src/app.ts",
-    "@@ -1 +1 @@",
-    "-export const port = 3000;",
-    "+export const port = 8080;",
-    "",
-  ].join("\n"),
-  "diff --numstat HEAD -- src/app.ts": "1\t1\tsrc/app.ts",
+  "rev-parse --verify -q HEAD": "HEAD\n",
+  [STATUS_ARGS.join(" ")]: " M src/app.ts\0",
 };
 
-const fakeGit: GitExec = async (args) => GIT_RESPONSES[args.join(" ")] ?? "";
+// The counts of every tracked file, then the patches.
+const TRACKED = `1\t1\tsrc/app.ts\0\0${[
+  "diff --git a/src/app.ts b/src/app.ts",
+  "--- a/src/app.ts",
+  "+++ b/src/app.ts",
+  "@@ -1 +1 @@",
+  "-export const port = 3000;",
+  "+export const port = 8080;",
+  "",
+].join("\n")}`;
+
+const fakeGit: GitExec = async (args) => args.includes("--numstat") ? TRACKED : GIT_RESPONSES[args.join(" ")] ?? "";
 
 describe("collector facts survive EvidenceFactSchema.parse unchanged", () => {
   it("detects a field the schema does not declare (control)", () => {
@@ -62,7 +64,7 @@ describe("collector facts survive EvidenceFactSchema.parse unchanged", () => {
   });
 
   it("git_hunk", async () => {
-    const collector = createGitCollector("/repo", "HEAD", { ...opts, execGit: fakeGit });
+    const collector = createGitCollector("/repo", { ...opts, execGit: fakeGit });
     const facts = await collector.collect();
     expect(facts).toHaveLength(1);
     for (const fact of facts) expectNoStrip(fact);

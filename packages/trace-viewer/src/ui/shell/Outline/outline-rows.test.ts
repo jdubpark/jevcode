@@ -272,9 +272,9 @@ describe("buildOutlineRows", () => {
   it("marks ≠ only on chapters that carry the claim finding, plus the Final claim", () => {
     const base = foldFixture("oauth");
     const claim = base.findings.find((finding) => finding.ruleId === "claim_contradicted");
-    const failing = base.chapters.find((chapter) => chapter.status === "failed");
+    const failing = base.chapters.find((chapter) => claim?.chapterIds.includes(chapter.id));
     expect(claim).toBeDefined();
-    expect(failing).toBeDefined();
+    expect(failing?.status).toBe("failed");
     // Model scoping (branch M) leaves the claim on the failing chapter only; the Outline follows the data.
     const session = {
       ...base,

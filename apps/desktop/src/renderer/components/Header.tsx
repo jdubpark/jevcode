@@ -1,15 +1,15 @@
-import { agentStateLabel, displayUntrusted, formatDuration } from "@jevcode/trace-viewer/model";
+import { displayUntrusted, formatDuration } from "@jevcode/trace-viewer/model";
 import { useEffect, useState } from "react";
 
 import type { RepoOpenedPayload, SessionStatePayload } from "../payload-types.js";
 import { Glyph } from "./glyph.js";
+import { promptFirstLine } from "./prompt-line.js";
+import { sessionStateLabel } from "./session-state-label.js";
 
 interface HeaderProps {
   repo: RepoOpenedPayload | null;
+  /** The shown session: its task is the breadcrumb, its start and end times the chip's duration. */
   sessionState: SessionStatePayload | null;
-  /** The active session's prompt (shown in the breadcrumb) and start time (the chip's elapsed time). */
-  sessionPrompt: string;
-  sessionStartedAt: string | null;
   terminalOpen: boolean;
   debugOpen: boolean;
   onOpenRepo: () => void;
@@ -29,13 +29,15 @@ export function repoDisplayName(repo: RepoOpenedPayload): string {
   return displayUntrusted(name);
 }
 
-function stateChipText(state: SessionStatePayload, startedAt: string | null, now: number): string {
-  const label = agentStateLabel(state.state);
-  if (startedAt === null) return label;
-  const started = Date.parse(startedAt);
-  if (!Number.isFinite(started)) return label;
-  const end = LIVE_STATES.has(state.state) ? now : Date.parse(state.ts);
-  if (!Number.isFinite(end)) return label;
+/**
+ * The state with how long the task ran: up to now while it is live, up to its stored end once it ended. A session
+ * with no stored end (paused, or ended by a crash) shows the state alone, since its duration is not known.
+ */
+function stateChipText(state: SessionStatePayload, now: number): string {
+  const label = sessionStateLabel(state);
+  const started = Date.parse(state.startedAt ?? "");
+  const end = LIVE_STATES.has(state.state) ? now : Date.parse(state.endedAt ?? "");
+  if (!Number.isFinite(started) || !Number.isFinite(end)) return label;
   return `${label} · ${formatDuration(Math.max(0, end - started))}`;
 }
 
@@ -50,7 +52,9 @@ export function Header(props: HeaderProps) {
     return () => clearInterval(timer);
   }, [live, sessionState?.sessionId]);
 
-  const prompt = props.sessionPrompt.trim();
+  const prompt = (sessionState?.prompt ?? "").trim();
+  // A draft session has no task yet: there is nothing to time and no trace to open.
+  const task = sessionState !== null && prompt.length > 0 ? sessionState : null;
   return (
     <header className="header">
       <span className="header-brand">jevcode</span>
@@ -66,7 +70,7 @@ export function Header(props: HeaderProps) {
                   /
                 </span>
                 <span className="crumb-task" title={displayUntrusted(prompt, { multiline: true })}>
-                  {displayUntrusted(prompt)}
+                  {displayUntrusted(promptFirstLine(prompt))}
                 </span>
               </>
             ) : null}
@@ -75,10 +79,10 @@ export function Header(props: HeaderProps) {
           <span className="crumb-repo">No repository open</span>
         )}
       </div>
-      {sessionState ? (
-        <span className={`chip agent-${sessionState.state}`}>
+      {task ? (
+        <span className={`chip agent-${task.state}`}>
           <span className="chip-dot" aria-hidden="true" />
-          {stateChipText(sessionState, props.sessionStartedAt, now)}
+          {stateChipText(task, now)}
         </span>
       ) : null}
       <div className="header-actions">
@@ -114,11 +118,11 @@ export function Header(props: HeaderProps) {
           type="button"
           className="quiet-action"
           onClick={props.onOpenTrace}
-          disabled={!props.sessionState}
+          disabled={task === null}
           title={
-            props.sessionState
+            task !== null
               ? "Open this session's trace in a new window"
-              : "Open a session to see its trace"
+              : "Start a task to see its trace"
           }
         >
           <Glyph name="trace" />

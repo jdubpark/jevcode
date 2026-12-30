@@ -31,10 +31,27 @@ import {
 import pty, { type IPty } from "node-pty";
 
 import { detectAuthFailure } from "./auth.js";
-import { extractCodexThreadId, mapCodexJsonlEvent } from "./jsonl.js";
+import { extractCodexThreadId, mapCodexJsonlEvent, reportsCodexTurn } from "./jsonl.js";
 import { initialTranscriptState, parseTranscriptLine } from "./fallback.js";
 
 export type InstructionDeliveryStatus = "delivered" | "queued" | "declined";
+
+/**
+ * The lasting record of which instructions ran. The adapter asks it before each launch, so that a repeated offer, a
+ * late cancel or a crash cannot make one instruction run twice.
+ */
+export interface InstructionDelivery {
+  /** The instructions that have not run, oldest first. The adapter may hold only some of them. */
+  waiting(): readonly AgentInstruction[];
+  /** Called right before the process that runs the instruction starts. False: it was taken or cancelled, do not run it. */
+  claim(instructionId: string): boolean;
+  /** Codex reported the turn that runs the instruction. */
+  delivered(instructionId: string): void;
+  /** The instruction certainly did not run, so it waits again. */
+  release(instructionId: string): void;
+  /** The process ended before Codex reported a turn, and nothing says whether the instruction ran. It is not run again. */
+  unknown(instructionId: string): void;
+}
 
 export interface CodexAdapterOptions {
   binPath?: string;
@@ -45,6 +62,7 @@ export interface CodexAdapterOptions {
   sessionId?: string;
   warn?: (message: string) => void;
   instructionStore?: InstructionStore;
+  delivery?: InstructionDelivery;
 }
 
 const DEFAULT_SANDBOX_ARGS = ["--dangerously-bypass-approvals-and-sandbox"];
@@ -83,9 +101,9 @@ export class CodexAdapter implements DeliveryAwareCodingAgentAdapter
 
   private readonly ops = new SerialQueue();
   private readonly queue: InstructionQueue;
+  private readonly delivery: InstructionDelivery | undefined;
 
   private ptyProc: IPty | null = null;
-  private suppressedExits = new Set<IPty>();
   private state: AgentState = "starting";
   private sessionId = "";
   private threadId: string | null = null;
@@ -100,6 +118,8 @@ export class CodexAdapter implements DeliveryAwareCodingAgentAdapter
   private model: string | undefined;
   private reasoningEffort: string | undefined;
   private deliveredIds = new Set<string>();
+  /** The instruction that the running process was started with, until Codex reports its turn or the process ends. */
+  private launching: Pick<AgentInstruction, "id" | "text" | "mode"> | null = null;
   private autoRelayArmed = true;
   private threadWaiters: { resolve: (ok: boolean) => void; timer: NodeJS.Timeout }[] =
     [];
@@ -123,6 +143,7 @@ export class CodexAdapter implements DeliveryAwareCodingAgentAdapter
     this.pinnedSessionId = options.sessionId;
     this.warnFn = options.warn ?? ((message) => console.warn(message));
     this.queue = new InstructionQueue({ store: options.instructionStore });
+    this.delivery = options.delivery;
   }
 
   private warn(message: string): void {
@@ -205,15 +226,8 @@ export class CodexAdapter implements DeliveryAwareCodingAgentAdapter
         input.prompt,
       ];
 
-      this.emit({
-        type: "agent_started",
-        sessionId,
-        prompt: input.prompt,
-        ts: this.now(),
-      });
-      this.applyEvent("agent_started");
-
       this.spawnProcess(args, input.cwd, input.env);
+      this.started(input.prompt);
 
       return {
         sessionId,
@@ -234,14 +248,10 @@ export class CodexAdapter implements DeliveryAwareCodingAgentAdapter
           `codex instruction sessionId ${input.sessionId} does not match session ${this.sessionId}`,
         );
       }
-      let status: InstructionDeliveryStatus;
-      if (input.mode === "steer") {
-        status = await this.deliverSteer(input.id, input.text);
-      } else {
-        status = this.enqueueInstruction(input.id, input.text);
-      }
-      this.emitUserMessage(input.text);
-      return status;
+      if (this.holds(input.id)) return "queued";
+      return input.mode === "steer"
+        ? this.deliverSteer(input.id, input.text)
+        : this.enqueueInstruction(input.id, input.text);
     });
   }
 
@@ -256,7 +266,6 @@ export class CodexAdapter implements DeliveryAwareCodingAgentAdapter
       } else {
         this.enqueueInstruction(instructionId, text);
       }
-      this.emitUserMessage(text);
       this.applyEvent("decision_resolved");
     });
   }
@@ -281,20 +290,15 @@ export class CodexAdapter implements DeliveryAwareCodingAgentAdapter
 
   async resume(): Promise<void> {
     return this.ops.run(() => {
-      if (this.ptyProc !== null) {
+      // A process whose turn has ended takes nothing more, although it may not have exited yet.
+      if (this.ptyProc !== null && !this.terminalEventSeen) {
         this.write("\n");
         this.applyEvent("resumed");
         return;
       }
       if (this.threadId !== null) {
         this.autoRelayArmed = true;
-        const next = this.queue.pending()[0];
-        if (next !== undefined) {
-          this.queue.markDelivered(next.id);
-          this.spawnResume(next.text);
-        } else {
-          this.spawnResume("Continue the task.");
-        }
+        if (!this.launchNextWaiting()) this.spawnResume("Continue the task.");
         return;
       }
       this.warn(`resume() ignored: codex session is not running (state ${this.state})`);
@@ -307,6 +311,7 @@ export class CodexAdapter implements DeliveryAwareCodingAgentAdapter
         this.warn(`stop() ignored: codex session is not running (state ${this.state})`);
         return;
       }
+      this.settleLaunch("unknown");
       this.terminalEventSeen = true;
       this.ptyProc?.kill();
       this.ptyProc = null;
@@ -336,10 +341,18 @@ export class CodexAdapter implements DeliveryAwareCodingAgentAdapter
     return [];
   }
 
+  /** It waits here for a resume or the end of the turn, or the running process was started with it. */
+  private holds(id: string): boolean {
+    return this.launching?.id === id || this.queue.pending().some((entry) => entry.id === id);
+  }
+
   private enqueueInstruction(
     id: string,
     text: string,
   ): InstructionDeliveryStatus {
+    if (this.deliveredIds.has(id)) {
+      return "delivered";
+    }
     if (this.ptyProc === null && this.threadId === null) {
       return "declined";
     }
@@ -349,6 +362,7 @@ export class CodexAdapter implements DeliveryAwareCodingAgentAdapter
       text,
       mode: "queue",
     });
+    this.emitUserMessage(text);
     return "queued";
   }
 
@@ -360,17 +374,68 @@ export class CodexAdapter implements DeliveryAwareCodingAgentAdapter
       return "delivered";
     }
     const relaunchable = await this.ensureRelaunchable();
-    if (!relaunchable) {
+    if (!relaunchable || !this.claim(id)) {
       return "declined";
     }
-    this.deliveredIds.add(id);
     if (this.ptyProc !== null && !this.terminalEventSeen) {
       // D10: the running turn ends because of the steer, not a failure.
       this.reportInterrupt("steer");
     }
     this.terminateRunningProcess();
-    this.spawnResume(text);
-    return "delivered";
+    this.launchClaimed({ id, text, mode: "steer" });
+    this.emitUserMessage(text);
+    return "queued";
+  }
+
+  private claim(id: string): boolean {
+    return this.delivery?.claim(id) ?? true;
+  }
+
+  /** Runs a claimed instruction in a new process of the thread. settleLaunch says later whether it ran. */
+  private launchClaimed(instruction: Pick<AgentInstruction, "id" | "text" | "mode">): void {
+    this.settleLaunch("unknown");
+    this.launching = instruction;
+    try {
+      this.spawnResume(instruction.text);
+    } catch (error) {
+      this.settleLaunch("release");
+      throw error;
+    }
+  }
+
+  /** What became of the instruction that the process was started with. Only a released one can be launched again. */
+  private settleLaunch(outcome: "delivered" | "release" | "unknown"): void {
+    const launched = this.launching;
+    if (launched === null) return;
+    this.launching = null;
+    if (outcome === "release") {
+      this.queue.enqueue({ ...launched, sessionId: this.sessionId });
+    } else {
+      this.queue.markDelivered(launched.id);
+    }
+    if (outcome === "delivered") this.deliveredIds.add(launched.id);
+    this.delivery?.[outcome](launched.id);
+  }
+
+  /**
+   * Runs the oldest instruction of the lasting record that has not run, then what was sent here without one. False
+   * when nothing waits.
+   */
+  private launchNextWaiting(): boolean {
+    this.settleLaunch("unknown");
+    const held = this.queue.pending();
+    const isHeld = (id: string): boolean => held.some((entry) => entry.id === id);
+    for (const next of [...(this.delivery?.waiting() ?? []), ...held]) {
+      if (!this.claim(next.id)) {
+        this.queue.cancel(next.id);
+        continue;
+      }
+      this.launchClaimed(next);
+      // One that was never taken, such as a steer that gave up on a slow start, is said here for the first time.
+      if (!isHeld(next.id)) this.emitUserMessage(next.text);
+      return true;
+    }
+    return false;
   }
 
   private ensureRelaunchable(): Promise<boolean> {
@@ -405,7 +470,6 @@ export class CodexAdapter implements DeliveryAwareCodingAgentAdapter
       return;
     }
     this.terminalEventSeen = true;
-    this.suppressedExits.add(this.ptyProc);
     this.ptyProc.kill();
   }
 
@@ -443,17 +507,22 @@ export class CodexAdapter implements DeliveryAwareCodingAgentAdapter
         : []),
       promptText,
     ];
+    this.spawnProcess(args, this.cwd, {});
     this.state = "starting";
     // One turn per Codex process: every event of the relaunched process
     // carries the new turn id.
     this.context = { ...this.context, turnId: newId("turn") };
+    this.started(promptText);
+  }
+
+  /** Recorded once the process exists. Its output arrives later, so this is still the turn's first event. */
+  private started(prompt: string): void {
     this.emit({
       type: "agent_started",
       sessionId: this.sessionId,
-      prompt: promptText,
+      prompt,
       ts: this.now(),
     });
-    this.spawnProcess(args, this.cwd, {});
     this.applyEvent("agent_started");
   }
 
@@ -462,6 +531,20 @@ export class CodexAdapter implements DeliveryAwareCodingAgentAdapter
     cwd: string,
     extraEnv: Record<string, string>,
   ): void {
+    let proc: IPty;
+    try {
+      proc = pty.spawn(this.binPath, args, {
+        name: "xterm-256color",
+        cols: 120,
+        rows: 30,
+        cwd,
+        env: { ...process.env, ...this.extraEnv, ...extraEnv },
+      });
+    } catch (error) {
+      // Nothing has changed: no process runs, and the caller can ask again.
+      throw new Error(`Codex could not be started (${error instanceof Error ? error.message : String(error)}). Try again.`);
+    }
+    this.ptyProc = proc;
     this.terminalEventSeen = false;
     this.interruptedProc = null;
     this.interruptReported = false;
@@ -470,31 +553,19 @@ export class CodexAdapter implements DeliveryAwareCodingAgentAdapter
     this.lineBuffer = "";
     this.transcriptState = initialTranscriptState();
 
-    const previous = this.ptyProc;
-    if (previous !== null) {
-      this.suppressedExits.add(previous);
-    }
-
-    const proc = pty.spawn(this.binPath, args, {
-      name: "xterm-256color",
-      cols: 120,
-      rows: 30,
-      cwd,
-      env: { ...process.env, ...this.extraEnv, ...extraEnv },
+    proc.onData((data) => {
+      if (this.ptyProc === proc) this.handleData(data);
     });
-    this.ptyProc = proc;
-
-    proc.onData((data) => this.handleData(data));
     proc.onExit(({ exitCode, signal }) => {
+      // The end of a process that a later one replaced says nothing about the session.
+      if (this.ptyProc !== null && this.ptyProc !== proc) return;
       this.clearStallWatchdog();
-      if (this.suppressedExits.delete(proc)) {
-        return;
-      }
-      if (this.ptyProc === proc) {
-        this.ptyProc = null;
-      }
-      const code =
-        (signal ?? 0) > 0 && exitCode === 0 ? 128 + (signal ?? 0) : exitCode;
+      this.ptyProc = null;
+      const signalled = (signal ?? 0) > 0;
+      const code = signalled && exitCode === 0 ? 128 + (signal ?? 0) : exitCode;
+      // Codex ended with an error of its own before it reported a turn: the instruction did not run.
+      const failedAlone = code !== 0 && !signalled && this.interruptedProc !== proc && this.useJson;
+      this.settleLaunch(failedAlone ? "release" : "unknown");
       if (!this.terminalEventSeen && this.interruptedProc === proc) {
         this.reportInterrupt("interrupt");
       } else if (!this.terminalEventSeen) {
@@ -559,6 +630,7 @@ export class CodexAdapter implements DeliveryAwareCodingAgentAdapter
         this.threadId = threadId;
         this.flushThreadWaiters(true);
       }
+      if (reportsCodexTurn(raw)) this.settleLaunch("delivered");
       for (const event of mapCodexJsonlEvent(raw, this.context)) {
         this.dispatchEvent(event);
       }
@@ -629,14 +701,8 @@ export class CodexAdapter implements DeliveryAwareCodingAgentAdapter
       if (!this.autoRelayArmed) {
         return;
       }
-      const next = this.queue.pending()[0];
-      if (next === undefined) {
-        return;
-      }
-      this.autoRelayArmed = false;
-      this.queue.markDelivered(next.id);
       try {
-        this.spawnResume(next.text);
+        if (this.launchNextWaiting()) this.autoRelayArmed = false;
       } catch (error) {
         this.warn(`queued instruction delivery failed: ${String(error)}`);
       }

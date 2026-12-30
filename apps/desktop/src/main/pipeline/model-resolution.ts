@@ -8,6 +8,7 @@ import type {
   ModelSelectionResult,
   ModelSelector,
 } from "./model-selection.js";
+import { redactText } from "./redactor.js";
 import type { RepoContext } from "./repo-context.js";
 
 export interface ModelResolutionDeps {
@@ -63,8 +64,9 @@ export async function resolveSessionModelSelection(
     parseBudgetNumber(deps.env("JEVCODE_USAGE_BUDGET")) ??
     budgetFractionNumber(prefs.usageBudgetFraction);
   const repoContext = await deps.deriveContext(input.repoPath);
+  // The scoring request can go to a provider. The coding agent gets the task as typed.
   const request: ModelSelectionRequest = {
-    prompt: input.prompt,
+    prompt: redactText(input.prompt).text,
     repoContext,
     usageBudgetFraction,
   };
