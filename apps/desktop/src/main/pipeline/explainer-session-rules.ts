@@ -19,6 +19,7 @@ import {
   agentEventLabel,
   clampMeta,
   componentIdForPath,
+  runKey,
   stepHeadline,
   truncateMiddle,
   type OverviewModel,
@@ -101,7 +102,7 @@ export function repoRelative(repoRoot: string, path: string): string {
 export function latestTestRuns(session: TraceSession): Step[] {
   return lastTestRuns(
     session.steps.filter((step) => step.tests !== undefined && step.status !== "running"),
-    (step) => step.target ?? step.id,
+    runKey,
     (step) => (step.tests === undefined || step.status === "failed" ? "failed" : testRunOutcome(step.tests)),
   ).sort((a, b) => a.firstSeq - b.firstSeq);
 }

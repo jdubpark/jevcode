@@ -66,6 +66,7 @@ import {
   surfaceIdForDecision,
   surfaceIdForDiff,
   surfaceIdForUnit,
+  uiStageContext,
   COMPLETION_SURFACE_ID,
   TERMINAL_SURFACE_ID,
   type UiStageContext,
@@ -117,12 +118,27 @@ function createSlicer(main: MainSlicer, isStopped: () => boolean, beforeYield: (
 }
 
 const RESUME_BUDGET = 3;
+/** The telemetry row for the change units that the person accepted in a review. */
+const CHANGES_ACCEPTED = "changes_accepted";
 /** The longest time that reading the agent's last edits can hold back a stop. */
 const LAST_READ_WAIT_MS = 5_000;
 
 /** What the window shows when it asks a session's agent for something the agent can no longer do. */
 export const SESSION_ENDED_MESSAGE =
   "This session's agent is no longer running, so it can't be continued. Start a new task instead.";
+
+/**
+ * The record with the id of the command it names. The id is given before redaction, which can make two commands read
+ * the same. A session runs its commands in one folder, so the text is enough. A record that is played back keeps the
+ * id it was stored with.
+ */
+function withCommandId(record: IngestibleRecord, ids: Map<string, string>): IngestibleRecord {
+  if (!("command" in record) || record.commandId !== undefined) return record;
+  const text = record.command.trim();
+  const commandId = ids.get(text) ?? newId("cmd");
+  ids.set(text, commandId);
+  return { ...record, commandId };
+}
 
 /** How an agent ends a turn by itself. */
 type TurnEnd = "completed" | "failed";
@@ -145,6 +161,10 @@ interface ActiveSession {
   stores: PipelineStores;
   client: JevClient;
   facts: EvidenceFact[];
+  /** The id of each distinct command, by its text before redaction. The text stays in memory only. */
+  commandIds: Map<string, string>;
+  /** When the person last accepted each change unit. It says nothing about test results. */
+  acceptedAt: Map<string, string>;
   unitState: Map<string, JevStageUnitState & { coreSignature: string }>;
   surfaces: Map<string, SurfaceRecord>;
   openDecisions: Set<string>;
@@ -246,6 +266,8 @@ export class PipelineRuntime {
       stores,
       client: this.opts.jevClient ?? this.opts.createJevClient?.() ?? createJevClient(),
       facts: [],
+      commandIds: new Map(),
+      acceptedAt: new Map(),
       unitState: new Map(),
       surfaces: new Map(),
       openDecisions: new Set(),
@@ -483,7 +505,7 @@ export class PipelineRuntime {
     record: IngestibleRecord,
   ): void {
     const sessionId = session.sessionId;
-    const redacted = redactRecord(record);
+    const redacted = redactRecord(withCommandId(record, session.commandIds));
     if (redacted.count > 0) this.recordTelemetry(session, "redaction", { count: redacted.count });
     if (EvidenceFactSchema.safeParse(record).success) {
       const fact = redacted.record as EvidenceFact;
@@ -873,19 +895,16 @@ export class PipelineRuntime {
     const units = this.opts.db
       .listChangeUnits(sessionId)
       .filter((unit) => changeUnitId === undefined || unit.id === changeUnitId);
-    for (const unit of units) {
-      const validated: ChangeUnit = { ...unit, status: "validated" };
-      // Written to the database directly, not through the coordinator's StorageChangeUnitStore: this is intentional
-      // (final review A M-2), so do not route it through the store. The write appends its change_unit row, so no row
-      // is lost, and it moves the database's change_unit projection version, so the store's cached list
-      // (ChangeUnitList) reads this unit again on its next call. The store's lastJson keeps the unit as the projection
-      // last wrote it, which only decides whether the store's own next write of that unit is skipped
-      // (storage-stores.test.ts covers both reads).
-      this.opts.db.upsertChangeUnit(validated);
-      this.opts.emit(MainToRendererChannels.changeUnitUpsert, {
-        sessionId,
-        changeUnit: validated,
-      });
+    if (units.length > 0) {
+      const ts = this.nowIso();
+      const changeUnitIds = units.map((unit) => unit.id);
+      this.opts.db.appendTelemetry(CHANGES_ACCEPTED, { changeUnitIds }, sessionId);
+      const session = this.sessions.get(sessionId);
+      if (session !== undefined) {
+        for (const id of changeUnitIds) session.acceptedAt.set(id, ts);
+        // The review shows how much of it is accepted.
+        if (session.surfaces.has(COMPLETION_SURFACE_ID)) this.emitCompletionSurface(session);
+      }
     }
     if (updateTest !== undefined && updateTest.trim().length > 0) {
       await this.sendInstruction(sessionId, {
@@ -1503,7 +1522,7 @@ export class PipelineRuntime {
     session: ActiveSession,
     snapshot: ReturnType<PipelineCoordinator["snapshot"]>,
   ): UiStageContext {
-    return {
+    return uiStageContext({
       sessionId: session.sessionId,
       facts: session.facts,
       decisions: snapshot.decisions,
@@ -1512,7 +1531,11 @@ export class PipelineRuntime {
       graphEdges: snapshot.graphEdges,
       agentEvents: this.opts.db.listAgentEvents(session.sessionId),
       units: snapshot.units,
-    };
+      // A unit that changed since counts as not accepted.
+      acceptedUnits: snapshot.units.filter(
+        (unit) => unit.status !== "superseded" && (session.acceptedAt.get(unit.id) ?? "") >= unit.updatedAt,
+      ).length,
+    });
   }
 
   private emitCompletionSurface(
