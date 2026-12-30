@@ -210,9 +210,10 @@ failed in a row, counted over all checkouts), `since`, `lastError` and
 `lastSuccess`. From three failures in a row, `jevcode show` and `jevcode status`
 start with a warning and the last error. One successful brief clears it. Skips, a
 checkout that moved during the run and a cancelled run do not count. A wrapper
-that starts the hook can read this file to show the same warning. Automatic runs read the session
-transcript's tail, not its beginning, so a long live session contributes its
-recent activity.
+that starts the hook can read this file to show the same warning.
+
+Automatic runs read the session transcript's tail, not its beginning, so a long
+live session contributes its recent activity.
 
 ## Host integration
 

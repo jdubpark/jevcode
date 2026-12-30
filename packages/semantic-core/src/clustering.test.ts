@@ -452,6 +452,39 @@ describe("clustering: validation and failure attachment", () => {
     expect(stale?.category).toBe("tests");
     expect(stale?.status).toBe("failed");
   });
+
+  it("takes a unit's status from its latest run, also after an idle gap and for a unit only a failure created", () => {
+    const red = (minute: number, seqNo: number) =>
+      seq({
+        fact: testResult(tsOf(minute, 10), {
+          failed: 1,
+          failures: [{ file: "tests/price.test.ts", testName: "adds tax", message: "boom" }],
+        }),
+        factId: `red${seqNo}`,
+        seq: seqNo,
+        batchId: minute * 120 + 20,
+      });
+    const green = (minute: number, seqNo: number, command?: string) =>
+      seq({
+        fact: testResult(tsOf(minute, 30), { passed: 3, ...(command === undefined ? {} : { command }) }),
+        factId: `green${seqNo}`,
+        seq: seqNo,
+        batchId: minute * 120 + 60,
+      });
+    const edit = seq({ fact: hunk("src/price.ts", tsOf(0, 0)), factId: "edit", seq: 1, batchId: 0 });
+    const statuses = (facts: Parameters<typeof run>[0]) =>
+      Object.fromEntries(run(facts).units.map((unit) => [unit.files.join(), unit.status]));
+
+    expect(statuses([edit, red(0, 2)])).toEqual({ "src/price.ts": "failed", "tests/price.test.ts": "failed" });
+    expect(statuses([edit, green(0, 2), red(5, 3)])).toMatchObject({ "tests/price.test.ts": "failed" });
+    // The pass comes five minutes later, in another idle bucket and with no edit in between.
+    expect(statuses([edit, red(0, 2), green(5, 3)])).toEqual({ "src/price.ts": "validated", "tests/price.test.ts": "validated" });
+    expect(statuses([edit, red(0, 2), green(5, 3), red(10, 4)])).toMatchObject({ "tests/price.test.ts": "failed" });
+    // Another command passing says nothing about the tests that failed.
+    expect(statuses([edit, red(0, 2), green(0, 3, "pnpm test:other")])).toEqual({ "src/price.ts": "failed", "tests/price.test.ts": "failed" });
+    const fix = seq({ fact: hunk("src/price.ts", tsOf(0, 20)), factId: "fix", seq: 3, batchId: 40 });
+    expect(statuses([edit, red(0, 2), fix, green(0, 4, "pnpm test:other")])).toMatchObject({ "src/price.ts": "validated" });
+  });
 });
 
 describe("clustering: passing-run attachment (SPEC 6.3)", () => {
