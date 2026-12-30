@@ -235,7 +235,7 @@ type NormalizedAgentEvent =
 // commandId?: string   // optional; which command of the session this is, see below
 ```
 
-`commandId` says which records are about the same command. The runtime gives each distinct command text of a session a random id at the ingestion door, before redaction, because redaction can make two commands read the same (`DB_PASSWORD=… pytest a.py` and `DB_PASSWORD=… pytest b.py`). The text it compares is the whole command, trimmed at the ends; a session runs its commands in one folder. The text stays in memory, and only the id is stored. Every comparison of commands uses the id. Rows that an earlier version stored have none and are compared by their stored text.
+`commandId` says which records are about the same command. The runtime gives each distinct command text of a session a random id at the ingestion door, before redaction, because redaction can make two commands read the same (`DB_PASSWORD=… pytest a.py` and `DB_PASSWORD=… pytest b.py`). The text it compares is the whole command, trimmed at the ends; a session runs its commands in one folder. The text stays in memory, and only the id is stored. The id alone decides whether two test runs ran the same command. Rows that an earlier version stored have none and are compared by their stored text.
 
 Two more row types are written by the explainer stage into the event store (not by an agent adapter) and read by the trace viewer: `overview_snapshot` (the codebase map snapshot, at most 512 KB per row) and `explainer` (narrator output: session story, whys, highlights). Their schemas are in `packages/contracts/src/overview.ts`; see the console spec §5.
 

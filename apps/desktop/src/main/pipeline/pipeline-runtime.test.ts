@@ -1652,7 +1652,7 @@ describe("PipelineRuntime completion review", () => {
       { edits: "tests/test_a.py" },
       { command: "pytest tests/test_a.py", runner: "pytest", exitCode: 0, passed: 1 },
     ]);
-    expect(review.failures).toMatchObject([{ title: "2 failing tests", command: "pytest -q", note: expect.stringContaining("A different test command passed after this run.") }]);
+    expect(review.failures).toMatchObject([{ title: "2 failing tests", command: "pytest -q", note: "The output names 1 of the 2 failing tests. A different test command passed after this run. This one has not passed since." }]);
     expect(review.summary).toContain("2 failing test(s)");
     expect(review.rows).toEqual(["pytest tests/test_a.py: passed", "pytest -q: failed"]);
     expect(review.units).not.toContain("validated");

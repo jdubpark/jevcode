@@ -165,8 +165,9 @@ function failureData(
   ctx: UiStageContext,
 ): FailureData {
   const count = failedTests(run);
+  const named = run.failures.length;
   const notes = [
-    ...(run.failures.length > 0 && run.failures.length < count ? [`The output names ${run.failures.length} of the ${count} failing tests.`] : []),
+    ...(named < count ? [named === 0 ? "The output does not name the failing tests." : `The output names ${named} of the ${count} failing tests.`] : []),
     ...(run.exitCode === undefined ? ["The exit code was not reported."] : []),
     ...(otherPassedLater ? ["A different test command passed after this run. This one has not passed since."] : []),
   ];
@@ -289,9 +290,9 @@ export function compileCompletionSurface(ctx: UiStageContext): JsonRenderSpec {
     const title =
       count === 0
         ? "Test run failed"
-        : count === 1
-          ? `Failing test: ${firstFailure?.testName ?? "not named"}`
-          : `${count} failing tests`;
+        : count === 1 && firstFailure !== undefined
+          ? `Failing test: ${firstFailure.testName}`
+          : `${count} failing test${count === 1 ? "" : "s"}`;
     elements[id] = { type: "FailureAnalysis", props: { ...failureData(failed, run.failures, title, ctx) }, children: [] };
     children.push(id);
   }
