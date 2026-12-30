@@ -4,6 +4,7 @@ import type React from "react";
 import type { CanvasFrame } from "../../../layout/canvas-layout.js";
 import {
   displayUntrusted,
+  editTotals,
   formatDuration,
   formatOffset,
   testsSpec,
@@ -252,8 +253,7 @@ function TestsGraphic({ spec, run, nowMs }: { spec: Extract<GraphicSpec, { kind:
 function EditSummary({ steps }: { steps: readonly Step[] }): React.JSX.Element | null {
   const edits = steps.filter((step) => step.edit !== undefined);
   if (edits.length === 0) return null;
-  const added = edits.reduce((sum, step) => sum + (step.edit?.added ?? 0), 0);
-  const removed = edits.reduce((sum, step) => sum + (step.edit?.removed ?? 0), 0);
+  const { added, removed } = editTotals(edits);
   const files = new Set(edits.map((step) => step.edit?.path)).size;
   return (
     <div className={styles.meta}>

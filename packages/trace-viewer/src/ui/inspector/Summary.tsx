@@ -9,6 +9,7 @@ import {
   compareFindings,
   describeGraphic,
   displayUntrusted,
+  editTotals,
   exitLabel,
   formatDuration,
   formatOffset,
@@ -554,18 +555,14 @@ const statsCache = new WeakMap<TraceSession, SessionStats>();
 function sessionStats(session: TraceSession): SessionStats {
   const cached = statsCache.get(session);
   if (cached !== undefined) return cached;
-  const stats: SessionStats = { commands: 0, failedCommands: 0, edits: 0, added: 0, removed: 0, lastTests: undefined };
+  const stats: SessionStats = { commands: 0, failedCommands: 0, edits: 0, lastTests: undefined, ...editTotals(session.steps) };
   for (const step of session.steps) {
     if (testsSpec(step) !== null) stats.lastTests = step;
     if (step.command !== undefined) {
       stats.commands += 1;
       if (step.status === "failed") stats.failedCommands += 1;
     }
-    if (step.edit !== undefined) {
-      stats.edits += 1;
-      stats.added += step.edit.added;
-      stats.removed += step.edit.removed;
-    }
+    if (step.edit !== undefined) stats.edits += 1;
   }
   statsCache.set(session, stats);
   return stats;

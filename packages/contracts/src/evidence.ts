@@ -73,6 +73,9 @@ export const EvidenceFactSchema = z.discriminatedUnion("type", [
     isFormattingOnly: z.boolean(),
     isConfigOnly: z.boolean(),
     isLockfile: z.boolean(),
+    // The file's changed lines since the session's base commit. `added`, `removed` and `diff` start at the base of the
+    // agent's turn. Absent when both bases are the same commit, and on rows stored before 2026-12-30.
+    sessionTotal: z.object({ added: z.number().int().nonnegative(), removed: z.number().int().nonnegative() }).optional(),
     diff: GitHunkDiffSchema.optional(),
   }),
   z.object({

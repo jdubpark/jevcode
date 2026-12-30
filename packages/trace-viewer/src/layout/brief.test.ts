@@ -1,7 +1,7 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 
-import { foldRows, pickGraphic, type TraceSession } from "../model/index.js";
+import { editTotals, foldRows, pickGraphic, type TraceSession } from "../model/index.js";
 import { arbTraceSession } from "../test-support/arbitraries.js";
 import { buildSession } from "../test-support/session-builder.js";
 import { TraceBuilder, testMeta } from "../test-support/trace-builder.js";
@@ -72,6 +72,25 @@ describe("buildBrief (spec §3.3, §8.4)", () => {
     const session = fold(b, "completed");
     const identity = buildBrief(session, buildTraceIndex(session)).changes.find((change) => change.unitId === "unit:cu_identity");
     expect(identity).toMatchObject({ added: 41, removed: 12, tests: { passed: 14, failed: 1 }, attention: true });
+  });
+
+  it("counts a file once, by its last hunk, from the start of the session", () => {
+    const b = new TraceBuilder();
+    b.agent({ type: "agent_started", prompt: "p" });
+    // Two polls of one turn. Each counts from the start of the turn.
+    b.fact(hunk("src/a.ts", 10, 0), "fact_1");
+    b.fact(hunk("src/a.ts", 40, 0), "fact_2");
+    b.fact(hunk("src/b.ts", 5, 2), "fact_b");
+    b.agent({ type: "agent_completed" });
+    // The agent committed, so the next turn starts from there.
+    b.agent({ type: "agent_started", prompt: "p" });
+    b.fact({ ...hunk("src/a.ts", 1, 0), sessionTotal: { added: 41, removed: 0 } }, "fact_3");
+    b.unit({ id: "cu_a", files: ["src/a.ts", "src/b.ts"], evidence: ["fact_1", "fact_2", "fact_b", "fact_3"] });
+    const session = fold(b, "completed");
+    expect(session.entities.map((entity) => [entity.path, entity.added, entity.removed])).toEqual([["src/a.ts", 41, 0], ["src/b.ts", 5, 2]]);
+    expect(buildBrief(session, buildTraceIndex(session)).changes).toMatchObject([{ added: 46, removed: 2 }]);
+    expect(editTotals(session.steps)).toEqual({ added: 46, removed: 2 });
+    expect(session.steps.flatMap((step) => (step.edit?.path === "src/a.ts" ? [step.edit.added] : []))).toEqual([10, 40, 1]);
   });
 
   it.each([

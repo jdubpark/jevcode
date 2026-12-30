@@ -285,6 +285,24 @@ const PATH_MAX = 48;
 /** The instruction line of a structured decision answer ("decision: … instruction:\n  text"). */
 const INSTRUCTION_SECTION = /(?:^|\n)instruction:[ \t]*\n[ \t]*(\S[^\n]*)/;
 
+/**
+ * The lines that changed in the files these steps edited, from the start of the session. A file's hunks each hold its
+ * count so far, so only its last one counts.
+ */
+export function editTotals(steps: Iterable<Pick<Step, "edit">>): { added: number; removed: number } {
+  const last = new Map<string, NonNullable<Step["edit"]>>();
+  for (const { edit } of steps) {
+    if (edit?.diffSeq !== undefined && edit.diffSeq >= (last.get(edit.path)?.diffSeq ?? 0)) last.set(edit.path, edit);
+  }
+  const total = { added: 0, removed: 0 };
+  for (const edit of last.values()) {
+    const { added, removed } = edit.sessionTotal ?? edit;
+    total.added += added;
+    total.removed += removed;
+  }
+  return total;
+}
+
 const TESTS_STOPPED = "failed before it reported any test";
 
 /** The test counts of a step's run, or null when it has none to show. A run that failed before it reported any test counts none. */

@@ -177,6 +177,7 @@ export function createEvidenceSession(
     git: createGitCollector(options.repoPath, {
       ...collectorOptions,
       prepareDiff: prepareDiffForStorage,
+      sessionBase: first?.baseCommit,
       execGit: (args, opts) => (args[0] === "rev-parse" && head !== undefined ? Promise.resolve(head) : git(args, opts)),
     }),
     reverts: createRevertDetector(options.repoPath, collectorOptions),

@@ -45,6 +45,9 @@ export interface PorcelainChange {
 /** The tree of a repository that has no commit yet. */
 const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
+/** Files that one call counts, so that their names fit on a command line. */
+const COUNTED_AT_ONCE = 500;
+
 /** Diffs of untracked files that run at the same time. */
 const UNTRACKED_READS = 8;
 
@@ -75,10 +78,20 @@ export function diffArgs(file: string, untracked: boolean, base: string): string
   return untracked ? ["diff", "--no-index", "--", "/dev/null", file] : ["diff", base, "--", file];
 }
 
-interface FileDiff {
+interface LineCounts {
   added: number;
   removed: number;
+}
+
+interface FileDiff extends LineCounts {
   diffText: string;
+}
+
+/** Reads one entry of `git diff -z --numstat`. */
+function parseCounts(entry: string): [file: string, counts: LineCounts] {
+  const [added = "", removed = "", ...name] = entry.split("\t");
+  // A binary file has "-" for both counts.
+  return [name.join("\t"), { added: Number.parseInt(added, 10) || 0, removed: Number.parseInt(removed, 10) || 0 }];
 }
 
 /**
@@ -90,9 +103,8 @@ function parseDiffs(output: string): Map<string, FileDiff> | null {
   let at = 0;
   while (at < output.length && output[at] !== "\0") {
     const end = output.indexOf("\0", at);
-    const [added = "", removed = "", ...name] = output.slice(at, end).split("\t");
-    // A binary file has "-" for both counts.
-    diffs.set(name.join("\t"), { added: Number.parseInt(added, 10) || 0, removed: Number.parseInt(removed, 10) || 0, diffText: "" });
+    const [file, counts] = parseCounts(output.slice(at, end));
+    diffs.set(file, { ...counts, diffText: "" });
     at = end + 1;
   }
   const patches: string[] = [];
@@ -119,6 +131,8 @@ export interface GitCollectorOptions extends CollectorOptions {
   execGit?: GitExec;
   // Builds git_hunk.diff from the raw diff. Default: notCapturedDiff (no text).
   prepareDiff?: PrepareDiff;
+  /** The session's base commit, when this collector starts at a later one. Each fact then also counts from there. */
+  sessionBase?: string | undefined;
 }
 
 export interface GitCollector {
@@ -199,6 +213,22 @@ export function createGitCollector(
     return diffs;
   }
 
+  /** The lines of tracked files that changed since the session's base. Empty when the turn starts at that base, or when Git cannot tell. */
+  async function sessionTotals(files: readonly string[]): Promise<Map<string, LineCounts>> {
+    const totals = new Map<string, LineCounts>();
+    const from = opts.sessionBase;
+    if (from === undefined || from === base) return totals;
+    for (let at = 0; at < files.length; at += COUNTED_AT_ONCE) {
+      const some = files.slice(at, at + COUNTED_AT_ONCE);
+      const output = await git(["diff", "-z", "--numstat", "--no-renames", from, "--", ...some.map((file) => `:(literal)${file}`)]).catch(() => null);
+      if (output === null) continue;
+      // Git does not list a file that is back to what it was.
+      for (const file of some) totals.set(file, { added: 0, removed: 0 });
+      for (const [file, counts] of splitNul(output).map(parseCounts)) totals.set(file, counts);
+    }
+    return totals;
+  }
+
   async function changedFiles(): Promise<Map<string, PorcelainChange>> {
     if (startedAt === 0) startedAt = Math.floor(Date.now() / 1000);
     base ??= (await git(["rev-parse", "--verify", "-q", "HEAD"], true)).trim() || EMPTY_TREE;
@@ -250,11 +280,13 @@ export function createGitCollector(
         if (content === null || content !== last(file)) pending.set(file, content);
       }
       const diffs = await diffsOf([...pending.keys()], changes);
+      const totals = await sessionTotals([...pending.keys()].filter((file) => !isUntracked(changes.get(file))));
       const emitted: EvidenceFact[] = [];
       for (const [file, content] of pending) {
         const diff = diffs.get(file);
         if (diff === undefined || diff.diffText.trim() === "" || (content === null && diff.diffText === last(file))) continue;
         reported.set(file, content ?? diff.diffText);
+        const sessionTotal = totals.get(file);
         const fact: EvidenceFact = {
           type: "git_hunk",
           repoId: ctx.repoId,
@@ -265,6 +297,7 @@ export function createGitCollector(
           isFormattingOnly: isFormattingOnlyDiff(diff.diffText),
           isConfigOnly: isConfigPath(file),
           isLockfile: isLockfilePath(file),
+          ...(sessionTotal !== undefined ? { sessionTotal } : {}),
           diff: prepareDiff(file, diff.diffText),
           ts: cfg.now(),
         };

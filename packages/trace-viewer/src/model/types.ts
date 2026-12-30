@@ -224,8 +224,11 @@ export type DiffState = "text" | "truncated" | "withheld_secret" | "not_captured
 export interface EditDetail {
   path: string;
   change?: "added" | "modified" | "deleted";
+  /** The file's lines that changed since the agent's turn started. */
   added: number;
   removed: number;
+  /** The same since the session started, when that differs. Totals are read with editTotals. */
+  sessionTotal?: { added: number; removed: number };
   /** An agent file_changed event names this path. */
   claimed: boolean;
   /** A repo fact (file_changed, git_hunk, symbol_delta) confirms it. */

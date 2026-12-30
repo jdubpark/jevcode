@@ -2,7 +2,7 @@ import type { NarrativeSentence } from "@jevcode/contracts";
 
 import type { Chapter, Entity, Finding, Step, StepId, TraceSession } from "../model/index.js";
 import { ranNoTest } from "../model/classify.js";
-import { testsSpec } from "../model/format.js";
+import { editTotals, testsSpec } from "../model/format.js";
 import type { TraceIndex } from "./trace-index.js";
 import { briefArchitecture } from "./brief-architecture.js";
 import { buildBriefDecisions, decisionSteps, type BriefDecisionCard } from "./brief-decisions.js";
@@ -78,8 +78,7 @@ function changeOf(chapter: Chapter, session: TraceSession, index: TraceIndex): C
     const entry = index.entry(id);
     return entry?.kind === "step" ? session.steps[entry.position] : undefined;
   };
-  let added = 0;
-  let removed = 0;
+  const edits: Step[] = [];
   let tests: BriefChange["tests"] = null;
   let testsSeq = -1;
   const ids = new Set<string>([...chapter.stepIds, ...chapter.validationStepIds]);
@@ -87,10 +86,7 @@ function changeOf(chapter: Chapter, session: TraceSession, index: TraceIndex): C
     if (validationOnly.has(id)) continue;
     const step = stepOf(id);
     if (step === undefined) continue;
-    if (step.edit !== undefined && own.has(id)) {
-      added += step.edit.added;
-      removed += step.edit.removed;
-    }
+    if (step.edit !== undefined && own.has(id)) edits.push(step);
     const run = testsSpec(step);
     if (run !== null && !ranNoTest(step) && step.firstSeq > testsSeq) {
       testsSeq = step.firstSeq;
@@ -100,7 +96,7 @@ function changeOf(chapter: Chapter, session: TraceSession, index: TraceIndex): C
   // The anchor rule: a warning or critical finding the chapter lists, pinned to one of the chapter's own steps.
   const findings = chapter.findingIds.map((id) => index.findingsById.get(id));
   const attention = findings.some((finding) => finding !== undefined && finding.severity !== "info" && own.has(finding.anchorStepId));
-  return { change: { unitId: chapter.id, title: chapter.shortTitle ?? chapter.title, added, removed, tests, attention }, ids, findings };
+  return { change: { unitId: chapter.id, title: chapter.shortTitle ?? chapter.title, ...editTotals(edits), tests, attention }, ids, findings };
 }
 
 /** The inputs of the last changes built, and each shown chapter's entry (entries[i] is shown[i]'s). */
