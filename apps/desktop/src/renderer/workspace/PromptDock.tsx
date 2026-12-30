@@ -128,20 +128,20 @@ export function PromptDock(props: PromptDockProps) {
         </p>
       ) : null}
       {pending.length > 0 ? (
-        <ul className="dock-queue" aria-label={resumable ? "Queued instructions" : "Instructions that were not sent"}>
+        <ul className="dock-queue" aria-label={resumable ? "Queued instructions" : pending.some((item) => item.mayHaveRun) ? "Instructions to check" : "Instructions that were not sent"}>
           {pending.map((item) => (
             <li key={item.id}>
               <Glyph name="clock" />
               <span className="dock-queue-text" title={displayUntrusted(item.text, { multiline: true })}>
-                {resumable ? "Queued" : "Not sent"} · {displayUntrusted(item.text)}
+                {item.mayHaveRun ? "May have run, check the changes" : resumable ? "Queued" : "Not sent"} · {displayUntrusted(item.text)}
               </span>
               <button
                 type="button"
                 className="dock-queue-cancel"
-                aria-label={resumable ? "Cancel queued instruction" : "Remove unsent instruction"}
+                aria-label={item.mayHaveRun ? "Remove instruction that may have run" : resumable ? "Cancel queued instruction" : "Remove unsent instruction"}
                 onClick={() => void bridge.agent.cancelInstruction(sessionId, item.id)}
               >
-                {resumable ? "Cancel" : "Remove"}
+                {resumable && !item.mayHaveRun ? "Cancel" : "Remove"}
               </button>
             </li>
           ))}

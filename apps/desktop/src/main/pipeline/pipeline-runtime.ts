@@ -20,10 +20,10 @@ import type {
   AnswerDecisionParams,
   DelegateDecisionParams,
 } from "@jevcode/contracts";
-import { CodexAdapter } from "@jevcode/agent-codex";
+import { CodexAdapter, type InstructionDelivery } from "@jevcode/agent-codex";
 import type { CodingAgentAdapter } from "@jevcode/agent-core";
 import { InMemorySink } from "@jevcode/evidence-engine";
-import type { InstructionDeliveryResult } from "./instruction-router.js";
+import { emitInstructionState, type InstructionDeliveryResult } from "./instruction-router.js";
 import { createJevClient } from "@jevcode/jev-router";
 import type { JevClient } from "@jevcode/jev-router";
 import { PipelineCoordinator } from "@jevcode/semantic-core";
@@ -273,7 +273,7 @@ export class PipelineRuntime {
     }
 
     if (mode === "codex" || mode === "auto") {
-      const codex = new CodexAdapter({ sessionId: input.sessionId });
+      const codex = new CodexAdapter({ sessionId, delivery: this.instructionDelivery(sessionId) });
       const detection = await codex.detect();
       if (detection.available) {
         adapter = codex;
@@ -396,6 +396,19 @@ export class PipelineRuntime {
     });
     session.launched = true;
     this.emitAgentState(session);
+  }
+
+  /** The inbox decides whether an instruction still runs, and learns of each launch before anything can offer it again. */
+  private instructionDelivery(sessionId: string): InstructionDelivery {
+    const { db, emit } = this.opts;
+    return {
+      claim: (id) => db.claimInstruction(sessionId, id),
+      release: (id) => db.releaseInstruction(sessionId, id),
+      delivered: (id) => {
+        db.markInstructionDelivered(sessionId, id);
+        emitInstructionState(db, emit, sessionId);
+      },
+    };
   }
 
   getIngestFailures(sessionId: string): number {

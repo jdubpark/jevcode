@@ -1,8 +1,10 @@
 import { z } from "zod";
 
 import {
+  AgentInstructionStatePayloadSchema as ContractInstructionStatePayloadSchema,
   AgentStateSchema,
   EVENT_TYPES,
+  MainToRendererChannels,
   RendererToMainChannels,
   SessionStatePayloadSchema,
   TRACE_LIST_SESSIONS_MAX,
@@ -331,6 +333,18 @@ export const KeyStatusSchema = z
   .strict();
 export const SecretsViewSchema = z.object({ canSave: z.boolean(), fileUnreadable: z.boolean(), keys: z.array(KeyStatusSchema) }).strict();
 
+/**
+ * Desktop-side extension of the contracts agent:instructionState payload. mayHaveRun: the app stopped while it was
+ * sending this one, so nothing sends it again by itself and the person decides.
+ */
+export const AgentInstructionStatePayloadSchema = ContractInstructionStatePayloadSchema.extend({
+  pending: z.array(
+    ContractInstructionStatePayloadSchema.shape.pending.element.extend({ mayHaveRun: z.boolean().optional() }),
+  ),
+});
+
+export type AgentInstructionStatePayload = z.infer<typeof AgentInstructionStatePayloadSchema>;
+
 export const localToMain = {
   [RendererToMainChannels.sessionStart]: SessionStartPayloadSchema,
   [RendererToMainLocalChannels.repoBrowse]: RepoBrowsePayloadSchema,
@@ -361,6 +375,7 @@ export const localToMain = {
 } as const;
 
 export const localFromMain = {
+  [MainToRendererChannels.agentInstructionState]: AgentInstructionStatePayloadSchema,
   [MainToRendererLocalChannels.recentRepos]: RecentReposPayloadSchema,
   [MainToRendererLocalChannels.repoSessions]: RepoSessionsPayloadSchema,
   [MainToRendererLocalChannels.sessionSelected]: SessionStatePayloadSchema,
