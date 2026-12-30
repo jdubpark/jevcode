@@ -594,8 +594,9 @@ export class PipelineRuntime {
    * nothing more: a pass waiting at a slicer yield, or on a Jev client, ends at its next slice check (PassStopped)
    * without touching the database, ingestion drops records, sync timers are cleared, and the agent and the evidence
    * collector are told to stop without waiting for them. A session whose agent has just ended is stored as ended; the
-   * others keep the state the database holds, and the boot sweep (session-recovery.ts) settles them at the next start. Synchronous, so the database can close right after it. Each
-   * coordinator's debounced rebuild is cancelled too: it would write to the closed database.
+   * others keep the state the database holds, and the boot sweep (session-recovery.ts) settles them at the next start.
+   * Synchronous, so the database can close right after it. Each coordinator's debounced rebuild is cancelled too: it
+   * would write to the closed database.
    */
   shutdown(): void {
     for (const session of this.sessions.values()) {
@@ -1133,10 +1134,12 @@ export class PipelineRuntime {
     session.finishing = null;
     if (session.agentState === "waiting_decision") {
       // The open decision keeps the session waiting after a completed turn. After a failed one the agent is gone.
-      if (state === "completed") return;
-      session.agentState = "paused";
-      this.opts.db.setSessionState(session.sessionId, "paused");
-      this.emitAgentState(session);
+      if (state === "failed") {
+        session.agentState = "paused";
+        this.opts.db.setSessionState(session.sessionId, "paused");
+        this.emitAgentState(session);
+      }
+      this.emitSessionState(session.sessionId);
       return;
     }
     this.endSession(session, state);
