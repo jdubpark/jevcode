@@ -1,9 +1,10 @@
-import { copyFile, mkdir, open, readFile, realpath, rm, stat, type FileHandle } from "node:fs/promises";
+import { copyFile, mkdir, readFile, realpath } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import { BriefSchema, referencedEvidence, REMOVAL_NOTE, renderBrief, type Brief } from "./report.js";
 import { contextFingerprint, type RepoContext } from "./collect.js";
 import { clean, git, hash, readSource, replaceFile } from "./io.js";
+import { withLock } from "./lock.js";
 
 const CheckpointSchema = z.object({
   version: z.literal(1), repo: z.string(), generatedAt: z.string(), fingerprint: z.string(), head: z.string().nullable(),
@@ -90,24 +91,6 @@ export function previousContext(previous: Checkpoint | null, context: RepoContex
   };
 }
 
-/**
- * The lock is held only while a checkpoint is written (milliseconds), so one older than two minutes was
- * left by a crash; unattended runs reclaim it instead of failing forever.
- */
-async function openLock(file: string): Promise<FileHandle> {
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    try { return await open(file, "wx", 0o600); }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      const info = await stat(file).catch(() => null);
-      if (attempt === 0 && info && Date.now() - info.mtimeMs > 120_000) { await rm(file, { force: true }); continue; }
-      if (attempt === 0 && !info) continue;
-      break;
-    }
-  }
-  throw new Error("Another briefing is saving this repository's checkpoint. The current brief was not checkpointed.");
-}
-
 /** Names the checkout that has the newest brief of a repository; all its worktrees share one Git directory. */
 const FamilySchema = z.object({ repo: z.string() });
 async function familyPath(directory: string, repo: string): Promise<string> {
@@ -148,8 +131,7 @@ export async function inheritCheckpoint(directory: string, context: RepoContext,
 export async function saveCheckpoint(directory: string, context: RepoContext, brief: Brief, rendered?: string): Promise<void> {
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const target = statePath(directory, context.repo);
-  const lock = await openLock(target + ".lock");
-  try {
+  await withLock(target + ".lock", async () => {
     const previous = await readCheckpoint(directory, context.repo);
     if (previous && previous.generatedAt > context.generatedAt) return;
     const checkpoint: Checkpoint = {
@@ -160,8 +142,5 @@ export async function saveCheckpoint(directory: string, context: RepoContext, br
     if (rendered !== undefined) await replaceFile(renderedPath(directory, context.repo), rendered);
     // Without this pointer the brief is still complete; only a later worktree loses its head start.
     await familyPath(directory, context.repo).then((file) => replaceFile(file, JSON.stringify({ repo: context.repo }))).catch(() => {});
-  } finally {
-    await lock.close();
-    await rm(target + ".lock", { force: true });
-  }
+  });
 }
